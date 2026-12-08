@@ -1,0 +1,94 @@
+import CryptoKit
+import Foundation
+
+enum BookFormat: String, Codable, Hashable {
+    case epub, pdf
+}
+
+/// 书从哪来。只用于内部区分同名书与记录归属，**绝不渲染到界面**。
+/// 老数据没有这个字段（nil），由 `originResolved` 按 remotePath 推断。
+enum BookOrigin: String, Codable, Hashable {
+    case local, server
+}
+
+struct Book: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var title: String
+    var author: String
+    var format: BookFormat = .epub
+    /// File name inside Documents/Books (nil until a real file is imported).
+    var fileName: String? = nil
+    /// SMB path inside the chosen books folder (nil for local sample books).
+    var remotePath: String? = nil
+    var remoteSize: Int64? = nil
+    var remoteShelfIdentity: String? = nil
+    /// Optional real cover image, stored in Documents/Covers/<coverName>.
+    var coverName: String? = nil
+    var progress: Double = 0          // 0…1
+    var pageCount: Int = 0
+    var currentPage: Int = 0
+    var lastOpened: Date? = nil
+    var dateAdded: Date = Date()
+    var isFinished: Bool = false
+    var collection: String? = nil
+    var blurb: String = ""
+    var language: String = "zh"
+    /// 上次标记「已读完」之前的阅读进度。取消已读完时用它恢复，
+    /// 而不是把一本读到 40% 的书硬写成 99%（旧行为会丢用户进度）。
+    var progressBeforeFinish: Double? = nil
+    /// 来源。老数据为 nil（见 `originResolved`）；本机导入写 .local，服务器书写 .server。
+    /// 这个字段不允许出现在任何界面文案里。
+    var origin: BookOrigin? = nil
+
+    /// 老数据的来源推断：没有 remotePath 的书来自本机（含历史样书），
+    /// 有 remotePath 的书来自服务器。新写入的数据一律显式带 origin。
+    var originResolved: BookOrigin {
+        if let origin { return origin }
+        return remotePath == nil ? .local : .server
+    }
+
+    /// 本机导入文件的稳定 id：同一文件（同名 + 同字节数）重复导入得到同一个 id，
+    /// 所以重导 = 更新原条目，不会新增；不同来源、不同文件永远不同 id。
+    static func localFileID(fileName: String, byteCount: Int64) -> UUID {
+        let digest = SHA256.hash(data: Data("local|\(fileName)|\(byteCount)".utf8))
+        let bytes = Array(digest.prefix(16))
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+
+    var progressText: String {
+        if isFinished { return "已读完" }
+        // progress 可能是 NaN/±inf（用 0 页数做除法、坏数据导入），
+        // 直接 Int(NaN) 会崩，这里先夹到合法区间。
+        let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
+        if clamped <= 0 { return "未读" }
+        return "\(Int((clamped * 100).rounded()))%"
+    }
+}
+
+extension Book {
+    /// Demo shelf used until EPUB import is wired up. Titles come from Leo's
+    /// real library so the first screenshots read like actual content.
+    static let samples: [Book] = [
+        Book(title: "中国文化的深层结构", author: "孙隆基", progress: 0.42,
+             lastOpened: Date().addingTimeInterval(-3600), blurb: "对中国文化结构的一次系统剖析。"),
+        Book(title: "现代性的困惑", author: "李子贤", progress: 0.08,
+             lastOpened: Date().addingTimeInterval(-86400), blurb: ""),
+        Book(title: "The Nightingale", author: "Kristin Hannah", progress: 0.76,
+             lastOpened: Date().addingTimeInterval(-7200), blurb: "Two sisters in wartime France.", language: "en"),
+        Book(title: "Atomic Habits", author: "James Clear", progress: 0.31, blurb: "", language: "en"),
+        Book(title: "人类简史", author: "尤瓦尔·赫拉利", progress: 1.0,
+             lastOpened: Date().addingTimeInterval(-86400 * 12), isFinished: true),
+        Book(title: "围城", author: "钱钟书", progress: 0.0),
+        Book(title: "月亮与六便士", author: "毛姆", progress: 0.0),
+        Book(title: "万历十五年", author: "黄仁宇", progress: 0.55),
+        Book(title: "Norwegian Wood", author: "Haruki Murakami", progress: 0.0, language: "en"),
+        Book(title: "Educated", author: "Tara Westover", progress: 0.93, language: "en"),
+        Book(title: "乡土中国", author: "费孝通", progress: 0.0),
+        Book(title: "The Design of Everyday Things", author: "Don Norman", progress: 0.0, language: "en"),
+    ]
+}

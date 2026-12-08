@@ -1,0 +1,40 @@
+{
+  "name": "Bookself 更新源（本地 mock，仅用于模拟器联调）",
+  "identifier": "com.leo.bookself.mock",
+  "apps": [
+    {
+      "name": "Bookself",
+      "bundleIdentifier": "com.leo.bookself",
+      "platform": "ios",
+      "versions": [
+        {
+          "version": "9.9",
+          "buildVersion": 99,
+          "date": "2026-12-08",
+          "localizedDescription": "iOS 新版本 9.9（build 99）：本地 mock 软件源，用于验证更新提示。",
+          "downloadURL": "https://example.invalid/com.leo.bookself.ipa",
+          "size": 12345678
+        },
+        {
+          "version": "1.0",
+          "buildVersion": 1,
+          "date": "2026-01-01",
+          "localizedDescription": "旧版本"
+        }
+      ]
+    },
+    {
+      "name": "Bookself Android",
+      "platform": "android",
+      "androidPackageName": "com.leo.bookself",
+      "versions": [
+        {
+          "version": "7.7",
+          "buildVersion": 77,
+          "date": "2026-12-08",
+          "localizedDescription": "Android 新版本 7.7（versionCode 77）：本地 mock 软件源。"
+        }
+      ]
+    }
+  ]
+}

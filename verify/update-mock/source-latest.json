@@ -1,0 +1,32 @@
+{
+  "name": "Bookself 更新源（本地 mock：无更新）",
+  "identifier": "com.leo.bookself.mock",
+  "apps": [
+    {
+      "name": "Bookself",
+      "bundleIdentifier": "com.leo.bookself",
+      "platform": "ios",
+      "versions": [
+        {
+          "version": "0.9",
+          "buildVersion": 9,
+          "date": "2025-01-01",
+          "localizedDescription": "比本机旧的版本，不应提示。"
+        }
+      ]
+    },
+    {
+      "name": "Bookself Android",
+      "platform": "android",
+      "androidPackageName": "com.leo.bookself",
+      "versions": [
+        {
+          "version": "0.7",
+          "buildVersion": 7,
+          "date": "2025-01-01",
+          "localizedDescription": "比本机旧的版本，不应提示。"
+        }
+      ]
+    }
+  ]
+}

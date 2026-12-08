@@ -1,0 +1,22 @@
+# Xcode 构建产物
+DerivedData*/
+.build/
+*.xcuserdatad
+xcuserdata/
+*.xcresult
+
+# 发布产物（只挂 GitHub Release 附件，不进 git）
+*.ipa
+
+# 内部调试记录与备份（仅本地，不入库）
+BUGFIX_REPORT_*.md
+BOOKSELF_DEEP_DEBUG_REPORT.md
+backup_*/
+
+# 验证截图等本地产物（保留 update-mock 测试夹具）
+verify/*
+!verify/update-mock/
+verify/update-mock/server.log
+
+# 系统
+.DS_Store
