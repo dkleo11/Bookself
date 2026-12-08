@@ -52,6 +52,10 @@ final class LibraryStore: ObservableObject {
     private var pendingRefresh = false
     /// 封面提取任务（一次只跑一条，避免重复读同一个 EPUB）。
     private var coverTask: Task<Void, Never>?
+    /// 服务器书封面提取任务 + 本次运行已试过的书（失败的不反复重试）。
+    private var serverCoverTask: Task<Void, Never>?
+    private var attemptedCoverIDs: Set<UUID> = []
+    private var attemptedCoverIdentity = ""
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -291,9 +295,15 @@ final class LibraryStore: ObservableObject {
 
     // MARK: Covers
 
+    /// 补封面：本机书从本地文件提，服务器书按需 range 读远端 EPUB。
+    func ensureCovers() {
+        ensureLocalCovers()
+        ensureServerCovers()
+    }
+
     /// 给本地已有文件的图书补齐真实封面（EPUB 内嵌封面 / PDF 首页）。
     /// 后台提取、一次 save；界面通过 Book.coverName 自动换成真封面。
-    func ensureCovers() {
+    private func ensureLocalCovers() {
         guard coverTask == nil else { return }
         syncCoverNames()
         let candidates = books.filter {
@@ -315,6 +325,53 @@ final class LibraryStore: ObservableObject {
             self?.coverTask = nil
             if changed { self?.save() }
         }
+    }
+
+    /// 服务器书的真封面：用 SMB range 只读 EPUB 的 ZIP 结构，一本几十 KB，
+    /// 不用整本下载。串行跑（AMSMB2 的连接不是并发安全的），每抽到一张立刻
+    /// save —— 网格里的封面会逐张从生成封面换成真封面。
+    func ensureServerCovers() {
+        guard serverCoverTask == nil else { return }
+        let settingsStore = ServerSettingsStore.shared
+        let settings = settingsStore.settings
+        guard settings.isConfigured else { return }
+
+        // 换服务器 / 换文件夹后，旧的失败记录作废，新服务器上的书重新试一遍。
+        let identity = ReaderSyncCoordinator.identity(for: settings)
+        if identity != attemptedCoverIdentity {
+            attemptedCoverIdentity = identity
+            attemptedCoverIDs.removeAll()
+        }
+
+        // 本机已有缓存文件的优先（本地提取最快）。
+        let candidates = books.filter {
+            $0.originResolved == .server
+                && CoverStore.existingCoverName(for: $0) == nil
+                && !attemptedCoverIDs.contains($0.id)
+        }
+        guard !candidates.isEmpty else { return }
+
+        let client = SMBClient(settings: settings, password: settingsStore.password)
+        serverCoverTask = Task { [weak self] in
+            for book in candidates {
+                guard let self else { return }
+                self.attemptedCoverIDs.insert(book.id)
+                guard let name = await Self.extractServerCover(for: book, client: client) else { continue }
+                guard let index = self.books.firstIndex(where: { $0.id == book.id }) else { continue }
+                self.books[index].coverName = name
+                self.save()
+            }
+            self?.serverCoverTask = nil
+        }
+    }
+
+    /// 已下载到缓存的先走本地提取（快且不联网），否则 range 读远端。
+    private static func extractServerCover(for book: Book, client: SMBClient) async -> String? {
+        if let cached = await BookFileLocator.cachedFileURL(for: book, touch: false),
+           let name = await CoverStore.makeCover(fromFileAt: cached, bookID: book.id, format: book.format) {
+            return name
+        }
+        return await RemoteCoverExtractor.makeCover(client: client, book: book)
     }
 
     /// 封面文件被清掉时把 coverName 置空：界面回到生成封面，下次启动会重新提取。

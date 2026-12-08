@@ -27,6 +27,15 @@
       },
       "versions": [
         {
+          "version": "1.0.1",
+          "buildVersion": "2",
+          "date": "2026-12-08",
+          "downloadURL": "https://github.com/dkleo11/Bookself/releases/download/v1.0.1/Bookself-1.0.1.ipa",
+          "size": 17171715,
+          "localizedDescription": "修复侧载安装后启动即闪退（AMSMB2 框架未嵌入 App 包内，dyld 报 Library not loaded）；服务器书库现在显示书籍真实封面；书库来源在页面切换后保持用户上次选择的本机 / 服务器。",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.0",
           "buildVersion": "1",
           "date": "2026-12-08",

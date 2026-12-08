@@ -285,6 +285,39 @@ actor SMBClient {
         }
     }
 
+    /// 只读文件的一段：抽远端 EPUB 封面这类「读 ZIP 尾部 + 少量条目」的场景，
+    /// 每本只要几十 KB，不必整本下载。
+    func readRange(_ path: String, offset: Int64, length: Int) async throws -> Data {
+        let target = Self.normalizedPath(path)
+        guard offset >= 0, length > 0 else { return Data() }
+        let start = UInt64(offset)
+        let end = start &+ UInt64(length)
+        do {
+            return try await withManager { manager in
+                try await manager.contents(atPath: target, range: start..<end) as Data
+            }
+        } catch let error as SMBClientError {
+            throw error
+        } catch {
+            throw Self.mapFile(error, path: target)
+        }
+    }
+
+    /// 远端文件大小（列表里拿不到时补一次）。
+    func fileSize(_ path: String) async throws -> Int64 {
+        let target = Self.normalizedPath(path)
+        do {
+            let attributes = try await withManager { manager in
+                try await manager.attributesOfItem(atPath: target)
+            }
+            return attributes.fileSize ?? 0
+        } catch let error as SMBClientError {
+            throw error
+        } catch {
+            throw Self.mapFile(error, path: target)
+        }
+    }
+
     func write(_ data: Data, to path: String) async throws {
         let target = Self.normalizedPath(path)
         do {

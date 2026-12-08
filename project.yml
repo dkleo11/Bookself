@@ -12,8 +12,8 @@ settings:
     GENERATE_INFOPLIST_FILE: YES
     # 版本 / 构建号写进产物 Info.plist：更新检查靠 CFBundleShortVersionString +
     # CFBundleVersion 与软件源比较，缺省时只会退回 1.0/1，判定就不准了。
-    MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0.1"
+    CURRENT_PROJECT_VERSION: "2"
     INFOPLIST_KEY_CFBundleDisplayName: Bookself
     INFOPLIST_KEY_UILaunchScreen_Generation: YES
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
@@ -34,7 +34,12 @@ targets:
     sources:
       - path: Bookself
     dependencies:
+      # AMSMB2 是 SPM 的 .dynamic library 产品。必须显式 embed，否则 Xcode 只
+      # 链接不拷贝：模拟器靠 Xcode 注入 DYLD_FRAMEWORK_PATH 能跑，打出的 ipa
+      # 却在 dyld 阶段就 "Library not loaded: @rpath/AMSMB2.framework/AMSMB2"
+      # 闪退（AltStore 侧载实测，iPhone17/iOS27.3）。
       - package: AMSMB2
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.leo.bookself

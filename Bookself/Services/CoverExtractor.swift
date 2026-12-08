@@ -68,16 +68,23 @@ enum CoverStore {
         case .pdf:
             image = await MainActor.run { firstPageImage(of: bookURL) }
         case .epub:
-            if let data = EPUBCoverExtractor.coverData(in: bookURL) {
-                image = UIImage(data: data)
+            if let zip = ZipReader(url: bookURL) {
+                let data = await EPUBCoverExtractor.coverData(names: zip.names) { name in
+                    zip.data(for: name)
+                }
+                image = data.flatMap { UIImage(data: $0) }
             } else {
                 image = nil
             }
         }
         guard let resolved = image ?? directImage(at: bookURL) else { return nil }
+        return saveCover(resolved, bookID: bookID)
+    }
 
-        // 统一缩到最长边 1400pt 以内并压 JPEG：一张封面几 KB，列表滚动不卡。
-        let normalized = resolved.normalizedForCover(maxPixel: 1400)
+    /// 统一压成 JPEG 存盘（本地抽取与 SMB 远端抽取共用）。
+    /// 最长边 1400pt 以内、质量 0.86：一张封面几 KB，列表滚动不卡。
+    static func saveCover(_ image: UIImage, bookID: UUID) -> String? {
+        let normalized = image.normalizedForCover(maxPixel: 1400)
         guard let data = normalized.jpegData(compressionQuality: 0.86) else { return nil }
 
         let name = bookID.uuidString + ".jpg"
@@ -110,54 +117,60 @@ enum CoverStore {
 
 // MARK: - EPUB
 
-private enum EPUBCoverExtractor {
+/// EPUB 封面解析。本地文件与 SMB 远端共用同一套逻辑：
+/// 调用方只提供「zip 条目名列表 + 按名读取字节的闭包」。
+enum EPUBCoverExtractor {
     /// 返回封面图片的原始字节。
-    nonisolated static func coverData(in epubURL: URL) -> Data? {
-        guard let zip = ZipReader(url: epubURL) else { return nil }
-        guard let opfPath = packagePath(in: zip),
-              let opfData = zip.data(for: opfPath),
+    nonisolated static func coverData(names: [String],
+                                      read: (String) async -> Data?) async -> Data? {
+        guard let opfPath = await packagePath(names: names, read: read),
+              let opfData = await read(opfPath),
               let opfText = String(data: opfData, encoding: .utf8) else {
-            return fallbackCoverData(in: zip, excluding: "")
+            return await fallbackCoverData(names: names, read: read)
         }
 
         let manifest = ManifestItems(opfText)
         let baseDir = (opfPath as NSString).deletingLastPathComponent
 
         // 1) epub2：<meta name="cover" content="item-id">
-        if let coverID = manifest.metaCoverID, let item = manifest.items.first(where: { $0.id == coverID }) {
-            if let data = zip.data(for: resolve(item.href, base: baseDir)) { return data }
+        if let coverID = manifest.metaCoverID, let item = manifest.items.first(where: { $0.id == coverID }),
+           let data = await read(resolve(item.href, base: baseDir)) {
+            return data
         }
         // 2) epub3：properties 里声明了 cover-image
-        if let item = manifest.items.first(where: { $0.properties.contains("cover-image") }) {
-            if let data = zip.data(for: resolve(item.href, base: baseDir)) { return data }
+        if let item = manifest.items.first(where: { $0.properties.contains("cover-image") }),
+           let data = await read(resolve(item.href, base: baseDir)) {
+            return data
         }
         // 3) id / href 里带 cover 的图片
         for item in manifest.items where item.mediaType.hasPrefix("image/") {
             let key = (item.id + " " + item.href).lowercased()
             guard key.contains("cover") else { continue }
-            if let data = zip.data(for: resolve(item.href, base: baseDir)) { return data }
+            if let data = await read(resolve(item.href, base: baseDir)) { return data }
         }
         // 4) 清单里第一张图片
         if let item = manifest.items.first(where: { $0.mediaType.hasPrefix("image/") }),
-           let data = zip.data(for: resolve(item.href, base: baseDir)) {
+           let data = await read(resolve(item.href, base: baseDir)) {
             return data
         }
-        return fallbackCoverData(in: zip, excluding: "")
+        return await fallbackCoverData(names: names, read: read)
     }
 
     /// OPF 解析全失败时：直接在 zip 里找名字带 cover 的图片。
-    private nonisolated static func fallbackCoverData(in zip: ZipReader, excluding: String) -> Data? {
-        for name in zip.names where name.lowercased().contains("cover") {
+    private nonisolated static func fallbackCoverData(names: [String],
+                                                      read: (String) async -> Data?) async -> Data? {
+        for name in names where name.lowercased().contains("cover") {
             let ext = (name as NSString).pathExtension.lowercased()
             guard ["jpg", "jpeg", "png", "gif", "webp"].contains(ext) else { continue }
-            if let data = zip.data(for: name) { return data }
+            if let data = await read(name) { return data }
         }
         return nil
     }
 
     /// META-INF/container.xml 里的 <rootfile full-path="…">。
-    private nonisolated static func packagePath(in zip: ZipReader) -> String? {
-        guard let data = zip.data(for: "META-INF/container.xml"),
+    private nonisolated static func packagePath(names: [String],
+                                                read: (String) async -> Data?) async -> String? {
+        guard let data = await read("META-INF/container.xml"),
               let text = String(data: data, encoding: .utf8) else { return nil }
         return attribute("full-path", inFirstTag: "rootfile", of: text)
     }
@@ -335,7 +348,8 @@ final class ZipReader {
         }
     }
 
-    private static func inflate(_ data: Data, expected: Int) -> Data? {
+    /// 供远端 ZIP（RemoteZipReader）复用同一套解压实现。
+    static func inflate(_ data: Data, expected: Int) -> Data? {
         guard expected > 0, data.count > 0 else { return nil }
         var destination = Data(count: expected)
         let written = destination.withUnsafeMutableBytes { dstBuffer -> Int in

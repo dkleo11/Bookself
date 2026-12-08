@@ -38,7 +38,9 @@ struct LibraryView: View {
     /// 阅读记录同步（手动同步 / 待重试 / 冲突）状态源。
     @ObservedObject private var sync = ReaderSyncCoordinator.shared
     @State private var showCollections = false
-    @State private var showServer = false
+    /// 当前书库来源：本机 / 服务器。**必须持久化**——放在 @State 里时，
+    /// 切换 tab、进出详情页导致视图重建后会静默回到「本机」，用户每次都要重选。
+    @AppStorage("bookself.library.showServer") private var showServer = false
     @State private var filter: LibraryShelfFilter = .all
     @State private var showImporter = false
     @State private var isImporting = false
