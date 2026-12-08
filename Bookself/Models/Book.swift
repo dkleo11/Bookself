@@ -71,8 +71,7 @@ struct Book: Identifiable, Codable, Hashable {
 }
 
 extension Book {
-    /// Demo shelf used until EPUB import is wired up. Titles come from Leo's
-    /// real library so the first screenshots read like actual content.
+    /// Xcode 预览专用夹具：运行时绝不把样书播种进用户书库。
     static let samples: [Book] = [
         Book(title: "中国文化的深层结构", author: "孙隆基", progress: 0.42,
              lastOpened: Date().addingTimeInterval(-3600), blurb: "对中国文化结构的一次系统剖析。"),

@@ -33,9 +33,6 @@ final class LibraryStore: ObservableObject {
 
     private let fileURL: URL
     private let defaults = UserDefaults.standard
-    /// 样书只播种一次：服务器书库接管后（哪怕文件夹是空的）不再回填假书，
-    /// 否则「刷新后书库变空 → 下次启动又冒出一堆假进度」会反复发生。
-    private let samplesSeededKey = "bookself.samplesSeeded"
     /// 上次成功列出的服务器文件夹路径，用来判断「0 本书」到底是新文件夹配错还是真的清空了。
     private let lastFolderPathKey = "bookself.lastRemoteFolderPath"
     private let lastEndpointKey = "bookself.lastRemoteEndpoint"
@@ -56,7 +53,7 @@ final class LibraryStore: ObservableObject {
     /// 封面提取任务（一次只跑一条，避免重复读同一个 EPUB）。
     private var coverTask: Task<Void, Never>?
 
-    init(seedSamples: Bool = true) {
+    init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         fileURL = docs.appendingPathComponent("library.json")
         load()
@@ -64,11 +61,6 @@ final class LibraryStore: ObservableObject {
         if settings.isConfigured, defaults.string(forKey: lastEndpointKey) == nil,
            defaults.string(forKey: lastFolderPathKey) == settings.folderPath {
             defaults.set(remoteEndpoint(settings), forKey: lastEndpointKey)
-        }
-        if books.isEmpty && seedSamples && !defaults.bool(forKey: samplesSeededKey) {
-            books = Book.samples
-            defaults.set(true, forKey: samplesSeededKey)
-            save()
         }
         ensureCovers()
     }
@@ -245,7 +237,6 @@ final class LibraryStore: ObservableObject {
                 }
                 return book
             }
-            defaults.set(true, forKey: samplesSeededKey)
             defaults.set(SMBClient.normalizedPath(settings.folderPath), forKey: lastFolderPathKey)
             defaults.set(remoteEndpoint(settings), forKey: lastEndpointKey)
             books = localBooks + remote
@@ -281,8 +272,6 @@ final class LibraryStore: ObservableObject {
         } else {
             books.insert(book, at: 0)
         }
-        // 已经有真书了：以后即使书架清空也别再回填样书。
-        defaults.set(true, forKey: samplesSeededKey)
         save()
         extractCover(for: book)
     }
@@ -383,7 +372,7 @@ final class LibraryStore: ObservableObject {
     }
 
     static var preview: LibraryStore {
-        let store = LibraryStore(seedSamples: false)
+        let store = LibraryStore()
         store.books = Book.samples
         return store
     }
