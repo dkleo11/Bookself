@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import Bookself
 
 /// 双端阅读记录同步核心契约（与 Android `RecordSyncCoreTest` 同源）。
@@ -43,11 +44,21 @@ final class RecordSyncCoreTests: XCTestCase {
     private final class MemMeta: SyncMetaStore, @unchecked Sendable {
         var bases: [String: BookRecord] = [:]
         var pendings: [String: PendingEdit] = [:]
+        /// 模拟磁盘满 / 目录不可写：写入一律失败（UI 不能再谎报「已暂存在本机」）。
+        var failWrites = false
         func readBaseline(_ bookKey: String) -> BookRecord? { bases[bookKey] }
-        func writeBaseline(_ bookKey: String, _ record: BookRecord) { bases[bookKey] = record }
+        func writeBaseline(_ bookKey: String, _ record: BookRecord) -> Bool {
+            guard !failWrites else { return false }
+            bases[bookKey] = record
+            return true
+        }
         func clearBaseline(_ bookKey: String) { bases[bookKey] = nil }
         func readPending(_ bookKey: String) -> PendingEdit? { pendings[bookKey] }
-        func writePending(_ bookKey: String, _ edit: PendingEdit) { pendings[bookKey] = edit }
+        func writePending(_ bookKey: String, _ edit: PendingEdit) -> Bool {
+            guard !failWrites else { return false }
+            pendings[bookKey] = edit
+            return true
+        }
         func clearPending(_ bookKey: String) { pendings[bookKey] = nil }
     }
 
@@ -294,5 +305,1016 @@ final class RecordSyncCoreTests: XCTestCase {
         XCTAssertEqual(outcome.state, .notSyncable)
         let status = await syncer.status("key")
         XCTAssertEqual(status, .notSyncable)
+    }
+    // MARK: - P0-3 损坏侧车不等于「没有记录」
+
+    /// 主文件损坏时 `loadRecord` 必须抛错（而不是 nil）：nil 会让保存路径用当前页
+    /// + 空集合写回去，服务器上原有的书签 / 笔记永久丢失。空文件仍是删除墓碑。
+    func testCorruptRecordJSONIsNotTreatedAsMissing() throws {
+        XCTAssertNil(try SidecarStore.decodeRecord(Data()), "空文件是删除墓碑，不是损坏")
+
+        let record = BookRecord(bookKey: "k", relativePath: "/书.epub", title: "书", page: 7)
+        let encoded = SidecarStore.encodeRecord(record)
+        XCTAssertEqual(try SidecarStore.decodeRecord(encoded)?.page, 7, "自己的编码口径必须能读回")
+
+        XCTAssertThrowsError(try SidecarStore.decodeRecord(Data("{ 半份 JSON".utf8))) { error in
+            XCTAssertTrue(error is CorruptSidecarError, "损坏必须抛 CorruptSidecarError，不能返回 nil")
+        }
+
+        // 截断的合法 JSON 前缀同样算损坏。
+        let truncated = encoded.prefix(encoded.count / 2)
+        XCTAssertThrowsError(try SidecarStore.decodeRecord(Data(truncated)))
+    }
+
+    /// 编码口径不变：ISO8601 无小数秒、字段名不变（跨端契约）。
+    func testRecordEncodingKeepsISO8601DateContract() throws {
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000.75)
+        let record = BookRecord(bookKey: "k", relativePath: "/书.epub", title: "书", updatedAt: stamp)
+        let data = SidecarStore.encodeRecord(record)
+        let text = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertTrue(text.contains("\"bookKey\""), "字段名是跨端契约，不许改")
+        XCTAssertFalse(text.contains(".75"), "日期不能带小数秒")
+        let decoded = try SidecarStore.decodeRecord(data)
+        XCTAssertEqual(decoded?.updatedAt.timeIntervalSince1970.rounded(), 1_700_000_000)
+    }
+
+    // MARK: - P1-4 先落 pending，再读远端
+
+    /// 一阶段必须在**读远端之前**把这次改动写进本机 pending：App 在 SMB 读等待期间
+    /// 被系统杀掉时，这条 pending 是唯一的副本。
+    @MainActor
+    func testReaderSaveStagesPendingBeforeReadingRemote() async {
+        let meta = MemMeta()
+        var pendingSeenAtRead: BookRecord?
+        let outcome = await ReaderSyncCoordinator.performReaderSave(
+            key: "k",
+            relativePath: "/书.epub",
+            title: "书",
+            meta: meta,
+            mutate: { record in
+                record.page = 42
+                record.progress = 0.42
+            },
+            loadRemote: {
+                pendingSeenAtRead = meta.readPending("k")?.record
+                return nil
+            },
+            onPendingStaged: {},
+            sync: { .synchronized(record: $0, wroteRemote: false) }
+        )
+
+        XCTAssertNotNil(pendingSeenAtRead, "读远端时本机 pending 还不存在")
+        XCTAssertEqual(pendingSeenAtRead?.page, 42, "读远端前 pending 里必须已经带着这次翻页")
+        XCTAssertEqual(pendingSeenAtRead?.progress ?? -1, 0.42)
+        XCTAssertEqual(outcome.state, .upToDate)
+        XCTAssertEqual(meta.readPending("k")?.record.page, 42)
+    }
+
+    /// 远端读失败时：这次改动已经在 pending 里，不需要靠「重新读一次远端」才保住。
+    @MainActor
+    func testReaderSaveKeepsMutationWhenRemoteReadFails() async {
+        let meta = MemMeta()
+        var synced: BookRecord?
+        let outcome = await ReaderSyncCoordinator.performReaderSave(
+            key: "k",
+            relativePath: "/书.epub",
+            title: "书",
+            meta: meta,
+            mutate: { record in
+                record.bookmarks = [self.bookmark(UUID(), page: 9)]
+            },
+            loadRemote: { throw SMBClientError.timeout("测试超时") },
+            onPendingStaged: {},
+            sync: { record in
+                synced = record
+                return .pending(record: record, reason: "离线")
+            }
+        )
+
+        XCTAssertEqual(synced?.bookmarks.count, 1, "读远端失败后书签仍要交给 syncer 暂存")
+        XCTAssertEqual(meta.readPending("k")?.record.bookmarks.count, 1)
+        XCTAssertEqual(outcome.state, .pending)
+    }
+
+    /// 二阶段合并远端集合后，pending 里既要保留本地标量、也要带上远端书签。
+    @MainActor
+    func testReaderSaveMergesRemoteCollectionsBeforeSync() async {
+        let meta = MemMeta()
+        let remoteBookmark = bookmark(UUID(uuidString: "33333333-3333-3333-3333-333333333333")!, page: 3)
+        var remote = BookRecord(bookKey: "k", relativePath: "/书.epub", title: "书", page: 3)
+        remote.bookmarks = [remoteBookmark]
+        remote.updatedAt = Date(timeIntervalSince1970: 100)
+
+        var synced: BookRecord?
+        _ = await ReaderSyncCoordinator.performReaderSave(
+            key: "k",
+            relativePath: "/书.epub",
+            title: "书",
+            meta: meta,
+            mutate: { record in
+                record.page = 50
+                record.progress = 0.5
+            },
+            loadRemote: { remote },
+            onPendingStaged: {},
+            sync: { record in
+                synced = record
+                return .synchronized(record: record, wroteRemote: true)
+            }
+        )
+
+        XCTAssertEqual(synced?.page, 50, "标量以本次写入方为准")
+        XCTAssertEqual(synced?.bookmarks.map(\.id), [remoteBookmark.id], "远端书签必须并进来")
+        XCTAssertEqual(meta.readPending("k")?.record.bookmarks.map(\.id), [remoteBookmark.id],
+                       "合并后的 pending 才是重放用的那一份")
+    }
+
+    // MARK: - P1-5 只有服务器身份变化才清串行链
+
+    /// 改缓存上限 / 改显示名不该让「每本书串行」作废；换服务器 / 换目录才作废。
+    @MainActor
+    func testChainResetOnlyWhenServerIdentityChanges() {
+        var base = ServerSettings()
+        base.profileID = "A"
+        base.host = "nas.example"
+        base.share = "books"
+        base.username = "reader"
+        base.folderPath = "/library"
+        base.name = "家里的 NAS"
+
+        var cacheOnly = base
+        cacheOnly.cacheLimitBytes = base.cacheLimitBytes / 6
+        cacheOnly.name = "改过名字的 NAS"
+        cacheOnly.username = "another-reader"
+
+        let identity = ReaderSyncCoordinator.identity(for: base)
+        XCTAssertEqual(ReaderSyncCoordinator.identity(for: cacheOnly), identity,
+                       "缓存上限 / 显示名 / 账号不属于服务器身份")
+        XCTAssertFalse(
+            ReaderSyncCoordinator.shouldResetChains(
+                currentIdentity: identity,
+                newIdentity: ReaderSyncCoordinator.identity(for: cacheOnly)
+            ),
+            "改缓存上限不该清空串行链"
+        )
+
+        var otherFolder = base
+        otherFolder.folderPath = "/other"
+        XCTAssertTrue(
+            ReaderSyncCoordinator.shouldResetChains(
+                currentIdentity: identity,
+                newIdentity: ReaderSyncCoordinator.identity(for: otherFolder)
+            ),
+            "换目录必须清链"
+        )
+
+        var otherHost = base
+        otherHost.host = "nas2.example"
+        XCTAssertTrue(
+            ReaderSyncCoordinator.shouldResetChains(
+                currentIdentity: identity,
+                newIdentity: ReaderSyncCoordinator.identity(for: otherHost)
+            ),
+            "换服务器必须清链"
+        )
+    }
+}
+
+// MARK: - 全端审查最高优先级回归（墓碑 / legacy 归属 / 跨 profile / 图片图注）
+
+final class CriticalFixRegressionTests: XCTestCase {
+
+    func testDeletedBookmarkNoteHighlightDoNotReviveOnUnionMerge() {
+        let now = Date(timeIntervalSince1970: 200)
+        let bookmarkID = UUID()
+        let noteID = UUID()
+        let highlightID = UUID()
+
+        var local = BookRecord(bookKey: "k", relativePath: "/a.epub", title: "书")
+        local.bookmarks = []
+        local.notes = []
+        local.highlights = []
+        local.addDeletion(id: bookmarkID, kind: .bookmark, at: now)
+        local.addDeletion(id: noteID, kind: .note, at: now)
+        local.addDeletion(id: highlightID, kind: .highlight, at: now)
+
+        var remote = BookRecord(bookKey: "k", relativePath: "/a.epub", title: "书")
+        remote.bookmarks = [
+            BookBookmark(id: bookmarkID, locator: "page:1", page: 1, label: "旧书签",
+                         createdAt: Date(timeIntervalSince1970: 100))
+        ]
+        remote.notes = [
+            BookNote(id: noteID, locator: "loc", text: "旧笔记", quote: nil,
+                     createdAt: Date(timeIntervalSince1970: 100),
+                     updatedAt: Date(timeIntervalSince1970: 100))
+        ]
+        remote.highlights = [
+            BookHighlight(id: highlightID, locator: "loc", text: "旧标注",
+                          createdAt: Date(timeIntervalSince1970: 100))
+        ]
+
+        let merged = SidecarStore.merged(local: local, remote: remote)
+
+        XCTAssertTrue(merged.bookmarks.isEmpty, "已删书签不能被并集复活")
+        XCTAssertTrue(merged.notes.isEmpty, "已删笔记不能被并集复活")
+        XCTAssertTrue(merged.highlights.isEmpty, "已删标注不能被并集复活")
+        XCTAssertEqual(merged.allDeletions.count, 3, "墓碑必须保留，供下一次合并继续压制")
+    }
+
+    func testOlderTombstoneDoesNotDeleteRecreatedItem() {
+        let bookmarkID = UUID()
+        var local = BookRecord(bookKey: "k", relativePath: "/a.epub", title: "书")
+        local.addDeletion(id: bookmarkID, kind: .bookmark,
+                          at: Date(timeIntervalSince1970: 100))
+        var remote = BookRecord(bookKey: "k", relativePath: "/a.epub", title: "书")
+        remote.bookmarks = [
+            BookBookmark(id: bookmarkID, locator: "page:9", page: 9, label: "后来重建",
+                         createdAt: Date(timeIntervalSince1970: 200))
+        ]
+
+        let merged = SidecarStore.merged(local: local, remote: remote)
+        XCTAssertEqual(merged.bookmarks.map(\.id), [bookmarkID],
+                       "同 id 但时间更晚的新条目不应被旧墓碑误删")
+    }
+
+    func testLegacyRecordWithoutDeletionsKeyStillDecodes() throws {
+        let json = """
+        {
+          "bookKey": "k",
+          "relativePath": "/a.epub",
+          "title": "旧记录",
+          "progress": 0.5,
+          "bookmarks": [],
+          "notes": [],
+          "highlights": [],
+          "updatedAt": "2026-01-01T00:00:00Z",
+          "deviceName": "旧设备"
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let record = try decoder.decode(BookRecord.self, from: Data(json.utf8))
+        XCTAssertNil(record.deletions)
+        XCTAssertTrue(record.allDeletions.isEmpty)
+    }
+
+    func testTombstonesSurviveJSONRoundTrip() throws {
+        var record = BookRecord(bookKey: "k", relativePath: "/a.epub", title: "书")
+        let id = UUID()
+        record.addDeletion(id: id, kind: .highlight, at: Date(timeIntervalSince1970: 1_700_000_000))
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(record)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(BookRecord.self, from: data)
+        XCTAssertEqual(decoded.allDeletions.map(\.id), [id])
+        XCTAssertEqual(decoded.allDeletions.first?.kind, .highlight)
+    }
+
+    @MainActor
+    func testLegacyServerBooksBelongOnlyToRememberedListing() {
+        let defaults = UserDefaults.standard
+        let folderKey = "bookself.lastRemoteFolderPath"
+        let endpointKey = "bookself.lastRemoteEndpoint"
+        let oldFolder = defaults.string(forKey: folderKey)
+        let oldEndpoint = defaults.string(forKey: endpointKey)
+        defer {
+            if let oldFolder { defaults.set(oldFolder, forKey: folderKey) } else { defaults.removeObject(forKey: folderKey) }
+            if let oldEndpoint { defaults.set(oldEndpoint, forKey: endpointKey) } else { defaults.removeObject(forKey: endpointKey) }
+        }
+
+        var settings = ServerSettings()
+        settings.host = "nas.example"
+        settings.share = "books"
+        settings.username = "reader"
+        settings.folderPath = "/library"
+        settings.profileID = "test-profile"
+
+        defaults.set(SMBClient.normalizedPath(settings.folderPath), forKey: folderKey)
+        defaults.set(settings.serverURLText.trimmingCharacters(in: .whitespacesAndNewlines), forKey: endpointKey)
+
+        let store = LibraryStore()
+        let identity = ReaderSyncCoordinator.identity(for: settings)
+
+        var legacyBook = Book(title: "旧书", author: "")
+        legacyBook.origin = .server
+        legacyBook.remotePath = "/library/old.epub"
+        legacyBook.remoteShelfIdentity = nil
+
+        var scopedBook = Book(title: "同服务器新书", author: "")
+        scopedBook.origin = .server
+        scopedBook.remotePath = "/library/new.epub"
+        scopedBook.remoteShelfIdentity = identity
+
+        var otherBook = Book(title: "别的服务器", author: "")
+        otherBook.origin = .server
+        otherBook.remotePath = "/library/other.epub"
+        otherBook.remoteShelfIdentity = "smb://elsewhere:445/other/library"
+
+        store.books = [legacyBook, scopedBook, otherBook]
+
+        let remembered = store.serverBooks(for: settings).map(\.id)
+        XCTAssertEqual(Set(remembered), Set([legacyBook.id, scopedBook.id]),
+                       "记住的这台服务器应包含无身份 legacy 书与同身份书，排除别台")
+
+        var otherFolder = settings
+        otherFolder.folderPath = "/another-folder"
+        let another = store.serverBooks(for: otherFolder).map(\.id)
+        XCTAssertEqual(another, [], "换到未被记住的服务器时不能把无身份旧书算进来")
+    }
+
+    @MainActor
+    func testBookWithUnknownServerIdentityIsBlocked() {
+        var book = Book(title: "孤儿服务器书", author: "")
+        book.origin = .server
+        book.remotePath = "/library/a.epub"
+        book.remoteShelfIdentity = "smb://deleted-profile:445/gone/library"
+
+        let route = RecordRouter.route(for: book)
+        XCTAssertTrue(route.isBlocked, "找不到所属 profile 时必须阻断，不能交付当前服务器后端")
+        XCTAssertFalse(route.usesCurrentServer)
+        XCTAssertEqual(route.origin, .server)
+    }
+
+    @MainActor
+    func testForeignBookRoutesToItsOwnProfileNotActiveOne() {
+        var a = ServerSettings()
+        a.profileID = "A"
+        a.host = "a.example"; a.share = "booksA"; a.username = "u"; a.folderPath = "/lib"
+
+        var b = ServerSettings()
+        b.profileID = "B"
+        b.host = "b.example"; b.share = "booksB"; b.username = "u"; b.folderPath = "/lib"
+
+        let identityB = ReaderSyncCoordinator.identity(for: b)
+        let selection = ServerRoutePlanner.select(bookIdentity: identityB, active: a, profiles: [a, b])
+
+        XCTAssertEqual(selection.profile?.profileID, "B",
+                       "A 服务器书的记录必须路由到 B 自己的配置")
+        XCTAssertFalse(selection.usesCurrentServer)
+        XCTAssertFalse(selection.isBlocked)
+    }
+
+    func testFigcaptionIsConsumedAndNotDuplicatedInBody() {
+        let html = """
+        <p>正文前</p>
+        <figure><img src="pic.jpg" alt="示意图"><figcaption>图注文字</figcaption></figure>
+        <p>正文后</p>
+        """
+        let probe = BookFileParser.chapterProbe(fromHTML: html)
+        XCTAssertFalse(probe.text.contains("图注文字"), "图注不能同时作为普通正文段出现")
+        XCTAssertTrue(probe.text.contains("\u{FFFC}"), "图片占位符必须保留给排版")
+        XCTAssertTrue(probe.text.contains("正文前"))
+        XCTAssertTrue(probe.text.contains("正文后"))
+        XCTAssertEqual(probe.images.first?.caption, "图注文字")
+    }
+
+    /// 就地注释块（`aside[epub:type=footnote]` 等）不进正文：注释文字只出现在点开的注释面板里。
+    /// 判据必须与 Android `EpubParser.isNoteBlockTag` 逐字一致，否则同一章两端字符偏移不同。
+    /// 真实书黄金值（与 Android `CatBookParityTest` 同一组数字）：
+    /// 双端解析同一本 EPUB 必须产出**逐字符相同**的章节正文——空白折叠、块级断行、
+    /// 图标占位符任何一项口径不同，跨端 `ep:` locator 就会错位。
+    func testCatBookTextContractMatchesAndroid() throws {
+        let url = URL(fileURLWithPath: "/Volumes/personal_folder/Books/猫的多元宇宙.epub")
+        guard FileManager.default.fileExists(atPath: url.path) else { throw XCTSkip("书库未挂载") }
+        guard let book = BookFileParser.parseBook(at: url, format: .epub) else {
+            XCTFail("真实书解析失败")
+            return
+        }
+        XCTAssertEqual(23, book.chapters.count, "章节数")
+        var totalLength = 0
+        var totalPlaceholders = 0
+        var totalLinks = 0
+        for chapter in book.chapters {
+            let ns = chapter.text as NSString
+            var placeholders = 0
+            for i in 0..<ns.length where ns.character(at: i) == 0xFFFC { placeholders += 1 }
+            totalLength += ns.length
+            totalPlaceholders += placeholders
+            totalLinks += chapter.links.count
+        }
+        // 与 Android 对齐后的口径：空白折叠成单空格、块级断行封顶 2 个、190 个图标型
+        // noteref 各占 1 个 U+FFFC、54 张条目型插图各占 1 个。
+        XCTAssertEqual(234055, totalLength, "全书章节正文总长（UTF-16）")
+        XCTAssertEqual(244, totalPlaceholders, "U+FFFC 总数（190 图标 + 54 插图）")
+        XCTAssertEqual(190, totalLinks, "noteref 链接总数")
+        // 抽两章钉住具体长度：整本对齐后单章也要对齐，不能只看总数。
+        let byKey = Dictionary(uniqueKeysWithValues: book.chapters.map { ($0.key, $0.text as NSString) })
+        XCTAssertEqual(6863, byKey["EPUB/xhtml/Section0001_0002.xhtml"]?.length, "第 2 章长度")
+        XCTAssertEqual(5688, byKey["EPUB/xhtml/Section0001_0003.xhtml"]?.length, "第 3 章长度")
+    }
+
+    /// 真实书回归（书库没挂载时跳过）：《猫的多元宇宙》有 190 个图标型 noteref，
+    /// 每个都指向同文件的 `aside[epub:type=footnote]`。注释块文字不该出现在正文里，
+    /// 但每条注释正文仍要回填到链接上（点击弹面板）。
+    func testCatBookNoteBlocksStayOutOfBodyButStillPopup() throws {
+        let url = URL(fileURLWithPath: "/Volumes/personal_folder/Books/猫的多元宇宙.epub")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw XCTSkip("书库未挂载")
+        }
+        guard let book = BookFileParser.parseBook(at: url, format: .epub) else {
+            XCTFail("真实书解析失败")
+            return
+        }
+        let body = book.chapters.map(\.text).joined(separator: "\n")
+        XCTAssertFalse(body.contains("虎斑猫") && body.contains("前额带有M形标记"),
+                       "注释块文字不该进正文")
+        let notes = book.chapters.flatMap(\.links).compactMap(\.footnoteText)
+        XCTAssertFalse(notes.isEmpty, "noteref 必须回填注释正文")
+        // 正文占位符（插图 + 图标）数量与图片偏移必须对齐：每张插图都落在 U+FFFC 上。
+        for chapter in book.chapters {
+            let ns = chapter.text as NSString
+            for image in chapter.images {
+                guard image.offset >= 0, image.offset < ns.length else {
+                    XCTFail("插图偏移越界：\(image.offset)/\(ns.length)")
+                    continue
+                }
+                XCTAssertEqual(0xFFFC, ns.character(at: image.offset), "插图偏移必须落在 U+FFFC 上")
+            }
+        }
+    }
+
+    func testNoteBlockTextIsNotInBody() {
+        let html = """
+        <p>正文第一段<a epub:type="noteref" href="#footnote-1">1</a>继续。</p>
+        <aside epub:type="footnote" id="footnote-1">注释正文不该出现在书里。</aside>
+        <p>正文第二段。</p>
+        """
+        let probe = BookFileParser.chapterProbe(fromHTML: html)
+        XCTAssertFalse(probe.text.contains("注释正文不该出现在书里"),
+                       "注释块文字不该进正文（不点开也显示在书里就是这个 bug）")
+        XCTAssertTrue(probe.text.contains("正文第一段"))
+        XCTAssertTrue(probe.text.contains("正文第二段"))
+    }
+
+    func testRoleDocEndnoteBlockIsAlsoSkipped() {
+        let html = """
+        <p>正文。</p>
+        <div role="doc-endnote" id="en1"><p>尾注文字不该出现在书里。</p></div>
+        <p>块后正文。</p>
+        """
+        let probe = BookFileParser.chapterProbe(fromHTML: html)
+        XCTAssertFalse(probe.text.contains("尾注文字不该出现在书里"))
+        XCTAssertTrue(probe.text.contains("块后正文"))
+    }
+
+    func testOrdinaryBlocksAreUntouched() {
+        let html = """
+        <p>普通段落。</p>
+        <div class="note"><p>没有 epub:type 的普通 div 仍算正文。</p></div>
+        """
+        let probe = BookFileParser.chapterProbe(fromHTML: html)
+        XCTAssertTrue(probe.text.contains("没有 epub:type 的普通 div 仍算正文"),
+                      "普通 div 必须仍是正文，不能被注释块判据误伤")
+    }
+
+    /// 条目型插图在正文里占 1 个 U+FFFC（与 Android 同口径）；data URI 图不收，两端偏移才对得上。
+    func testEntryImageOccupiesOnePlaceholderAndDataURIIsNotRecorded() {
+        let html = """
+        <p>正文开始</p>
+        <div><img src="../images/pic.png" alt=""/></div>
+        <p>图后正文</p>
+        <div><img src="data:image/png;base64,iVBORw0KGgo="/></div>
+        """
+        let probe = BookFileParser.chapterProbe(fromHTML: html)
+        XCTAssertEqual(1, probe.images.count, "只收条目型插图，data URI 图不进插图列表")
+        let offset = probe.images.first?.offset ?? -1
+        let ns = probe.text as NSString
+        XCTAssertTrue(offset >= 0 && offset < ns.length, "图片偏移越界：\(offset)")
+        XCTAssertEqual(0xFFFC, ns.character(at: offset), "条目型插图必须占 1 个 U+FFFC")
+        XCTAssertEqual(1, probe.text.filter { $0 == "\u{FFFC}" }.count,
+                       "整章只应该有 1 个图片占位符")
+    }
+
+    func testImageAttachmentHeightIsBoundedByPageHeight() throws {
+        let image = try XCTUnwrap(makeSolidImage(width: 100, height: 1_600))
+        let data = try XCTUnwrap(image.pngData())
+
+        let capped = BookPaginator.imageAttachment(data: data, maxWidth: 320, maxHeight: 500)
+        XCTAssertLessThanOrEqual(capped.bounds.height, 500,
+                                 "超高图片必须被压到页内，否则分页会退化成整章一页")
+
+        let captioned = BookPaginator.imageAttachment(
+            data: data, caption: "一段较长的图注文字用于验证合成高度", maxWidth: 320, maxHeight: 500
+        )
+        XCTAssertLessThanOrEqual(captioned.bounds.height, 500,
+                                 "图片 + 图注的合成高度也必须受页高约束")
+        XCTAssertGreaterThan(captioned.bounds.width, capped.bounds.width,
+                             "图注宽度被并进 attachment（合成 bounds 更宽）")
+        XCTAssertNotNil(
+            captioned.image(forBounds: captioned.bounds, textContainer: nil, characterIndex: 0),
+            "合成 attachment 必须能画出一张包含图注的位图"
+        )
+    }
+
+    func testPaginationWithTallImageDoesNotFallBackToWholeChapter() throws {
+        let image = try XCTUnwrap(makeSolidImage(width: 120, height: 1_800))
+        let data = try XCTUnwrap(image.pngData())
+        let filler = String(repeating: "这是用来撑出多页的正文。", count: 180)
+        let text = filler + "\n\n\u{FFFC}\n\n" + filler
+        let placeholder = (text as NSString).range(of: "\u{FFFC}").location
+        XCTAssertGreaterThan(placeholder, 0)
+
+        let imageInfo = ParsedImage(
+            offset: placeholder, path: "pic.jpg", alt: "", caption: "图注", data: data
+        )
+        let chapter = ParsedChapter(
+            title: "章", text: text, key: "ch/1", links: [], anchors: [:], images: [imageInfo]
+        )
+        let book = ParsedBook(chapters: [chapter], format: .epub)
+        let style = BookPaginator.Style(
+            fontSize: 17, lineSpacing: 4, tracking: 0, kerning: 0,
+            bold: false, fontFamily: "system", justified: false
+        )
+        let result = BookPaginator.paginate(book: book, width: 320, height: 460, style: style)
+
+        XCTAssertGreaterThan(result.pages.count, 1, "长文 + 大图不能退化成一章一页")
+        XCTAssertEqual(result.pages.flatMap(\.images).count, 1, "图片只应出现在一页")
+        XCTAssertEqual(result.pages.flatMap(\.images).first?.caption, "图注")
+    }
+
+    private func makeSolidImage(width: CGFloat, height: CGFloat) -> UIImage? {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height))
+        return renderer.image { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        }
+    }
+
+    // MARK: - 旧坐标重新锚定（reanchor-1）
+    //
+    // 章文本随解析器演进变化后，修复前写下的 `ep:` 偏移会整体漂移。迁移不猜漂移量，
+    // 而是用 locator 自带的校验片段在当前正文里重新定位。两端必须算出同样的字符串。
+
+    private let footnoteChapterKey = "EPUB/xhtml/ch1.xhtml"
+
+    /// 旧文本 + 当前文本（每个标记处多 1 个 U+FFFC）。12 句，第 3/6/9/12 句后各一个标记：
+    /// 4 个标记，旧文本 156 个单元、当前 160 个。
+    private func footnoteFixture() -> (old: String, index: FootnoteChapterIndex) {
+        let sentence = "猫的多元宇宙是一本科普书。"
+        var old = ""
+        var current = ""
+        var icons: [Int] = []
+        for position in 0..<12 {
+            old += sentence
+            current += sentence
+            if position % 3 == 2 {
+                icons.append(current.utf16.count)
+                current += "\u{FFFC}"
+            }
+        }
+        return (old, FootnoteChapterIndex(text: current, iconOffsets: icons))
+    }
+
+    /// 旧版生成逻辑：从旧文本 offset 起截 32 个单元当校验片段。
+    private func footnoteQuote(_ text: String, at offset: Int, limit: Int = 32) -> String {
+        let units = Array(text.utf16)
+        let start = min(max(offset, 0), units.count)
+        let end = min(start + limit, units.count)
+        return String(decoding: units[start..<end], as: UTF16.self)
+    }
+
+    private func footnoteLocator(_ text: String, offset: Int, length: Int) -> String {
+        ReaderLocator.encode(
+            chapterKey: footnoteChapterKey, offset: offset, length: length,
+            quote: footnoteQuote(text, at: offset)
+        )
+    }
+
+    private func footnoteRecord(
+        locator: String? = nil,
+        bookmarks: [BookBookmark] = [],
+        notes: [BookNote] = [],
+        highlights: [BookHighlight] = [],
+        deletions: [RecordDeletion]? = nil,
+        version: String? = nil,
+        updatedAt: Date = Date(timeIntervalSince1970: 1_700_000_000)
+    ) -> BookRecord {
+        BookRecord(
+            bookKey: "key", relativePath: "/猫的多元宇宙.epub", title: "猫的多元宇宙",
+            progress: 0.5, locator: locator, page: 12,
+            bookmarks: bookmarks, notes: notes, highlights: highlights,
+            updatedAt: updatedAt, deviceName: "test", deletions: deletions,
+            footnoteOffsetVersion: version
+        )
+    }
+
+    /// 旧坐标按校验片段重新锚定到当前正文；长度保留并夹到章末。
+    func testFootnoteMigrationReanchorsStaleOffsetByQuote() {
+        let fixture = footnoteFixture()
+        let record = footnoteRecord(highlights: [
+            BookHighlight(id: UUID(), locator: footnoteLocator(fixture.old, offset: 50, length: 8), text: "标注")
+        ])
+        let outcome = FootnoteOffsetMigration.migrate(record, chapterIndex: { _ in fixture.index })
+        XCTAssertTrue(outcome.changed)
+        XCTAssertTrue(outcome.complete)
+        XCTAssertEqual(outcome.unresolved, [])
+        guard case let .chapter(_, offset, length, quote)? = ReaderLocator.parse(outcome.record.highlights.first?.locator) else {
+            return XCTFail("迁移后的 locator 必须还能解析")
+        }
+        XCTAssertEqual(offset, 51, "旧偏移 50 之前有 1 个标记 → 当前坐标 51")
+        XCTAssertEqual(length, 8, "长度保留")
+        XCTAssertEqual(
+            ReaderLocator.resolveOffset(chapterText: fixture.index.text, recordedOffset: offset, quote: quote, maxDrift: 0),
+            offset,
+            "重写后的片段必须能在当前文本里精确命中该偏移"
+        )
+    }
+
+    /// 章末之外的旧坐标也必须被拉回章内，而不是原样留着指到正文外。
+    func testFootnoteMigrationClampsLengthToChapterEnd() {
+        let fixture = footnoteFixture()
+        let record = footnoteRecord(highlights: [
+            BookHighlight(id: UUID(), locator: footnoteLocator(fixture.old, offset: 140, length: 40), text: "章末")
+        ])
+        let outcome = FootnoteOffsetMigration.migrate(record, chapterIndex: { _ in fixture.index })
+        guard case let .chapter(_, offset, length, _)? = ReaderLocator.parse(outcome.record.highlights.first?.locator) else {
+            return XCTFail("迁移后的 locator 必须还能解析")
+        }
+        XCTAssertEqual(offset, 143, "旧偏移 140 之前有 3 个标记 → 当前坐标 143")
+        XCTAssertEqual(length, fixture.index.units.count - offset, "长度不能超出章末")
+    }
+
+    /// 记录里已经是当前坐标（修复后新写的、或另一端已迁移过）→ 一条都不动。
+    func testFootnoteMigrationSkipsAlreadyCurrentCoordinates() {
+        let fixture = footnoteFixture()
+        let current = ReaderLocator.encode(
+            chapterKey: footnoteChapterKey, offset: 123, length: 0,
+            quote: footnoteQuote(fixture.index.text, at: 123)
+        )
+        let record = footnoteRecord(bookmarks: [
+            BookBookmark(id: UUID(), locator: current, createdAt: Date(timeIntervalSince1970: 0))
+        ])
+        let outcome = FootnoteOffsetMigration.migrate(record, chapterIndex: { _ in fixture.index })
+        XCTAssertFalse(outcome.changed, "当前的坐标不能被当成旧坐标再改一次")
+        XCTAssertEqual(outcome.record.bookmarks.first?.locator, current)
+        XCTAssertEqual(outcome.record.updatedAt, record.updatedAt, "没改动就不该刷新 updatedAt")
+    }
+
+    func testFootnoteMigrationIsIdempotentUnderRepeatedRuns() {
+        let fixture = footnoteFixture()
+        let record = footnoteRecord(
+            locator: footnoteLocator(fixture.old, offset: 50, length: 0),
+            bookmarks: [BookBookmark(id: UUID(), locator: footnoteLocator(fixture.old, offset: 20, length: 0),
+                                     createdAt: Date(timeIntervalSince1970: 0))],
+            notes: [BookNote(id: UUID(), locator: footnoteLocator(fixture.old, offset: 90, length: 8), text: "笔记")],
+            highlights: [BookHighlight(id: UUID(), locator: footnoteLocator(fixture.old, offset: 130, length: 20), text: "标注")]
+        )
+        let first = FootnoteOffsetMigration.migrate(record, chapterIndex: { _ in fixture.index })
+        XCTAssertTrue(first.changed)
+        XCTAssertEqual(first.migrated.count, 3, "起点没跨过任何插入点的书签本来就不该动")
+
+        let second = FootnoteOffsetMigration.migrate(first.record, chapterIndex: { _ in fixture.index })
+        XCTAssertFalse(second.changed, "同一份记录再跑一次不能再动")
+        XCTAssertEqual(second.record, first.record)
+        XCTAssertEqual(second.record.updatedAt, first.record.updatedAt, "没改动就不该刷新 updatedAt")
+    }
+
+    /// 记录级标记（跨设备快路径）：已迁移的记录直接跳过，不解析也不动坐标。
+    func testFootnoteMigrationSkipsRecordWithVersionMarker() {
+        let fixture = footnoteFixture()
+        let old = footnoteLocator(fixture.old, offset: 50, length: 0)
+        let record = footnoteRecord(bookmarks: [
+            BookBookmark(id: UUID(), locator: old, createdAt: Date(timeIntervalSince1970: 0))
+        ], version: FootnoteOffsetMigration.version)
+        let outcome = FootnoteOffsetMigration.migrate(record, chapterIndex: { key in
+            XCTFail("已迁移的记录不该再去要章文本（\(key)）")
+            return nil
+        })
+        XCTAssertFalse(outcome.changed)
+        XCTAssertEqual(outcome.record.bookmarks.first?.locator, old)
+    }
+
+    /// 文本没变过的书：坐标本来就准，一条都不动，但仍记「已完成」免得每次打开都解析。
+    func testFootnoteMigrationLeavesUnchangedTextAlone() {
+        let fixture = footnoteFixture()
+        let plain = FootnoteChapterIndex(text: fixture.old)
+        let record = footnoteRecord(
+            locator: footnoteLocator(fixture.old, offset: 50, length: 0),
+            bookmarks: [BookBookmark(id: UUID(), locator: footnoteLocator(fixture.old, offset: 20, length: 0),
+                                     createdAt: Date(timeIntervalSince1970: 0))]
+        )
+        let outcome = FootnoteOffsetMigration.migrate(record, chapterIndex: { _ in plain })
+        XCTAssertFalse(outcome.changed)
+        XCTAssertEqual(outcome.record.locator, record.locator)
+        XCTAssertEqual(outcome.record.bookmarks, record.bookmarks)
+        XCTAssertTrue(outcome.complete)
+        XCTAssertEqual(outcome.record.footnoteOffsetVersion, FootnoteOffsetMigration.version)
+        XCTAssertEqual(outcome.record.updatedAt, record.updatedAt, "没改动就不该刷新 updatedAt")
+    }
+
+    func testFootnoteMigrationIgnoresPageLocators() {
+        let record = footnoteRecord(
+            locator: "page:12",
+            bookmarks: [BookBookmark(id: UUID(), locator: "page:3", page: 3, createdAt: Date(timeIntervalSince1970: 0))],
+            notes: [BookNote(id: UUID(), locator: "page:3:10:8", text: "旧笔记")]
+        )
+        let outcome = FootnoteOffsetMigration.migrate(record, chapterIndex: { key in
+            XCTFail("只有 page: 坐标时不该解析章文本（\(key)）")
+            return nil
+        })
+        XCTAssertFalse(outcome.changed)
+        XCTAssertEqual(outcome.record.locator, "page:12")
+        XCTAssertEqual(outcome.record.bookmarks.first?.locator, "page:3")
+        XCTAssertEqual(outcome.record.notes.first?.locator, "page:3:10:8")
+        XCTAssertTrue(outcome.complete)
+    }
+
+    func testFootnoteMigrationPreservesCollectionsAndTombstones() {
+        let fixture = footnoteFixture()
+        let noteID = UUID()
+        let deletedBookmark = UUID()
+        let tombstone = RecordDeletion(id: deletedBookmark, kind: .bookmark, deletedAt: Date(timeIntervalSince1970: 42))
+        let record = footnoteRecord(
+            bookmarks: [
+                BookBookmark(id: UUID(), locator: footnoteLocator(fixture.old, offset: 130, length: 0),
+                             label: "保留", createdAt: Date(timeIntervalSince1970: 0)),
+                BookBookmark(id: deletedBookmark, locator: footnoteLocator(fixture.old, offset: 20, length: 0),
+                             label: "已删", createdAt: Date(timeIntervalSince1970: 1))
+            ],
+            notes: [BookNote(id: noteID, locator: footnoteLocator(fixture.old, offset: 90, length: 6),
+                             text: "笔记正文", quote: "原文")],
+            highlights: [BookHighlight(id: UUID(), locator: footnoteLocator(fixture.old, offset: 50, length: 4),
+                                       text: "标注正文", colorHex: "#123456")],
+            deletions: [tombstone]
+        )
+        let outcome = FootnoteOffsetMigration.migrate(record, chapterIndex: { _ in fixture.index })
+        XCTAssertEqual(outcome.record.bookmarks.count, 2, "迁移不能丢条目")
+        XCTAssertEqual(outcome.record.bookmarks.map(\.id), record.bookmarks.map(\.id))
+        XCTAssertEqual(outcome.record.bookmarks.map(\.label), record.bookmarks.map(\.label))
+        XCTAssertEqual(outcome.record.notes.first?.id, noteID)
+        XCTAssertEqual(outcome.record.notes.first?.text, "笔记正文")
+        XCTAssertEqual(outcome.record.notes.first?.quote, "原文")
+        XCTAssertEqual(outcome.record.highlights.first?.text, "标注正文")
+        XCTAssertEqual(outcome.record.highlights.first?.colorHex, "#123456")
+        XCTAssertEqual(outcome.record.allDeletions, record.allDeletions, "墓碑必须原样保留")
+        XCTAssertEqual(outcome.record.page, record.page)
+        XCTAssertEqual(outcome.record.progress, record.progress)
+    }
+
+    /// 章文本取不到（例如服务器书还没下载）：整条记录不动、不落「已迁移」标记，下次再试。
+    func testFootnoteMigrationDefersWhenChapterTextIsUnavailable() {
+        let fixture = footnoteFixture()
+        let record = footnoteRecord(bookmarks: [
+            BookBookmark(id: UUID(), locator: footnoteLocator(fixture.old, offset: 50, length: 0),
+                         createdAt: Date(timeIntervalSince1970: 0))
+        ])
+        let outcome = FootnoteOffsetMigration.migrate(record, chapterIndex: { _ in nil })
+        XCTAssertFalse(outcome.changed)
+        XCTAssertFalse(outcome.complete, "有章节没取到就不能算完成")
+        XCTAssertEqual(outcome.deferred.count, 1)
+        XCTAssertNil(outcome.record.footnoteOffsetVersion, "推迟的情况下不能写已迁移标记")
+        XCTAssertEqual(outcome.record.bookmarks, record.bookmarks)
+    }
+
+    /// 校验片段在当前正文里找不到（比如用户手动改过、或另一套正文）：保守不动，但书级算完成。
+    func testFootnoteMigrationKeepsUnresolvedItemUntouched() {
+        let fixture = footnoteFixture()
+        let bogus = ReaderLocator.encode(
+            chapterKey: footnoteChapterKey, offset: 50, length: 0, quote: "这段文字在书里根本不存在"
+        )
+        let record = footnoteRecord(highlights: [
+            BookHighlight(id: UUID(), locator: bogus, text: "手动改过的标注")
+        ])
+        let outcome = FootnoteOffsetMigration.migrate(record, chapterIndex: { _ in fixture.index })
+        XCTAssertFalse(outcome.changed)
+        XCTAssertEqual(outcome.unresolved.count, 1)
+        XCTAssertTrue(outcome.complete)
+        XCTAssertEqual(outcome.record.highlights.first?.locator, bogus)
+        XCTAssertEqual(outcome.record.footnoteOffsetVersion, FootnoteOffsetMigration.version)
+    }
+
+    /// 缺校验片段 / 片段过短都无法唯一定位：保守不动，不靠猜。
+    func testFootnoteMigrationDoesNotGuessWithoutUsableQuote() {
+        let fixture = footnoteFixture()
+        let empty = ReaderLocator.encode(chapterKey: footnoteChapterKey, offset: 50, length: 0, quote: "")
+        let tiny = ReaderLocator.encode(chapterKey: footnoteChapterKey, offset: 50, length: 0, quote: "猫的")
+        for locator in [empty, tiny] {
+            let record = footnoteRecord(bookmarks: [
+                BookBookmark(id: UUID(), locator: locator, createdAt: Date(timeIntervalSince1970: 0))
+            ])
+            let outcome = FootnoteOffsetMigration.migrate(record, chapterIndex: { _ in fixture.index })
+            XCTAssertFalse(outcome.changed)
+            XCTAssertEqual(outcome.unresolved.count, 1)
+            XCTAssertEqual(outcome.record.bookmarks.first?.locator, locator)
+        }
+    }
+
+    func testFootnoteMigrationLedgerIsFreshOnlyForSameVersionAndFile() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FootnotesLedger-\(UUID().uuidString)", isDirectory: true)
+        let store = FootnoteMigrationLedgerStore(directory: directory)
+        let ledger = FootnoteMigrationLedger(
+            version: FootnoteOffsetMigration.version, bookKey: "abc", fileFingerprint: "epub|/书.epub|-|100",
+            completedAt: "2026-12-09T00:00:00Z", migrated: 3, unresolved: 0, deferred: 0
+        )
+        store.write(ledger)
+        XCTAssertEqual(store.read("abc"), ledger)
+        XCTAssertTrue(store.isFresh(ledger, bookKey: "abc", fingerprint: "epub|/书.epub|-|100"))
+        XCTAssertFalse(store.isFresh(ledger, bookKey: "abc", fingerprint: "epub|/书.epub|-|200"),
+                       "正文换了（大小变了）就必须重跑")
+        XCTAssertFalse(store.isFresh(ledger, bookKey: "abc", fingerprint: "epub|/另一本.epub|-|100"))
+        var stale = ledger
+        stale.version = "fffc-1"
+        XCTAssertFalse(store.isFresh(stale, bookKey: "abc", fingerprint: "epub|/书.epub|-|100"),
+                       "换规则（版本号变了）必须重跑")
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// 合并：版本标记只在两端一致时保留，否则清空让重新锚定按坐标判据再跑一遍。
+    func testFootnoteMigrationVersionSurvivesMergeOnlyWhenBothSidesAgree() {
+        let base = footnoteRecord(locator: "page:1")
+        var migrated = base
+        migrated.footnoteOffsetVersion = FootnoteOffsetMigration.version
+        XCTAssertEqual(
+            SidecarStore.merged(local: migrated, remote: migrated).footnoteOffsetVersion,
+            FootnoteOffsetMigration.version
+        )
+        XCTAssertNil(
+            SidecarStore.merged(local: migrated, remote: base).footnoteOffsetVersion,
+            "一端未迁移时不能保留版本标记"
+        )
+        XCTAssertNil(SidecarStore.merged(local: base, remote: migrated).footnoteOffsetVersion)
+    }
+
+    /// 真机数据回归（只在挂载了共享书库的机器上跑，否则 skip）：
+    /// 《猫的多元宇宙》侧车里 6 条旧坐标，迁移前在当前文本里解析不出来（正是要修的 bug），
+    /// 迁移后必须精确命中，且重复跑一次不再改动。
+    func testFootnoteMigrationOnRealCatBookRecord() throws {
+        let bookPath = "/Volumes/personal_folder/Books/猫的多元宇宙.epub"
+        let recordPath = "/Volumes/personal_folder/Books/.bookself/records/06d61a197a22fef035d06693.json"
+        guard FileManager.default.isReadableFile(atPath: bookPath),
+              FileManager.default.isReadableFile(atPath: recordPath) else {
+            throw XCTSkip("真实书/侧车记录不在本机（/Volumes 未挂载）")
+        }
+
+        let parsed = try XCTUnwrap(
+            BookFileParser.parseBook(at: URL(fileURLWithPath: bookPath), format: .epub),
+            "真实 EPUB 必须能解析"
+        )
+        let indexes = Dictionary(
+            parsed.chapters.map { ($0.key, FootnoteChapterIndex(chapter: $0)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        XCTAssertGreaterThanOrEqual(parsed.chapters.count, 20)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let data = try Data(contentsOf: URL(fileURLWithPath: recordPath))
+        let original = try decoder.decode(BookRecord.self, from: data)
+
+        // 迁移前：旧坐标在当前文本里对不上（这就是漂移）。
+        var staleCount = 0
+        func checkStale(_ locator: String) {
+            guard case let .chapter(key, offset, _, quote)? = ReaderLocator.parse(locator),
+                  let chapter = indexes[key], !quote.isEmpty else { return }
+            if ReaderLocator.resolveOffset(chapterText: chapter.text, recordedOffset: offset,
+                                           quote: quote, maxDrift: 0) != offset { staleCount += 1 }
+        }
+        if let locator = original.locator { checkStale(locator) }
+        original.bookmarks.forEach { checkStale($0.locator) }
+        original.notes.forEach { checkStale($0.locator) }
+        original.highlights.forEach { checkStale($0.locator) }
+        XCTAssertGreaterThan(staleCount, 0, "修复前写下的旧坐标在当前正文里必然对不上")
+
+        let outcome = FootnoteOffsetMigration.migrate(original, chapterIndex: { indexes[$0] })
+        XCTAssertTrue(outcome.complete)
+        XCTAssertTrue(outcome.unresolved.isEmpty, "真实记录的旧片段应当都能校验通过：\(outcome.unresolved)")
+        let expected = original.bookmarks.count + original.notes.count + original.highlights.count
+        XCTAssertEqual(outcome.migrated.count, expected, "书签/笔记/标注一条不少地迁到当前坐标")
+        XCTAssertEqual(outcome.record.bookmarks.map(\.id), original.bookmarks.map(\.id))
+        XCTAssertEqual(outcome.record.notes.map(\.id), original.notes.map(\.id))
+        XCTAssertEqual(outcome.record.highlights.map(\.id), original.highlights.map(\.id))
+        XCTAssertEqual(outcome.record.allDeletions, original.allDeletions, "墓碑不能被动")
+
+        // 迁移后：每条 locator 都能在当前文本里精确命中。
+        var exact = 0
+        func checkExact(_ locator: String) {
+            guard case let .chapter(key, offset, _, quote)? = ReaderLocator.parse(locator),
+                  let chapter = indexes[key] else { return }
+            if ReaderLocator.resolveOffset(chapterText: chapter.text, recordedOffset: offset,
+                                           quote: quote, maxDrift: 0) == offset { exact += 1 }
+        }
+        if let locator = outcome.record.locator { checkExact(locator) }
+        outcome.record.bookmarks.forEach { checkExact($0.locator) }
+        outcome.record.notes.forEach { checkExact($0.locator) }
+        outcome.record.highlights.forEach { checkExact($0.locator) }
+        let expectedExact = (outcome.record.locator == nil ? 0 : 1)
+            + outcome.record.bookmarks.count + outcome.record.notes.count + outcome.record.highlights.count
+        XCTAssertEqual(exact, expectedExact, "迁移后的坐标必须每条都能精确命中")
+
+        // 再跑一次：不改动，也不刷新时间。
+        let again = FootnoteOffsetMigration.migrate(outcome.record, chapterIndex: { indexes[$0] })
+        XCTAssertFalse(again.changed, "重复执行不能再动坐标")
+        XCTAssertEqual(again.record, outcome.record)
+    }
+}
+
+/// 本机暂存 / 写前合并 / 书库解码的回归：这几条路径的共同要求是「失败不许谎报成成功」，
+/// 并且「远端已有的书签 / 笔记不许被本地整条覆盖」。
+final class RecordSyncPersistenceTests: XCTestCase {
+
+    private actor FailingRemote: SidecarRemote {
+        func loadRecord(bookKey: String) async throws -> BookRecord? { nil }
+        func saveRecord(_ record: BookRecord) async throws {
+            throw NSError(domain: "RecordSyncPersistenceTests", code: 1)
+        }
+    }
+
+    private final class UnwritableMeta: SyncMetaStore, @unchecked Sendable {
+        func readBaseline(_ bookKey: String) -> BookRecord? { nil }
+        func writeBaseline(_ bookKey: String, _ record: BookRecord) -> Bool { false }
+        func clearBaseline(_ bookKey: String) {}
+        func readPending(_ bookKey: String) -> PendingEdit? { nil }
+        func writePending(_ bookKey: String, _ edit: PendingEdit) -> Bool { false }
+        func clearPending(_ bookKey: String) {}
+    }
+
+    /// 本机暂存失败时不能返回 `.pending`：UI 会照 `.pending` 说「已暂存在本机，联网后可重试」。
+    func testPendingStorageFailureIsReportedAsFailure() async {
+        let syncer = BookRecordSyncer(
+            remote: FailingRemote(),
+            meta: UnwritableMeta(),
+            now: { Date(timeIntervalSince1970: 1_000) },
+            deviceName: { "test-device" }
+        )
+        let local = BookRecord(bookKey: "k", relativePath: "/书.epub", title: "书", progress: 0.5, page: 5)
+        let outcome = await syncer.sync(bookKey: "k", local: local)
+        guard case let .failed(reason) = outcome else {
+            return XCTFail("本机没落盘却报了 \(outcome)")
+        }
+        XCTAssertFalse(reason.isEmpty)
+        let state = await syncer.status("k")
+        XCTAssertEqual(state, .failed)
+    }
+
+    func testFileMetaStoreReportsWhetherWriteLanded() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MetaStore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let meta = FileSyncMetaStore(directory: directory)
+        let edit = PendingEdit(
+            record: BookRecord(bookKey: "k", relativePath: "/书.epub", title: "书", progress: 0.4, page: 4),
+            reason: "test",
+            stagedAt: Date(timeIntervalSince1970: 1_000)
+        )
+        XCTAssertTrue(meta.writePending("k", edit))
+        XCTAssertEqual(meta.readPending("k")?.record.progress ?? -1, 0.4)
+
+        // 目录根本建不出来（/dev/null 下不能有子目录）：写入必须如实返回 false。
+        let blocked = FileSyncMetaStore(directory: URL(fileURLWithPath: "/dev/null/BookselfMeta"))
+        XCTAssertFalse(blocked.writePending("k", edit))
+        XCTAssertFalse(blocked.writeBaseline("k", edit.record))
+    }
+
+    /// 远端记录同秒写入（ISO8601 无小数秒）时，`saveRecord` 过去会整条覆盖远端；
+    /// 现在必须并集合，标量仍按本次写入方。
+    func testSaveMergeKeepsRemoteCollectionsWhenRemoteIsNotNewer() {
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        let remoteBookmark = BookBookmark(
+            id: UUID(uuidString: "22222222-2222-2222-2222-222222222222")!,
+            locator: "page:8", page: 8, label: "远端刚加的", createdAt: stamp
+        )
+        let local = BookRecord(
+            bookKey: "k", relativePath: "/书.epub", title: "书",
+            progress: 0.4, page: 4, updatedAt: stamp
+        )
+        let remote = BookRecord(
+            bookKey: "k", relativePath: "/书.epub", title: "书",
+            progress: 0.2, page: 2, bookmarks: [remoteBookmark], updatedAt: stamp
+        )
+        let merged = SidecarStore.recordForSave(local: local, remote: remote)
+        XCTAssertEqual(merged.bookmarks.map(\.id), [remoteBookmark.id], "远端书签被本地整条覆盖了")
+        XCTAssertEqual(merged.progress, 0.4, "标量仍以本次写入方为准")
+        XCTAssertEqual(merged.page, 4)
+
+        // 远端确实更新时，标量取远端（与原来的「较新者胜」一致）。
+        var newerRemote = remote
+        newerRemote.updatedAt = stamp.addingTimeInterval(60)
+        let pulled = SidecarStore.recordForSave(local: local, remote: newerRemote)
+        XCTAssertEqual(pulled.page, 2)
+        XCTAssertEqual(pulled.bookmarks.map(\.id), [remoteBookmark.id])
+    }
+
+    /// 一条坏条目不该让整个本机书库消失。
+    @MainActor
+    func testLibraryDecodeKeepsSurvivingBooks() throws {
+        let good = Book(title: "好", author: "a")
+        let bad = Book(title: "坏", author: "b")
+        let clean = try JSONEncoder().encode([good, bad])
+
+        var array = try XCTUnwrap(JSONSerialization.jsonObject(with: clean) as? [[String: Any]])
+        array[1]["progress"] = "not-a-number"
+        let broken = try JSONSerialization.data(withJSONObject: array)
+
+        let decoded = LibraryStore.decodeBooks(from: broken)
+        XCTAssertEqual(decoded.skipped, 1, "坏条目应被跳过并计数")
+        XCTAssertEqual(decoded.books.count, 1, "其余书必须保留")
+        XCTAssertEqual(decoded.books.first?.title, "好")
+
+        let intact = LibraryStore.decodeBooks(from: clean)
+        XCTAssertEqual(intact.skipped, 0)
+        XCTAssertEqual(intact.books.count, 2, "完整文件仍整份解码，不逐条降级")
     }
 }

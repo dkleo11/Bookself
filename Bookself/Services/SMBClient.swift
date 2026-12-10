@@ -1,6 +1,19 @@
 import Foundation
 import AMSMB2
 
+/// A share advertised by the server (SMB `shareEnum`). `comment` is the
+/// server-side remark, often empty; `name` is what `connectShare` expects.
+struct RemoteShare: Identifiable, Hashable, Sendable {
+    let name: String
+    let comment: String
+
+    var id: String { name.lowercased() }
+    var displayName: String {
+        let remark = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        return remark.isEmpty ? name : "\(name) — \(remark)"
+    }
+}
+
 /// A file or folder on the SMB server.
 struct RemoteEntry: Identifiable, Hashable {
     let path: String
@@ -47,6 +60,75 @@ enum SMBClientError: LocalizedError {
             return message
         case .notFound(let path):
             return "找不到 \(path)"
+        }
+    }
+}
+
+/// `writeAtomically` 失败路径的纯决策层：不碰 SMB，可直接单测。
+///
+/// 核心不变量：只有**确认读到过旧内容**才允许删目标文件。
+/// 读旧内容超时/断线时无法判断服务器上有没有旧记录，必须当作「未知」原样失败，
+/// 不能降级成「没有旧内容」—— 否则 rename 失败后删旧会把主记录彻底弄丢且无备份。
+enum AtomicWritePolicy {
+    /// 写临时文件之前，读旧内容的结果。
+    enum Prior: Equatable {
+        /// 读到了旧内容（可能为空文件）。
+        case content(Data)
+        /// 服务器明确回答目标不存在（首次写）。
+        case missing
+        /// 读超时/断线：无法确认旧内容是否存在。
+        case failed
+    }
+
+    /// 删旧之后第二次 rename 之前，失败发生在哪一步。
+    enum Step: Equatable {
+        case deleteTarget
+        case retryMove
+    }
+
+    /// 第一次 rename 失败后的走向。
+    enum Fallback: Equatable {
+        /// rename 成功，无需回滚。
+        case complete
+        /// 没有确认过的旧内容：禁止删目标，只清 temp 后抛错。
+        case abortKeepingTarget
+        /// 旧内容已确认存在：允许删旧再改名。
+        case deleteTargetThenRetry
+    }
+
+    /// 删旧/二次改名失败后怎么收尾。
+    enum Recovery: Equatable {
+        /// 写回这份旧内容（previous 存在时）。
+        case restore(Data)
+        /// 没有可写回的副本：不碰目标，只清 temp（previous 不存在时不能删）。
+        case keepTarget
+    }
+
+    /// 读旧内容失败时必须在写 temp 之前中止，保留原文件。
+    static func shouldAbortBeforeWrite(_ prior: Prior) -> Bool {
+        prior == .failed
+    }
+
+    static func fallback(for prior: Prior, moveFailed: Bool) -> Fallback {
+        guard moveFailed else { return .complete }
+        switch prior {
+        case .content:
+            return .deleteTargetThenRetry
+        case .missing, .failed:
+            // 目标不存在或状态未知：删旧既无收益又可能丢记录。
+            return .abortKeepingTarget
+        }
+    }
+
+    /// 删旧失败或二次改名失败后，能写回的旧内容。两条路径都必须写回，
+    /// 因为 removeFile 报错时服务器可能已经删掉了目标。
+    static func recovery(after step: Step, prior: Prior) -> Recovery {
+        // 删旧失败与二次改名失败都要写回：removeFile 报错时服务器可能已经删掉了目标。
+        switch (step, prior) {
+        case (_, .content(let data)):
+            return .restore(data)
+        case (_, .missing), (_, .failed):
+            return .keepTarget
         }
     }
 }
@@ -182,6 +264,83 @@ actor SMBClient {
 
     func disconnect() async {
         await dropConnection()
+    }
+
+    // MARK: Shares
+
+    /// Lists the shares advertised to this account. Works **without** a share name:
+    /// Settings uses it to let the user browse a server before knowing the share.
+    ///
+    /// AMSMB2 connects to `IPC$` internally and runs `shareEnum`; no long-lived
+    /// connection is kept here, so this never disturbs the share connection used
+    /// for reading books.
+    func listShares(settings: ServerSettings? = nil, password: String? = nil) async throws -> [RemoteShare] {
+        let target: ServerSettings
+        let secret: String
+        if let fixedSettings {
+            target = settings ?? fixedSettings
+            secret = password ?? fixedPassword
+        } else if let settings {
+            target = settings
+            secret = password ?? ""
+        } else {
+            let active = await MainActor.run {
+                let store = ServerSettingsStore.shared
+                return (store.settings, store.password)
+            }
+            target = active.0
+            secret = active.1
+        }
+
+        let host = target.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { throw SMBClientError.notConfigured }
+        let port = target.port == 0 ? 445 : target.port
+        guard (1...65535).contains(port) else {
+            throw SMBClientError.connectionFailed("端口 \(target.port) 无效，应在 1–65535 之间")
+        }
+        let candidates = Self.candidateURLs(host: host, port: port)
+        guard !candidates.isEmpty else {
+            throw SMBClientError.connectionFailed("服务器地址格式不对，请填 IP 或主机名（如 192.168.1.20）")
+        }
+
+        var failure: SMBClientError?
+        for url in candidates {
+            let credential = URLCredential(
+                user: target.username, password: secret, persistence: .forSession
+            )
+            guard let manager = SMB2Manager(url: url, credential: credential) else {
+                failure = .connectionFailed("无法创建到 \(host) 的 SMB 连接")
+                continue
+            }
+            manager.timeout = connectTimeout
+            do {
+                let shares = try await manager.listShares(enumerateHidden: false)
+                return shares
+                    .filter { share in
+                        let name = share.name
+                        return !name.isEmpty && !name.hasSuffix("$")
+                            && name.caseInsensitiveCompare("IPC$") != .orderedSame
+                    }
+                    .map { RemoteShare(name: $0.name, comment: $0.comment) }
+                    .sorted { lhs, rhs in
+                        let result = lhs.name.localizedStandardCompare(rhs.name)
+                        if result == .orderedSame { return lhs.comment < rhs.comment }
+                        return result == .orderedAscending
+                    }
+            } catch {
+                failure = Self.mapConnection(error, share: "")
+            }
+        }
+
+        if let failure {
+            if port != 445, candidates.count > 1, case .connectionFailed(let message) = failure {
+                throw SMBClientError.connectionFailed(
+                    "\(message)（已尝试端口 \(port)，服务器可能只接受默认端口 445）"
+                )
+            }
+            throw failure
+        }
+        throw SMBClientError.connectionFailed("连不上 \(host)")
     }
 
     private func dropConnection() async {
@@ -333,6 +492,92 @@ actor SMBClient {
             throw error
         } catch {
             throw Self.mapFile(error, path: target)
+        }
+    }
+
+    /// 原子写：先写同目录临时文件，再 rename 到目标路径。
+    ///
+    /// AMSMB2 的 `append`/`write` 会先截断目标再写，中途断线（NAS 休眠、Wi-Fi 抖动、
+    /// 切后台被踢）服务器上就只剩半份 JSON；下次任何设备读到损坏内容会当成「没有记录」，
+    /// 用当前进度 + 空集合写回去，服务器上原有的书签 / 笔记永久丢失。
+    /// SMB 没有真正的 CAS，这个「临时文件 + rename」是不被截断的最小保证。
+    ///
+    /// 写前先把旧内容留一份 `<path>.bak`（记录/首页/收藏都只有几 KB），
+    /// 主文件损坏时 `SidecarStore` 能从 `.bak` 恢复。
+    ///
+    /// 旧内容读失败（超时/断线）时不写：服务器上有没有旧记录无法确认，
+    /// 此时继续写会在 rename 失败后删掉主记录且没有 `.bak`，是最坏的静默丢数据。
+    func writeAtomically(_ data: Data, to path: String, keepPrevious: Bool = true) async throws {
+        let target = Self.normalizedPath(path)
+        let temp = target + ".tmp-" + String(UUID().uuidString.prefix(8))
+        var prior: AtomicWritePolicy.Prior
+        var readError: (any Error)?
+        do {
+            prior = .content(try await self.data(at: target))
+        } catch SMBClientError.notFound(_) {
+            // 服务器明确回答目标不存在：首次写，没有旧内容可保留。
+            prior = .missing
+        } catch {
+            // 读超时/断线等：无法确认旧内容是否存在。
+            prior = .failed
+            readError = error
+        }
+        if AtomicWritePolicy.shouldAbortBeforeWrite(prior) {
+            // 宁可这次保存失败，也不碰服务器上的原文件。
+            if let readError { throw readError }
+            throw SMBClientError.ioFailed("读取旧内容失败，已保留原文件")
+        }
+        if keepPrevious, case let .content(previous) = prior, !previous.isEmpty {
+            try? await write(previous, to: target + ".bak")
+        }
+        do {
+            try await write(data, to: temp)
+        } catch {
+            try? await removeFile(temp)
+            throw error
+        }
+        do {
+            try await withManager { manager in
+                try await manager.moveItem(atPath: temp, toPath: target)
+            }
+            return
+        } catch let renameError {
+            // 部分服务器（Samba / Windows）的 rename 不允许覆盖已存在文件：
+            // 删旧再改名。只有确认读过旧内容才允许删，否则删了再失败就无文件可恢复。
+            switch AtomicWritePolicy.fallback(for: prior, moveFailed: true) {
+            case .complete:
+                return
+            case .abortKeepingTarget:
+                try? await removeFile(temp)
+                throw renameError
+            case .deleteTargetThenRetry:
+                break
+            }
+
+            do {
+                try await removeFile(target)
+            } catch {
+                // 删旧报错时服务器可能已经删掉了目标；确认过旧内容就写回。
+                if case .restore(let previous) = AtomicWritePolicy.recovery(after: .deleteTarget, prior: prior) {
+                    try? await write(previous, to: target)
+                }
+                try? await removeFile(temp)
+                throw renameError
+            }
+
+            do {
+                try await withManager { manager in
+                    try await manager.moveItem(atPath: temp, toPath: target)
+                }
+            } catch {
+                // 旧内容已被删掉又改名失败：必须写回，否则记录直接从服务器上消失。
+                // 直接覆盖写而不再走 temp+rename：rename 已被服务器拒绝，重试同一招只会再失败一次。
+                if case .restore(let previous) = AtomicWritePolicy.recovery(after: .retryMove, prior: prior) {
+                    try? await write(previous, to: target)
+                }
+                try? await removeFile(temp)
+                throw renameError
+            }
         }
     }
 

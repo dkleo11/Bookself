@@ -16,7 +16,9 @@ struct ReaderFontOption: Identifiable, Equatable, Sendable {
     /// 系统字体族按优先级尝试的 PostScript 名（常规 / 粗体）。
     let regularNames: [String]
     let boldNames: [String]
-    /// 导入校验：字体名必须命中的特征词（空 = 不支持导入）。
+    /// 导入校验：字体名必须命中的特征词（空 = 该固定选项不支持导入）。
+    /// 注意：用户任意导入字体走 `ReaderFontLibrary.importFont(from:)`，
+    /// 不经过这里的特征词，因此不会再写死某一个商业字体名。
     let importTokens: [String]
     /// 是否随构建内置（目前只有 OFL 楷体）。
     let bundledInBuild: Bool
@@ -40,6 +42,38 @@ enum ReaderFontCatalog {
     static let palatinoId = "palatino"
 
     static let defaultId = systemId
+
+    /// 用户自己导入的任意字体：id 以这个前缀开头，和内置 / 系统字体选项不会撞。
+    /// 同一个家族的多个字重（Regular / Bold）会归到同一个 id，阅读时按需取字重。
+    static let importedFontPrefix = "imported:"
+
+    static func isImportedFontId(_ id: String?) -> Bool {
+        guard let id else { return false }
+        return id.hasPrefix(importedFontPrefix)
+    }
+
+    /// 导入字体的稳定 id：按字体文件里真实的 family name 归一化。
+    /// 重启后重新扫描同一份文件会得到同一个 id，不依赖额外的清单文件。
+    static func importedFontId(familyName: String) -> String {
+        let token = normalizedToken(familyName)
+        return importedFontPrefix + (token.isEmpty ? "font" : token)
+    }
+
+    /// 把本机已导入的字体包装成与系统字体同一种菜单选项。
+    static func importedOption(id: String, displayName: String, faceCount: Int) -> ReaderFontOption {
+        ReaderFontOption(
+            id: id,
+            label: displayName,
+            menuLabel: "\(displayName)（已导入）",
+            regularNames: [],
+            boldNames: [],
+            importTokens: [],
+            bundledInBuild: false,
+            detail: faceCount > 1
+                ? "本机导入字体文件（\(faceCount) 个文件）"
+                : "本机导入字体文件"
+        )
+    }
 
     /// Android 与旧版本的别名口径：迁移时不能丢用户已选的字。
     private static let legacyAliases: [String: String] = [

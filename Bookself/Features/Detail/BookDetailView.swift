@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 详情页的提示弹窗：书已不在书库（写状态会静默失效）、远端文件未下载、或下载失败。
 private struct DetailNotice: Identifiable {
-    enum Kind { case missing, notCached, serverUnconfigured, downloadFailed }
+    enum Kind { case missing, notCached, serverUnconfigured, downloadFailed, foreignServer }
 
     let id = UUID()
     let kind: Kind
@@ -23,6 +23,9 @@ struct BookDetailView: View {
     @State private var notice: DetailNotice?
     @State private var isPreparing = false
     @State private var isDownloading = false
+    /// 打开服务器 PDF 时自动下载失败过的书：再次打开只提示，不自动重试。
+    /// 用户仍可点「下载到本机」/ 失败弹窗里的「重试」显式重来。
+    @State private var autoDownloadFailedBookID: UUID?
     /// 服务器书在本机的离线副本状态；本机书不参与（永远是 .missing，但界面不看它）。
     @State private var isCached = false
     @State private var didCheckCache = false
@@ -40,6 +43,34 @@ struct BookDetailView: View {
     private var tint: Color { BooksTheme.cardTint(for: current) }
 
     private var isServerBook: Bool { current.originResolved == .server }
+
+    /// 这本书所属 profile 的服务端身份。无身份的 legacy 书不参与跨 profile 判断。
+    private var bookServerIdentity: String? {
+        guard let identity = current.remoteShelfIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !identity.isEmpty else { return nil }
+        return identity
+    }
+
+    private var activeServerIdentity: String {
+        ReaderSyncCoordinator.identity(for: ServerSettingsStore.shared.settings)
+    }
+
+    /// 书属于另一台 profile：详情页的「打开 / 下载」都不能用当前服务器的缓存与连接。
+    private var belongsToOtherServer: Bool {
+        guard let bookServerIdentity else { return false }
+        return bookServerIdentity != activeServerIdentity
+    }
+
+    private var bookServerProfile: ServerSettings? {
+        guard let bookServerIdentity else { return nil }
+        return ServerSettingsStore.shared.profiles.first {
+            ReaderSyncCoordinator.identity(for: $0) == bookServerIdentity
+        }
+    }
+
+    private var bookServerName: String {
+        bookServerProfile?.displayName ?? "原服务器"
+    }
 
     /// 「下载到本机」只对服务器书且未缓存时出现（本机书本来就在磁盘上）。
     private var showsDownloadButton: Bool {
@@ -131,6 +162,15 @@ struct BookDetailView: View {
                 return Alert(
                     title: Text("下载失败"),
                     message: Text(notice.message),
+                    primaryButton: .cancel(Text("取消")),
+                    secondaryButton: .default(Text("重试")) {
+                        startDownload()
+                    }
+                )
+            case .foreignServer:
+                return Alert(
+                    title: Text("这本书属于另一台服务器"),
+                    message: Text(notice.message),
                     dismissButton: .default(Text("好"))
                 )
             }
@@ -156,9 +196,10 @@ struct BookDetailView: View {
 
     private var topBar: some View {
         HStack {
-            circleButton("chevron.left") { dismiss() }
+            circleButton("chevron.left", label: "返回书库") { dismiss() }
             Spacer()
             circleButton(current.isFinished ? "checkmark.circle.fill" : "checkmark.circle",
+                         label: current.isFinished ? "标记为未读" : "标记已读完",
                          tint: current.isFinished ? BooksTheme.accent : .primary) {
                 toggleFinished()
             }
@@ -168,6 +209,7 @@ struct BookDetailView: View {
     }
 
     private func circleButton(_ symbol: String,
+                              label: String,
                               tint: Color = .primary,
                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -181,6 +223,8 @@ struct BookDetailView: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        // 纯图标按钮：VoiceOver 只会读符号名，必须显式给出语义。
+        .accessibilityLabel(label)
     }
 
     // MARK: Action
@@ -233,6 +277,7 @@ struct BookDetailView: View {
     }
 
     private var actionTitle: String {
+        if isDownloading { return "正在下载…" }
         if current.isFinished { return "重新阅读" }
         return current.progress > 0 ? "继续阅读" : "阅读"
     }
@@ -252,6 +297,11 @@ struct BookDetailView: View {
             presentReader()
             return
         }
+        // 多 profile：A 服务器的书不能拿当前 B 的缓存/连接打开，先要求切回 A。
+        if belongsToOtherServer {
+            showForeignServerNotice()
+            return
+        }
         guard !isPreparing else { return }
         isPreparing = true
         Task { @MainActor in
@@ -261,12 +311,25 @@ struct BookDetailView: View {
             didCheckCache = true
             if cached != nil {
                 presentReader()
-            } else {
-                notice = DetailNotice(
-                    kind: .notCached,
-                    message: "《\(snapshot.title)》还没有下载到本机。点「下载到本机」保存离线副本，之后就能离线阅读；阅读记录仍然写在服务器上，多台设备共享。"
-                )
+                return
             }
+            // C：用户真正「打开」的服务器 PDF 先整本下载到缓存，成功后本地渲染首页
+            // 作封面并写回 coverName，再进入阅读页。EPUB 有 SMB range 抽封面，
+            // 保持原有「先下载再阅读」提示；失败过的 PDF 不再自动重试。
+            let settings = ServerSettingsStore.shared.settings
+            if ServerPDFOpenPolicy.autoDownloadsOnOpen(
+                format: snapshot.format,
+                isConfigured: settings.isConfigured,
+                previouslyFailed: autoDownloadFailedBookID == snapshot.id
+            ) {
+                let downloaded = await download(snapshot, openAfter: true)
+                if !downloaded { autoDownloadFailedBookID = snapshot.id }
+                return
+            }
+            notice = DetailNotice(
+                kind: .notCached,
+                message: "《\(snapshot.title)》还没有下载到本机。点「下载到本机」保存离线副本，之后就能离线阅读；阅读记录仍然写在服务器上，多台设备共享。"
+            )
         }
     }
 
@@ -294,59 +357,98 @@ struct BookDetailView: View {
         )
     }
 
+    private func showForeignServerNotice() {
+        let message: String
+        if bookServerProfile == nil {
+            message = "《\(current.title)》记录的服务器配置已被删除。为避免把它的正文/阅读记录写到当前服务器，已阻止打开和下载；原服务器上的文件与记录没有被改动。"
+        } else {
+            message = "《\(current.title)》属于「\(bookServerName)」，当前书库连接的是另一台服务器。为避免拿错缓存、把阅读记录写到错误的服务器，请先在「设置」里切换到「\(bookServerName)」再打开或下载；阅读记录仍会按书所属的服务器身份校验。"
+        }
+        notice = DetailNotice(kind: .foreignServer, message: message)
+    }
+
     // MARK: Cache / download
 
     private func refreshCacheState() async {
         guard current.originResolved == .server else { return }
         guard !isDownloading else { return }
+        if belongsToOtherServer {
+            isCached = false
+            didCheckCache = true
+            return
+        }
         let cached = await BookFileLocator.cachedFileURL(for: current)
         isCached = cached != nil
         didCheckCache = true
     }
 
-    /// 从服务器下载离线副本。来源保持 server、记录仍写服务器；
-    /// 成功后顺手用缓存文件补一张真实封面。
+    /// 用户点「下载到本机」：只下载，不进阅读页。
     private func startDownload() {
         guard !isDownloading else { return }
         let snapshot = current
-        guard let remotePath = snapshot.remotePath, !remotePath.isEmpty else { return }
+        Task { @MainActor in
+            _ = await download(snapshot, openAfter: false)
+        }
+    }
+
+    /// 整本下载到 `BookCache`，成功后用本地缓存文件重提封面并写回 `coverName`
+    /// （PDF 用 PDFKit 渲染首页；失败保持 nil，界面继续显示 PDF 占位）。
+    /// `openAfter == true` 表示由用户点「阅读」触发：成功后直接进阅读页。
+    /// 返回是否成功；失败弹「下载失败」可重试，且同一本书不会自动再次尝试。
+    @discardableResult
+    private func download(_ snapshot: Book, openAfter: Bool) async -> Bool {
+        guard !isDownloading else { return false }
+        guard !belongsToOtherServer else {
+            showForeignServerNotice()
+            return false
+        }
+        guard let remotePath = snapshot.remotePath, !remotePath.isEmpty else {
+            notice = DetailNotice(kind: .downloadFailed, message: "这本书缺少服务器路径，无法下载。")
+            return false
+        }
         let settings = ServerSettingsStore.shared.settings
         guard settings.isConfigured else {
             notice = DetailNotice(
                 kind: .serverUnconfigured,
                 message: "「下载到本机」需要连接服务器。先在「设置」里配置服务器，再把这本书存到本机。"
             )
-            return
+            return false
         }
 
         isDownloading = true
-        Task { @MainActor in
-            defer { isDownloading = false }
-            do {
-                try await SMBClient.shared.connect(settings, password: ServerSettingsStore.shared.password)
-                let entry = RemoteEntry(
-                    path: remotePath,
-                    name: (remotePath as NSString).lastPathComponent,
-                    isDirectory: false,
-                    size: snapshot.remoteSize ?? 0,
-                    modified: nil
-                )
-                let url = try await RemoteLibrary(folderPath: settings.folderPath).download(entry)
-                let coverName = await CoverStore.makeCover(
-                    fromFileAt: url, bookID: snapshot.id, format: snapshot.format
-                )
-                var updated = library.books.first(where: { $0.id == snapshot.id }) ?? snapshot
-                if let coverName, updated.coverName != coverName {
-                    updated.coverName = coverName
-                    library.update(updated)
-                }
-                isCached = true
-                didCheckCache = true
-            } catch {
-                isCached = false
-                didCheckCache = true
-                notice = DetailNotice(kind: .downloadFailed, message: error.localizedDescription)
+        defer {
+            isDownloading = false
+            didCheckCache = true
+        }
+        do {
+            try await SMBClient.shared.connect(settings, password: ServerSettingsStore.shared.password)
+            let entry = RemoteEntry(
+                path: remotePath,
+                name: (remotePath as NSString).lastPathComponent,
+                isDirectory: false,
+                size: snapshot.remoteSize ?? 0,
+                modified: nil
+            )
+            let url = try await RemoteLibrary(folderPath: settings.folderPath).download(entry)
+            let coverName = await CoverStore.makeCover(
+                fromFileAt: url, bookID: snapshot.id, format: snapshot.format
+            )
+            var updated = library.books.first(where: { $0.id == snapshot.id }) ?? snapshot
+            if let writeBack = ServerPDFOpenPolicy.coverNameToWriteBack(
+                extracted: coverName, existing: updated.coverName
+            ) {
+                updated.coverName = writeBack
+                library.update(updated)
             }
+            isCached = true
+            // 缓存内容变了：书库封面上的「尚未下载」角标要立刻消失（返回书库时不等重启）。
+            LibraryCacheChange.post()
+            if openAfter { presentReader() }
+            return true
+        } catch {
+            isCached = false
+            notice = DetailNotice(kind: .downloadFailed, message: error.localizedDescription)
+            return false
         }
     }
 

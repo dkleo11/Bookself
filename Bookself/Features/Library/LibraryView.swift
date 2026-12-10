@@ -26,6 +26,21 @@ private enum LibraryShelfFilter: String, CaseIterable, Identifiable {
     }
 }
 
+/// 书库「排序方式」在 UserDefaults 里的唯一 key。
+///
+/// 书库页（`@AppStorage`）与冷启动（`BookselfApp.init`）共用这一份：`LibraryStore` 的
+/// 默认值是「最近阅读」，只在 `LibraryView.onAppear` 回读的话，首帧已经按默认值排过一次
+/// 网格，「排序方式」选择器也会先显示「最近阅读」再跳成用户上次选的那项。
+enum LibrarySortPreference {
+    static let storageKey = "bookself.library.sortOrder"
+
+    /// 上次落盘的排序方式；没有存过或值非法时返回 nil（保持 `LibraryStore` 的默认值）。
+    static func stored() -> LibraryStore.SortOrder? {
+        guard let raw = UserDefaults.standard.string(forKey: storageKey) else { return nil }
+        return LibraryStore.SortOrder(rawValue: raw)
+    }
+}
+
 /// "书库" — large title, two 48pt circular buttons (view/sort menu + 藏书 sheet),
 /// a 2-column (iPhone) / 6-column (iPad) cover grid and a list mode.
 struct LibraryView: View {
@@ -34,6 +49,11 @@ struct LibraryView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @AppStorage("bookself.library.listMode") private var isList = false
+    /// 排序方式原来只存在内存（`LibraryStore.sortOrder`），重启后静默回到「最近阅读」，
+    /// 而紧邻的「网格 / 列表」却能保留。这里与 listMode 一样落到 UserDefaults（存 rawValue）。
+    /// key 由 `LibrarySortPreference` 统一维护：冷启动（`BookselfApp.init`）要用同一个 key
+    /// 在首帧前把排序方式回读进 `LibraryStore`。
+    @AppStorage(LibrarySortPreference.storageKey) private var storedSortOrder = ""
     @ObservedObject private var server = ServerSettingsStore.shared
     /// 阅读记录同步（手动同步 / 待重试 / 冲突）状态源。
     @ObservedObject private var sync = ReaderSyncCoordinator.shared
@@ -52,6 +72,8 @@ struct LibraryView: View {
     /// 每次切换书库 / 换服务器都递增：旧的 load 结果晚到时直接丢弃，
     /// 否则会把上一台服务器的收藏夹显示在新书库上。
     @State private var collectionsToken = 0
+    /// 收藏夹写操作的串行链（见 `enqueueCollectionWork`）：连续新建/加书不能并行整份写。
+    @State private var collectionWork: Task<Void, Never>?
     @State private var selectedCollectionID: String?
     /// 实测的内容宽度：列数按它算，iPad 竖屏 / 分屏才不会把封面压成一条细图。
     @State private var measuredWidth: CGFloat = 0
@@ -116,21 +138,54 @@ struct LibraryView: View {
         return library.sorted(list)
     }
 
+    // MARK: 排序方式持久化
+
+    /// Picker 的绑定：改排序时同步写 UserDefaults，重启后仍保留用户的选择。
+    private var sortOrderSelection: Binding<LibraryStore.SortOrder> {
+        Binding(
+            get: { library.sortOrder },
+            set: { order in
+                library.sortOrder = order
+                storedSortOrder = order.rawValue
+            }
+        )
+    }
+
+    /// 冷启动 / 首次进入书库时把上次的排序方式读回内存（`LibraryStore` 的默认值是最近阅读）。
+    private func restoreSortOrderIfNeeded() {
+        guard let stored = LibraryStore.SortOrder(rawValue: storedSortOrder) else { return }
+        if library.sortOrder != stored { library.sortOrder = stored }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     header
 
-                    Text(showServer && isServerConfigured ? server.settings.serverURLText + " · " + server.settings.folderDisplay : "本机")
+                    Text(showServer && isServerConfigured ? server.settings.selectorTitle + " · " + server.settings.folderDisplay : "本机")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, contentPadding)
                     if filter != .all || selectedCollection != nil { filterChip }
 
                     if visibleBooks.isEmpty {
-                        LibraryEmptyShelf(failureMessage: showServer ? remoteFailureMessage : nil)
-                            .padding(.top, 64)
+                        // 先判「加载中」：服务器第一次列目录要几秒，这段时间 sourceBooks
+                        // 还是空的，直接走空态会让人以为服务器书库没有书。
+                        if isLoadingRemoteShelf {
+                            LibraryLoadingShelf()
+                                .padding(.top, 64)
+                        } else {
+                            LibraryEmptyShelf(
+                                failureMessage: showServer ? remoteFailureMessage : nil,
+                                // 失败空态要能就地重试：只有一段「到设置里检查…」的文案，
+                                // 用户改完设置还得靠回去再找菜单里的刷新入口。
+                                onRetry: {
+                                    Task { await library.refreshRemoteLibrary() }
+                                }
+                            )
+                                .padding(.top, 64)
+                        }
                     } else {
                         if showServer, case .failed(let message) = library.remoteState {
                             serverFailureBanner(message)
@@ -173,6 +228,7 @@ struct LibraryView: View {
                     )
                 }
                 .onAppear {
+                    restoreSortOrderIfNeeded()
                     sync.retryPendingIfNeeded(books: library.accessibleBooks)
                     reloadCollections()
                 }
@@ -180,9 +236,15 @@ struct LibraryView: View {
                     guard phase == .active else { return }
                     sync.retryPendingIfNeeded(books: library.accessibleBooks)
                 }
-                .onChange(of: server.settings) { _, _ in
-                    // 换了服务器 / 文件夹：上一台服务器的图标、待重试集合、冲突面板
-                    // 全部作废，避免把 A 服务器的状态显示在 B 服务器的书库上。
+                .onChange(of: server.settings) { old, new in
+                    // 只有「服务器身份」变化才算换了服务器 / 文件夹。缓存上限、
+                    // 显示名这类字段不影响来源；把它们也当成换服务器会误清同步状态、
+                    // 收藏夹筛选，甚至丢掉一条刚弹出的记录冲突提示。
+                    let oldIdentity = ReaderSyncCoordinator.identity(for: old)
+                    let newIdentity = ReaderSyncCoordinator.identity(for: new)
+                    guard oldIdentity != newIdentity else { return }
+                    // 上一台服务器的图标、待重试集合、冲突面板全部作废，避免把
+                    // A 服务器的状态显示在 B 服务器的书库上。
                     sync.configurationChanged()
                     reloadCollections(clear: true)
                 }
@@ -234,7 +296,9 @@ struct LibraryView: View {
                     },
                     onCreate: { name in
                         createCollection(named: name)
-                    }
+                    },
+                    // 收藏夹文件读失败时能就地重读，不用退出书库再进来。
+                    onReload: { reloadCollections() }
                 )
             }
         }
@@ -248,7 +312,7 @@ struct LibraryView: View {
                 Picker("书库位置", selection: $showServer) {
                     Label("本机", systemImage: "iphone").tag(false)
                     if isServerConfigured {
-                        Label(server.settings.serverURLText + " · " + server.settings.folderDisplay,
+                        Label(server.settings.selectorTitle + " · " + server.settings.folderDisplay,
                               systemImage: "externaldrive.connected.to.line.below").tag(true)
                     }
                 }
@@ -259,7 +323,7 @@ struct LibraryView: View {
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(showServer && isServerConfigured ? "书库，服务器" : "书库，本机")
+            .accessibilityLabel(showServer && isServerConfigured ? "书库，\(server.settings.selectorTitle)" : "书库，本机")
             .onChange(of: showServer) { _, _ in
                 filter = .all
                 // 收藏夹归属书库：切换时先清空再载入，加载期间不显示上一份。
@@ -278,7 +342,7 @@ struct LibraryView: View {
                     Label("网格", systemImage: "square.grid.2x2").tag(false)
                     Label("列表", systemImage: "list.bullet").tag(true)
                 }
-                Picker("排序方式", selection: $library.sortOrder) {
+                Picker("排序方式", selection: sortOrderSelection) {
                     ForEach(LibraryStore.SortOrder.allCases) { order in
                         Text(order.label).tag(order)
                     }
@@ -288,6 +352,7 @@ struct LibraryView: View {
             }
             .buttonStyle(.plain)
             .tint(.primary)
+            .accessibilityLabel("排序与显示方式")
 
             Button {
                 showCollections = true
@@ -295,6 +360,7 @@ struct LibraryView: View {
                 LibraryCircleButton(systemImage: "ellipsis")
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("藏书")
         }
         .padding(.horizontal, contentPadding)
     }
@@ -330,6 +396,7 @@ struct LibraryView: View {
         }
         .buttonStyle(.plain)
         .tint(.primary)
+        .accessibilityLabel("导入与服务器刷新")
         .disabled(isImporting)
     }
 
@@ -370,7 +437,21 @@ struct LibraryView: View {
                 }
             }
             isImporting = false
-            guard !failures.isEmpty else { return }
+            guard !failures.isEmpty else {
+                // 全部成功也要给反馈：导进「本机书库」的书在服务器来源下不会出现在
+                // 当前网格，静默结束会被当成「导入失败 / 书丢了」，然后反复重试。
+                if imported > 0 {
+                    if showServer && isServerConfigured {
+                        importNotice = ImportNotice(
+                            title: "已导入 \(imported) 本到本机书库",
+                            message: "当前正在查看服务器书库，切到「本机」就能看到这些新书。"
+                        )
+                    } else {
+                        importNotice = ImportNotice(title: "已导入 \(imported) 本", message: "已加入本机书库。")
+                    }
+                }
+                return
+            }
             let title = imported > 0 ? "已导入 \(imported) 本，部分文件失败" : "导入失败"
             importNotice = ImportNotice(title: title, message: failures.joined(separator: "\n"))
         }
@@ -410,7 +491,8 @@ struct LibraryView: View {
         collectionsToken += 1
         let token = collectionsToken
         let store = collectionStore
-        Task {
+        // 串行链：连续新建 / 加书时后一次写会基于前一次写完的文件，不会互相覆盖。
+        enqueueCollectionWork {
             do {
                 let updated = try await store.create(name)
                 guard token == collectionsToken else { return }
@@ -432,7 +514,9 @@ struct LibraryView: View {
         collectionsToken += 1
         let token = collectionsToken
         let store = collectionStore
-        Task {
+        // 与 createCollection 共用同一条串行链：一次「加入多本」连着点，
+        // 每次都 load→save 整份文件，并行时会丢掉前一次的成员。
+        enqueueCollectionWork {
             do {
                 let updated = try await store.toggle(key, in: collection.id)
                 guard token == collectionsToken else { return }
@@ -442,6 +526,20 @@ struct LibraryView: View {
                 guard token == collectionsToken else { return }
                 importNotice = ImportNotice(title: "收藏夹没有更新", message: error.localizedDescription)
             }
+        }
+    }
+
+    /// 收藏夹写操作的串行链。
+    ///
+    /// `collectionStore` 每次求值都新建 `ShelfCollectionStore` + `SMBClient`，
+    /// 两个并行的 `load → save` 会让后写的一方基于旧文件快照，静默丢掉前一次的
+    /// 成员；并发整文件写还可能留下截断内容。串行的代价是连续点多本时总耗时变长，
+    /// 这是拿数据正确性的必要代价。
+    private func enqueueCollectionWork(_ operation: @escaping () async -> Void) {
+        let previous = collectionWork
+        collectionWork = Task { @MainActor in
+            _ = await previous?.value
+            await operation()
         }
     }
 
@@ -498,6 +596,13 @@ struct LibraryView: View {
         if abs(measuredWidth - width) > 0.5 { measuredWidth = width }
     }
 
+    /// 服务器书库还在读目录：这时「空」不代表没有书，不能显示「这里还没有图书」。
+    private var isLoadingRemoteShelf: Bool {
+        guard showServer, isServerConfigured else { return false }
+        if case .loading = library.remoteState { return true }
+        return false
+    }
+
     /// 服务器载入失败时要让人看到原因，而不是只显示「这里还没有图书」。
     /// 只在整个书库为空时生效：分组筛选（如 PDF）为空是正常情况，不该报服务器错误。
     private var remoteFailureMessage: String? {
@@ -509,8 +614,13 @@ struct LibraryView: View {
     // MARK: List
 
     private var bookList: some View {
-        LazyVStack(spacing: 0) {
-            ForEach(visibleBooks) { book in
+        // 只算一次：`visibleBooks` 是 computed（filter + 收藏夹 filter + sorted），
+        // 原来在 `ForEach` 闭包里每行都取一次 `visibleBooks.last`，几百本书时
+        // 打开列表就等于做 N 次整库过滤+重排（O(n²)）。
+        let books = visibleBooks
+        let lastID = books.last?.id
+        return LazyVStack(spacing: 0) {
+            ForEach(books) { book in
                 LibraryListRow(
                     book: book,
                     collections: collections,
@@ -519,7 +629,7 @@ struct LibraryView: View {
                         toggleMembership(collection, book: book)
                     }
                 )
-                if book.id != visibleBooks.last?.id {
+                if book.id != lastID {
                     Divider()
                         .padding(.leading, 66)
                 }
@@ -544,10 +654,29 @@ private struct LibraryCircleButton: View {
     }
 }
 
+// MARK: - 缓存内容变化信号 + 角标
+
+/// 「缓存内容变了」的信号：**下载成功、清除缓存、改缓存上限**后发一次。
+///
+/// 「尚未下载」角标是 cell 内的 `@State` 探测结果，`.task(id:)` 只认书 id 与
+/// scenePhase；下载完成 / 缓存被清都不会改变这两个值，于是角标一直挂着或再也不回来。
+/// `BookCache` 在 Services 层没有 revision，这里用一个通知补上这个信号
+/// （只发通知、不持有可变态，避免跨文件共享可变全局状态）。
+enum LibraryCacheChange {
+    static let notification = Notification.Name("bookself.cacheContentChanged")
+
+    /// 只在真正改动缓存内容的入口调用：详情页下载成功、设置页清除缓存 / 改缓存上限。
+    static func post() {
+        NotificationCenter.default.post(name: notification, object: nil)
+    }
+}
+
 private struct CloudAvailabilityIcon: View {
     let book: Book
     @Environment(\.scenePhase) private var scenePhase
     @State private var needsDownload = false
+    /// 缓存变化次数：其它页面（详情页下载、设置页清缓存）改动缓存后，角标要立刻重查。
+    @State private var cacheRevision = 0
 
     var body: some View {
         Group {
@@ -558,11 +687,14 @@ private struct CloudAvailabilityIcon: View {
                     .accessibilityLabel("尚未下载到本机")
             }
         }
-        .task(id: "\(book.id)-\(scenePhase)") {
+        .task(id: "\(book.id)-\(scenePhase)-\(cacheRevision)") {
             guard book.originResolved == .server else { return }
             // touch: false —— 列表渲染只是探针，不能把这本书在 LRU 里「刷热」，
             // 否则滚动一遍书库就会把别的书的缓存挤掉。
             needsDownload = await BookFileLocator.cachedFileURL(for: book, touch: false) == nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: LibraryCacheChange.notification)) { _ in
+            cacheRevision += 1
         }
     }
 }
@@ -754,10 +886,26 @@ private struct LibraryListRow: View {
     }
 }
 
-// MARK: - Empty state
+// MARK: - Empty / loading state
+
+/// 服务器书库正在列目录时的占位：只显示进度，不宣称「这里还没有图书」。
+private struct LibraryLoadingShelf: View {
+    var body: some View {
+        VStack(spacing: 14) {
+            ProgressView()
+            Text("正在读取服务器书库…")
+                .font(.system(size: 15))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 40)
+    }
+}
 
 private struct LibraryEmptyShelf: View {
     var failureMessage: String? = nil
+    /// 服务器载入失败时的就地重试入口（nil 时不显示按钮）。
+    var onRetry: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 12) {
@@ -771,12 +919,23 @@ private struct LibraryEmptyShelf: View {
                     .font(.system(size: 15))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                Text("到「设置」检查服务器与图书文件夹，然后点「从服务器刷新书库」。")
+                Text("到「设置」检查服务器与图书文件夹，然后重试。")
                     .font(.system(size: 13))
                     .foregroundStyle(.tertiary)
                     .multilineTextAlignment(.center)
+                if let onRetry {
+                    Button(action: onRetry) {
+                        Text("重新载入")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(BooksTheme.accent)
+                            .frame(minWidth: 120, minHeight: 44)
+                            .background(BooksTheme.accent.opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                }
             } else {
-                Text("从「藏书」中选择其他分组，或导入新的图书。")
+                Text("点右上角 ⋯ 打开「藏书」选择其他分组，或者点「+」导入新的图书。")
                     .font(.system(size: 15))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -801,6 +960,8 @@ private struct LibraryCollectionsSheet: View {
     let onSelect: (LibraryShelfFilter) -> Void
     let onSelectCollection: (ShelfCollection) -> Void
     let onCreate: (String) -> Void
+    /// 收藏夹载入失败时的重读入口（父视图的 `reloadCollections`）。
+    var onReload: (() -> Void)? = nil
 
     @State private var showCreate = false
     @State private var newName = ""
@@ -847,10 +1008,17 @@ private struct LibraryCollectionsSheet: View {
                     }
                     .buttonStyle(.plain)
                     if let collectionsError {
-                        Text("收藏夹载入失败：\(collectionsError)")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("收藏夹载入失败：\(collectionsError)")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let onReload {
+                                Button("重新读取") { onReload() }
+                                    .font(.footnote)
+                                    .buttonStyle(.borderless)
+                            }
+                        }
                     }
                 } header: {
                     Text("收藏夹")

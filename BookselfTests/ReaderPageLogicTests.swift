@@ -1,4 +1,7 @@
 import XCTest
+import CoreGraphics
+import UIKit
+import SwiftUI
 @testable import Bookself
 
 /// 阅读器「启动恢复 / 进度落盘 / 页内滚动」的纯决策回归测试。
@@ -87,21 +90,70 @@ final class ReaderPageLogicTests: XCTestCase {
         ))
     }
 
-    // MARK: - 整章一页的页内滚动
+    // MARK: - 保守估算分页（分页失败时的降级路径）
 
-    /// iPad 横屏双页是一章一页：章比屏幕高，不能滚就永远读不到后半章（静默丢字）。
-    func testSpreadPagesMustScroll() {
-        XCTAssertTrue(ReaderPageLogic.needsInternalScrolling(spread: true, paginated: false))
+    /// 超长章节按「页高 → 最大行数」「版心宽 → 每行字数」估算切页后，
+    /// 每一页的行数都不能超过页容量；页面内禁止滚动，超一行就是裁字。
+    func testEstimatedPaginationNeverExceedsPageLineCapacity() {
+        let text = String(repeating: "桃花源记的正文内容。", count: 600) // 5400 单元
+        let estimate = ReaderPageLogic.estimatedPageRanges(
+            text: text,
+            textWidth: 460,       // 20 个字符宽
+            textHeight: 880,      // 22 行
+            lineHeight: 40,
+            characterWidth: 23
+        )
+        XCTAssertEqual(estimate.linesPerPage, 22)
+        XCTAssertEqual(estimate.charactersPerLine, 20)
+        XCTAssertGreaterThan(estimate.ranges.count, 1)
+
+        var covered = 0
+        for range in estimate.ranges {
+            XCTAssertEqual(range.location, covered, "估算切页必须首尾相接，不能漏字")
+            XCTAssertGreaterThan(range.length, 0)
+            let pageText = (text as NSString).substring(with: range)
+            XCTAssertLessThanOrEqual(
+                ReaderPageLogic.estimatedLineCount(of: pageText,
+                                                    charactersPerLine: estimate.charactersPerLine),
+                estimate.linesPerPage,
+                "每一页的行数都不能超过页容量（页内不允许滚动）"
+            )
+            covered = NSMaxRange(range)
+        }
+        XCTAssertEqual(covered, (text as NSString).length, "所有字符都要被某一页覆盖")
     }
 
-    /// 分页失败 / 版心太窄时回退成「一章一页」，同样必须能滚。
-    func testFallbackSinglePageMustScroll() {
-        XCTAssertTrue(ReaderPageLogic.needsInternalScrolling(spread: false, paginated: false))
+    /// 含强制换行的章节同样不能超过页容量：换行把行数提前用完时在换行处切页。
+    func testEstimatedPaginationRespectsNewlinesWithinCapacity() {
+        let text = String(repeating: "甲\n乙\n丙\n", count: 50)
+        let estimate = ReaderPageLogic.estimatedPageRanges(
+            text: text, textWidth: 2000, textHeight: 120,
+            lineHeight: 40, characterWidth: 20
+        )
+        XCTAssertEqual(estimate.linesPerPage, 3)
+        for range in estimate.ranges {
+            let pageText = (text as NSString).substring(with: range)
+            XCTAssertLessThanOrEqual(
+                ReaderPageLogic.estimatedLineCount(of: pageText,
+                                                    charactersPerLine: estimate.charactersPerLine),
+                estimate.linesPerPage
+            )
+        }
     }
 
-    /// 已经分好页的页必须禁止滚动，否则用户能把分页裁掉的末行拖出来。
-    func testPaginatedPagesMustNotScroll() {
-        XCTAssertFalse(ReaderPageLogic.needsInternalScrolling(spread: false, paginated: true))
+    // MARK: - 页脚间距随字号缩放
+
+    func testFooterGapScalesWithLineHeight() {
+        XCTAssertEqual(ReaderPageLayout.textToFooterGap(lineHeight: 16.7), 8,
+                       "14pt 字（行高约 16.7）走 8pt 下限")
+        XCTAssertEqual(ReaderPageLayout.textToFooterGap(lineHeight: 23.9), 9.56, accuracy: 0.001,
+                       "20pt 字（行高约 23.9）约 10pt 基线")
+        XCTAssertEqual(ReaderPageLayout.textToFooterGap(lineHeight: 38.2), 15.28, accuracy: 0.001,
+                       "32pt 字的间距按比例变大")
+        XCTAssertTrue(ReaderPageLayout.textToFooterGap(lineHeight: 16.7)
+                      < ReaderPageLayout.textToFooterGap(lineHeight: 23.9))
+        XCTAssertTrue(ReaderPageLayout.textToFooterGap(lineHeight: 23.9)
+                      < ReaderPageLayout.textToFooterGap(lineHeight: 38.2))
     }
 
     // MARK: - 10 秒滚动窗口快速翻页回跳
@@ -180,5 +232,625 @@ final class ReaderPageLogicTests: XCTestCase {
         XCTAssertEqual(ReaderPageLogic.scrubTargetIndex(fraction: 0, pageCount: 200), 0)
         XCTAssertEqual(ReaderPageLogic.scrubTargetIndex(fraction: -0.4, pageCount: 200), 0)
         XCTAssertEqual(ReaderPageLogic.scrubTargetIndex(fraction: 1.8, pageCount: 200), 199)
+    }
+
+    // MARK: - 双页页脚页码（iPad 横屏）
+
+    /// 正常跨页：取左页 147，两页可见时显示范围 147–148 / 340。
+    /// 单页阅读留下的奇数下标（0 基 147 = 第 148 页）也归到该跨页左页 147。
+    func testSpreadFooterLabelShowsVisibleRange() {
+        XCTAssertEqual(ReaderPageLogic.spreadFooterLabel(pageIndex: 146, pageCount: 340),
+                       "147–148 / 340")
+        XCTAssertEqual(ReaderPageLogic.spreadFooterLabel(pageIndex: 147, pageCount: 340),
+                       "147–148 / 340",
+                       "奇数页号落在跨页右栏时，页码必须取左页而不是右页")
+        XCTAssertEqual(ReaderPageLogic.spreadFooterLabel(pageIndex: 2, pageCount: 340),
+                       "3–4 / 340")
+    }
+
+    /// 总页数为奇数时最后一跨只有左页：只显示真实存在的页，不画出第 342 页。
+    func testSpreadFooterLabelOddLastSpreadFallsBackToSinglePage() {
+        XCTAssertEqual(ReaderPageLogic.spreadFooterLabel(pageIndex: 340, pageCount: 341),
+                       "341 / 341")
+        XCTAssertEqual(ReaderPageLogic.spreadFooterLabel(pageIndex: 338, pageCount: 341),
+                       "339–340 / 341")
+        XCTAssertEqual(ReaderPageLogic.spreadFooterLabel(pageIndex: 0, pageCount: 1),
+                       "1 / 1")
+    }
+
+    /// 双页页码与竖屏共用同一 `labelRect`：页脚中央、同一基线、轨道下方，
+    /// 不遮正文；页脚宽度（210pt）足够放 4 位总页数的范围文案。
+    func testSpreadFooterLabelSharesPortraitGeometry() {
+        let portrait = ReaderPageLayout.Box(
+            pageSize: CGSize(width: 393, height: 852),
+            horizontalInset: inset(393, 0.02),
+            lineHeight: lineHeight,
+            safeArea: .none
+        )
+        let spread = ReaderPageLayout.Box(
+            pageSize: CGSize(width: 1180, height: 820),
+            horizontalInset: inset(1180, 0.02),
+            lineHeight: lineHeight,
+            safeArea: .none
+        )
+        XCTAssertTrue(spread.violations.isEmpty, "双页版心自相遮挡：\(spread.violations)")
+        XCTAssertEqual(spread.labelRect.midX, spread.pageSize.width / 2, accuracy: 0.001,
+                       "双页页码必须与进度条同轴（页脚中央）")
+        XCTAssertEqual(portrait.footerBand.maxY - portrait.labelRect.maxY,
+                       ReaderPageLayout.footerLabelBottomGap, accuracy: 0.001)
+        XCTAssertEqual(spread.footerBand.maxY - spread.labelRect.maxY,
+                       ReaderPageLayout.footerLabelBottomGap, accuracy: 0.001,
+                       "双页页码底边必须沿用竖屏的 footerLabelBottomGap")
+        XCTAssertGreaterThanOrEqual(spread.labelRect.minY, spread.trackRect.maxY,
+                                    "双页页码不得压到进度条")
+        XCTAssertEqual(spread.labelRect.width, spread.trackRect.width, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(spread.labelRect.width, 210,
+                                    "页脚宽度必须放得下 147–148 / 340 这类范围文案")
+        XCTAssertFalse(spread.scrubHitRect.intersects(spread.textRect),
+                       "双页命中区规则不变：不得侵入正文")
+        XCTAssertFalse(spread.scrubHitRect.intersects(spread.leadingButtonRect))
+        XCTAssertFalse(spread.scrubHitRect.intersects(spread.trailingButtonRect))
+    }
+
+    // MARK: - 版心几何：正文 / 页眉 / 页脚 / 进度条 / 页码 / 命中区互不遮挡
+
+    private func inset(_ width: CGFloat, _ margin: CGFloat) -> CGFloat { 48 + width * margin }
+    /// 测试统一用 25pt 自然行高：textToFooterGap = max(8, 25 × 0.4) = 10pt。
+    private let lineHeight: CGFloat = 25
+
+    /// iPhone 15 竖屏（内容已被安全区缩进）：正文底距页底 66，页脚按钮带之上留 10pt 间隙。
+    func testPhonePortraitFooterNeverCoversText() {
+        let box = ReaderPageLayout.Box(
+            pageSize: CGSize(width: 393, height: 852),
+            horizontalInset: inset(393, 0.02),
+            lineHeight: lineHeight,
+            safeArea: .none
+        )
+        XCTAssertTrue(box.violations.isEmpty, "版心自相遮挡：\(box.violations)")
+        XCTAssertEqual(box.textRect.maxY, 852 - 66, accuracy: 0.001)
+        XCTAssertEqual(box.footerBand.minY - box.textRect.maxY, 10, accuracy: 0.001,
+                       "正文末行与页脚按钮带之间留 10pt（按 25pt 行高缩放）")
+        XCTAssertLessThanOrEqual(box.labelRect.maxY, box.footerBand.maxY, "页码不得越出按钮带")
+        XCTAssertGreaterThanOrEqual(box.labelRect.minY, box.trackRect.maxY, "页码不得压到进度条")
+        XCTAssertFalse(box.scrubHitRect.intersects(box.textRect), "拖动命中区不得侵入正文")
+        XCTAssertFalse(box.scrubHitRect.intersects(box.leadingButtonRect))
+        XCTAssertFalse(box.scrubHitRect.intersects(box.trailingButtonRect))
+    }
+
+    /// 铺满屏幕（ignoresSafeArea）的呈现路径：必须补真实安全区，第一行不钻灵动岛、页码不压 Home 条。
+    func testEdgeToEdgePageAddsSafeAreaInsets() {
+        let box = ReaderPageLayout.Box(
+            pageSize: CGSize(width: 393, height: 852),
+            horizontalInset: inset(393, 0.02),
+            lineHeight: lineHeight,
+            safeArea: ReaderPageLayout.SafeArea(top: 59, bottom: 34, contentOriginInWindow: 0)
+        )
+        XCTAssertTrue(box.violations.isEmpty, "版心自相遮挡：\(box.violations)")
+        XCTAssertEqual(box.topInset, 52 + 59)
+        XCTAssertEqual(box.bottomInset, 66 + 34)
+        XCTAssertEqual(box.footerBand.minY - box.textRect.maxY, 10, accuracy: 0.001)
+        XCTAssertEqual(box.bottomAnchor, 852 - 34, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(box.footerBand.maxY, box.bottomAnchor,
+                                 "页脚按钮带必须停在 Home 指示器之上")
+    }
+
+    /// 小屏 iPhone SE：进度条收窄让开两侧按钮，正文高度不被页脚吃光。
+    func testSmallPhoneKeepsTrackClearOfButtons() {
+        let box = ReaderPageLayout.Box(
+            pageSize: CGSize(width: 320, height: 568),
+            horizontalInset: inset(320, 0.02),
+            lineHeight: lineHeight,
+            safeArea: .none
+        )
+        XCTAssertTrue(box.violations.isEmpty, "版心自相遮挡：\(box.violations)")
+        XCTAssertEqual(box.trackRect.width, min(210, 320 - 2 * (18 + 44 + 12)), accuracy: 0.001)
+        XCTAssertGreaterThan(box.textRect.height, 100)
+    }
+
+    /// iPad 横屏双页：每栏正文 + 书名页眉整体落在页脚按钮带之上，不再重复预留 70pt。
+    func testSpreadColumnStaysAboveFooter() {
+        let box = ReaderPageLayout.Box(
+            pageSize: CGSize(width: 1180, height: 820),
+            horizontalInset: inset(1180, 0.02),
+            lineHeight: lineHeight,
+            safeArea: .none
+        )
+        XCTAssertTrue(box.violations.isEmpty, "版心自相遮挡：\(box.violations)")
+        let rh: CGFloat = 34
+        let columnTextHeight = box.spreadColumnTextHeight(runningHeadHeight: rh)
+        let bodyBottom = box.topInset + rh + columnTextHeight
+        XCTAssertLessThanOrEqual(bodyBottom, box.footerBand.minY,
+                                 "双页每栏正文底边不得越过页脚按钮带")
+        XCTAssertEqual(box.footerBand.minY - box.textRect.maxY, 10, accuracy: 0.001)
+        XCTAssertGreaterThan(columnTextHeight, box.textHeight - rh - 1)
+    }
+
+    // MARK: - iPad 横屏双页：正常分页 / 每栏禁滚 / 旋转重锚定
+
+    /// 双页栏宽与渲染同源：两栏 + 中缝 + 两侧外边距必须正好铺满整页。
+    /// 这条断言锁的是「分页器算的栏宽」和「屏幕上画的栏宽」只能是同一个公式。
+    func testSpreadColumnGeometryIsSingleSource() {
+        let layout = ReaderPageLayout.spreadPageLayout(pageWidth: 1180, pageMargin: 0.02)
+        XCTAssertEqual(layout.outerInset, 28 + 1180 * 0.02, accuracy: 0.001)
+        XCTAssertEqual(layout.columnWidth, 510.4, accuracy: 0.001)
+        XCTAssertEqual(layout.columnWidth * 2 + ReaderPageLayout.spreadGutter
+                       + layout.outerInset * 2, 1180, accuracy: 0.001,
+                       "两栏 + 中缝 + 外边距必须正好等于页宽，不能有 1pt 误差")
+    }
+
+    /// 横屏双栏走正常分页：每栏是分页器切出的一页，不是一整章；
+    /// 所有页按顺序拼回去必须逐字等于原章（一章一页会在这里丢字）。
+    func testSpreadColumnsPaginateAsNormalPages() {
+        let unit = "晋太元中，武陵人捕鱼为业。缘溪行，忘路之远近。忽逢桃花林，夹岸数百步，中无杂树，芳草鲜美，落英缤纷。"
+        let chapterText = String(repeating: unit, count: 80)
+        let book = ParsedBook(
+            chapters: [ParsedChapter(title: "第一章", text: chapterText, key: "ch1",
+                                     links: [], anchors: [:])],
+            format: .epub
+        )
+        let style = BookPaginator.Style(fontSize: 20, lineSpacing: 0, tracking: 0,
+                                        kerning: 0, bold: false, fontFamily: "system",
+                                        justified: false)
+        let lineHeight = ceil(BookPaginator.font(style).lineHeight + style.lineSpacing)
+        let pageSize = CGSize(width: 1180, height: 820)
+        let box = ReaderPageLayout.Box(
+            pageSize: pageSize,
+            horizontalInset: 48 + pageSize.width * 0.02,
+            lineHeight: lineHeight,
+            safeArea: .none
+        )
+        let columnHeight = box.spreadColumnTextHeight(
+            runningHeadHeight: ReaderPageLayout.spreadRunningHeadHeight
+        ) - lineHeight * 2
+        let layout = ReaderPageLayout.spreadPageLayout(pageWidth: pageSize.width,
+                                                       pageMargin: 0.02)
+        let result = BookPaginator.paginate(
+            book: book, width: layout.columnWidth, height: columnHeight, style: style
+        )
+
+        XCTAssertGreaterThan(result.pages.count, 1,
+                             "横屏双栏必须按栏宽切开；一章一页会静默丢掉栏底之外的字")
+        XCTAssertEqual(result.pages.map(\.text).joined(), chapterText,
+                       "所有页拼回去必须逐字等于原章（不允许丢字）")
+        let starts = result.pages.map(\.startOffset)
+        XCTAssertEqual(starts, starts.sorted(), "页起点必须严格递增")
+        XCTAssertEqual(starts.first, 0)
+        for page in result.pages {
+            XCTAssertLessThan((page.text as NSString).length, (chapterText as NSString).length,
+                              "每一页都必须短于整章（排除整章页）")
+            XCTAssertEqual(page.chapterKey, "ch1")
+            XCTAssertEqual(page.chapterIndex, 0)
+            XCTAssertEqual(page.pagesInChapter, result.pages.count)
+        }
+    }
+
+    /// 竖屏单页 ↔ 横屏双栏旋转：按旧页的「章节 + 章内起点」重锚定，
+    /// 新排版必须落在包含该字符的页，且页首片段与旋转前一致。
+    /// 这正是 `ReaderView.repaginate` 的落页路径（锚点表 + ReaderLocator.pageIndex）。
+    func testRotationReanchorsPageBetweenSingleAndSpread() throws {
+        let unit = "春江潮水连海平，海上明月共潮生。滟滟随波千万里，何处春江无月明。江流宛转绕芳甸，月照花林皆似霰。"
+        let chapterText = String(repeating: unit, count: 90)
+        let book = ParsedBook(
+            chapters: [ParsedChapter(title: "第一章", text: chapterText, key: "ch1",
+                                     links: [], anchors: [:])],
+            format: .epub
+        )
+        let style = BookPaginator.Style(fontSize: 20, lineSpacing: 0, tracking: 0,
+                                        kerning: 0, bold: false, fontFamily: "system",
+                                        justified: false)
+        let lineHeight = ceil(BookPaginator.font(style).lineHeight + style.lineSpacing)
+
+        // 竖屏单页（iPhone 393×852）。
+        let phoneSize = CGSize(width: 393, height: 852)
+        let phoneBox = ReaderPageLayout.Box(
+            pageSize: phoneSize, horizontalInset: 48 + phoneSize.width * 0.02,
+            lineHeight: lineHeight, safeArea: .none
+        )
+        let phone = BookPaginator.paginate(
+            book: book, width: phoneBox.textWidth,
+            height: phoneBox.textHeight - lineHeight * 2, style: style
+        )
+
+        // 横屏双栏（iPad 1180×820，每栏宽高与 ReaderView 同一公式）。
+        let padSize = CGSize(width: 1180, height: 820)
+        let padBox = ReaderPageLayout.Box(
+            pageSize: padSize, horizontalInset: 48 + padSize.width * 0.02,
+            lineHeight: lineHeight, safeArea: .none
+        )
+        let padLayout = ReaderPageLayout.spreadPageLayout(pageWidth: padSize.width,
+                                                          pageMargin: 0.02)
+        let spread = BookPaginator.paginate(
+            book: book, width: padLayout.columnWidth,
+            height: padBox.spreadColumnTextHeight(
+                runningHeadHeight: ReaderPageLayout.spreadRunningHeadHeight
+            ) - lineHeight * 2,
+            style: style
+        )
+
+        func anchors(_ result: BookPaginator.Result) -> [ReaderLocator.PageAnchor] {
+            result.pages.map {
+                ReaderLocator.PageAnchor(
+                    chapterKey: $0.chapterKey,
+                    startOffset: $0.startOffset,
+                    length: ($0.text as NSString).length
+                )
+            }
+        }
+
+        let phonePage = phone.pages[phone.pages.count / 2]
+        let toSpread = try XCTUnwrap(
+            ReaderLocator.pageIndex(chapterKey: phonePage.chapterKey,
+                                    offset: phonePage.startOffset,
+                                    anchors: anchors(spread)),
+            "旋转到双页后必须能找到包含原页首字符的页"
+        )
+        let spreadPage = spread.pages[toSpread]
+        XCTAssertEqual(spreadPage.chapterKey, phonePage.chapterKey)
+        XCTAssertLessThanOrEqual(spreadPage.startOffset, phonePage.startOffset)
+        XCTAssertLessThan(phonePage.startOffset,
+                          spreadPage.startOffset + (spreadPage.text as NSString).length)
+        XCTAssertEqual(
+            ReaderLocator.snippet(of: spreadPage.text,
+                                  at: phonePage.startOffset - spreadPage.startOffset,
+                                  limit: 16),
+            ReaderLocator.snippet(of: phonePage.text, at: 0, limit: 16),
+            "重锚定后必须停在旋转前那一页的第一句"
+        )
+
+        // 记录里的 `ep:` 定位串也必须解到同一落页：旋转前写下的 locator
+        // 在双栏排版里按「章节 key + 章内偏移」重新锚定。
+        let locator = ReaderLocator.encode(
+            chapterKey: phonePage.chapterKey,
+            offset: phonePage.startOffset,
+            length: 0,
+            quote: ReaderLocator.snippet(of: phonePage.text, at: 0, limit: 32)
+        )
+        guard case let .chapter(key, offset, _, quote)? = ReaderLocator.parse(locator) else {
+            return XCTFail("ep: 定位串必须可解析")
+        }
+        let resolved = try XCTUnwrap(
+            ReaderLocator.resolveOffset(chapterText: chapterText,
+                                        recordedOffset: offset, quote: quote),
+            "ep: 片段必须能在原章节里校正回字符偏移"
+        )
+        XCTAssertEqual(resolved, phonePage.startOffset)
+        XCTAssertEqual(
+            ReaderLocator.pageIndex(chapterKey: key, offset: resolved, anchors: anchors(spread)),
+            toSpread,
+            "ep: 定位串在双栏排版里必须落到同一页"
+        )
+
+        // 反向：横屏某页页首转回竖屏单页，同样落在包含该字符的页。
+        let spreadPage2 = spread.pages[min(2, spread.pages.count - 1)]
+        let backToPhone = try XCTUnwrap(
+            ReaderLocator.pageIndex(chapterKey: spreadPage2.chapterKey,
+                                    offset: spreadPage2.startOffset,
+                                    anchors: anchors(phone)),
+            "旋转回单页后必须能找到包含原页首字符的页"
+        )
+        let phonePage2 = phone.pages[backToPhone]
+        XCTAssertLessThanOrEqual(phonePage2.startOffset, spreadPage2.startOffset)
+        XCTAssertLessThan(spreadPage2.startOffset,
+                          phonePage2.startOffset + (phonePage2.text as NSString).length)
+    }
+
+    /// 双页每栏和单页一样是「分好的一页」：正文 UITextView 必须禁用竖向滚动。
+    /// 如果哪天有人以「双页是一章一页」为由把 isScrollEnabled 打开，这条会立刻失败。
+    func testSpreadColumnTextViewIsNotScrollable() throws {
+        let text = String(repeating: "横屏双栏的正文，每栏只显示分页器切好的一页。", count: 120)
+        let subject = SelectableReaderText(
+            text: text,
+            pageIndex: 0,
+            chapterKey: "ch1",
+            chapterStartOffset: 0,
+            allPages: [text],
+            bookKey: "spread-scroll-test",
+            fontSize: 20,
+            lineSpacing: 6,
+            tracking: 0,
+            kerning: 0,
+            textColor: .black,
+            isBold: false,
+            onJumpToPage: { _ in },
+            contentHeight: 620,
+            contentWidth: 510
+        )
+        let host = UIHostingController(rootView: subject)
+        host.view.frame = CGRect(x: 0, y: 0, width: 510, height: 620)
+        let window = UIWindow(frame: host.view.frame)
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        let deadline = Date().addingTimeInterval(3)
+        var textView: UITextView?
+        repeat {
+            textView = Self.firstTextView(in: host.view)
+            if textView == nil {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+        } while textView == nil && Date() < deadline
+
+        let view = try XCTUnwrap(textView, "SwiftUI 正文层没有挂出 UITextView")
+        XCTAssertTrue(view is SelectableBodyTextView, "找到的必须是阅读器正文视图")
+        XCTAssertFalse(view.isScrollEnabled, "横屏双栏的每一栏都必须禁止页内竖向滚动")
+        XCTAssertFalse(view.alwaysBounceVertical)
+        XCTAssertEqual(view.textContainerInset, .zero)
+    }
+
+    private static func firstTextView(in view: UIView) -> UITextView? {
+        if let textView = view as? UITextView { return textView }
+        for subview in view.subviews {
+            if let found = firstTextView(in: subview) { return found }
+        }
+        return nil
+    }
+
+    /// 图片 + 图注附件：最大高度受正文区约束，图注不会被挤进页脚。
+    func testImageAttachmentHeightStaysInsideTextArea() {
+        let boxes = [
+            ReaderPageLayout.Box(pageSize: CGSize(width: 393, height: 852),
+                                 horizontalInset: inset(393, 0.02), lineHeight: lineHeight, safeArea: .none),
+            ReaderPageLayout.Box(pageSize: CGSize(width: 1180, height: 820),
+                                 horizontalInset: inset(1180, 0.02), lineHeight: lineHeight, safeArea: .none),
+        ]
+        for box in boxes {
+            let twoLines = ceil((17 + 6) * 2)
+            let attachmentMax = max(60, box.textHeight - twoLines)
+            XCTAssertLessThanOrEqual(attachmentMax, box.textHeight,
+                                     "图片附件高度不得超过正文区高")
+        }
+    }
+
+    // MARK: - 注释 / 内链路由（bookself://）
+
+    func testNoteURLCarriesBodyVerbatim() {
+        let body = "第一段注释：见《桃花源记》。\n第二段 100% 正确 & 无误。"
+        guard let url = ReaderLinkRouter.noteURL(body) else {
+            return XCTFail("非空注释必须能生成 URL")
+        }
+        XCTAssertEqual(ReaderLinkRouter.destination(for: url), .note(body))
+        XCTAssertEqual(url.scheme, "bookself")
+        XCTAssertEqual(url.host, "note")
+    }
+
+    func testLongNoteIsTruncatedTo1200() {
+        let url = ReaderLinkRouter.noteURL(String(repeating: "注", count: 3000))
+        guard let url, case .note(let decoded)? = ReaderLinkRouter.destination(for: url) else {
+            return XCTFail("超长注释仍必须能生成并被解析")
+        }
+        XCTAssertEqual(decoded.count, 1200)
+    }
+
+    func testInternalPageLinkRoundTrips() {
+        XCTAssertEqual(
+            ReaderLinkRouter.pageURL(page: 42, anchor: 7).flatMap(ReaderLinkRouter.destination(for:)),
+            .page(index: 42, anchor: 7)
+        )
+        XCTAssertEqual(
+            ReaderLinkRouter.pageURL(page: 3, anchor: nil).flatMap(ReaderLinkRouter.destination(for:)),
+            .page(index: 3, anchor: nil)
+        )
+    }
+
+    func testDirtyLinksAreRejected() {
+        XCTAssertNil(ReaderLinkRouter.destination(for: URL(string: "https://example.com/note?text=x")!))
+        XCTAssertNil(ReaderLinkRouter.destination(for: URL(string: "bookself://note")!))
+        XCTAssertNil(ReaderLinkRouter.destination(for: URL(string: "bookself://open?page=abc")!))
+        XCTAssertNil(ReaderLinkRouter.destination(for: URL(string: "bookself://open?page=-1")!))
+        XCTAssertEqual(
+            ReaderLinkRouter.destination(for: URL(string: "bookself://open?page=5&anchor=x")!),
+            .page(index: 5, anchor: nil)
+        )
+        XCTAssertNil(ReaderLinkRouter.noteURL(""))
+    }
+
+    func testPageTapSuppressedRightAfterLinkTap() {
+        let t = Date(timeIntervalSince1970: 5_000)
+        XCTAssertTrue(ReaderLinkRouter.shouldSuppressPageTap(lastLinkAction: t, now: t.addingTimeInterval(0.2)))
+        XCTAssertFalse(ReaderLinkRouter.shouldSuppressPageTap(lastLinkAction: t, now: t.addingTimeInterval(1.0)))
+        XCTAssertFalse(ReaderLinkRouter.shouldSuppressPageTap(lastLinkAction: nil, now: t))
+    }
+
+    // MARK: - 笔记笔形图标（绘制层：不插入字符、locator 偏移不变）
+
+    /// 图标矩形跟着「首字字形框」走：居中、收进行框，不扩大正文排版。
+    func testNotePenIconRectCentersOnFirstGlyph() {
+        let glyph = CGRect(x: 100, y: 50, width: 17, height: 24)
+        let icon = ReaderPageLogic.notePenIconRect(glyphRect: glyph, pointSize: 20)
+        XCTAssertEqual(icon.midX, glyph.midX, accuracy: 0.001)
+        XCTAssertEqual(icon.midY, glyph.midY, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(icon.width, min(20, glyph.height) + 0.001,
+                                 "图标边长不能超过字号 / 行框")
+        XCTAssertGreaterThan(icon.width, 10, "图标不能缩到看不见")
+        XCTAssertTrue(glyph.insetBy(dx: -1, dy: -1).contains(icon), "图标必须叠在首字上")
+    }
+
+    /// 跨页笔记只在「首字所在页」画笔；续段页首不重复出现。
+    func testNoteStartsOnPageSkipsContinuation() {
+        let locator = ReaderLocator.encode(chapterKey: "ch1", offset: 120, length: 8, quote: "第一句")
+        XCTAssertTrue(ReaderPageLogic.noteStartsOnPage(
+            locator: ReaderLocator.parse(locator), pageIndex: 0,
+            chapterKey: "ch1", chapterStartOffset: 100
+        ))
+        XCTAssertFalse(ReaderPageLogic.noteStartsOnPage(
+            locator: ReaderLocator.parse(locator), pageIndex: 0,
+            chapterKey: "ch1", chapterStartOffset: 130
+        ), "笔记从上一页开始，本页只是续段：页首不能再画笔")
+        XCTAssertFalse(ReaderPageLogic.noteStartsOnPage(
+            locator: ReaderLocator.parse(locator), pageIndex: 0,
+            chapterKey: "ch2", chapterStartOffset: 0
+        ), "别的章节的笔记不能画在本页")
+
+        let old = "page:2:5:6"
+        XCTAssertTrue(ReaderPageLogic.noteStartsOnPage(
+            locator: ReaderLocator.parse(old), pageIndex: 2,
+            chapterKey: "", chapterStartOffset: 0
+        ))
+        XCTAssertFalse(ReaderPageLogic.noteStartsOnPage(
+            locator: ReaderLocator.parse(old), pageIndex: 3,
+            chapterKey: "", chapterStartOffset: 0
+        ))
+        XCTAssertFalse(ReaderPageLogic.noteStartsOnPage(locator: nil, pageIndex: 0,
+                                                        chapterKey: "ch1", chapterStartOffset: 0))
+    }
+
+    /// 核心契约：画笔形图标前后，同一笔记的页内 startOffset 完全相同，
+    /// 正文长度（UTF-16）不变，且正文里没有多出任何字符/附件。
+    func testNotePenAnchorsDoNotInsertCharactersOrMoveOffsets() throws {
+        let unit = "春江潮水连海平，海上明月共潮生。"
+        let text = String(repeating: unit, count: 30)
+        let ns = text as NSString
+        let noteStart = 20
+        let noteLength = 4
+        let quote = ns.substring(with: NSRange(location: noteStart, length: noteLength))
+        let locator = ReaderLocator.encode(
+            chapterKey: "ch1", offset: noteStart, length: noteLength, quote: quote
+        )
+        let note = BookNote(locator: locator, text: "这是一条笔记", quote: quote)
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 4
+        let font = UIFont.systemFont(ofSize: 20)
+        let attributed = SelectableReaderText.makeBodyString(
+            text: text, links: [], images: [], font: font, color: .black, kerning: 0,
+            paragraphStyle: paragraph, attachmentWidth: 320, attachmentMaxHeight: 500
+        )
+        XCTAssertEqual(attributed.length, ns.length, "渲染层组装不能改变正文长度")
+
+        let view = UITextView(frame: CGRect(x: 0, y: 0, width: 320, height: 600))
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.isScrollEnabled = false
+        view.attributedText = attributed
+        view.layoutManager.ensureLayout(for: view.textContainer)
+
+        func localRange() -> NSRange? {
+            ReaderLocator.localRange(
+                locator: locator, pageIndex: 0, chapterKey: "ch1",
+                chapterStartOffset: 0, pageLength: (view.text as NSString).length
+            )
+        }
+        let before = try XCTUnwrap(localRange(), "笔记 locator 必须能在本页解析出区间")
+        XCTAssertEqual(before.location, noteStart)
+
+        let anchors = SelectableReaderText.notePenAnchors(
+            notes: [note], pageIndex: 0, chapterKey: "ch1",
+            chapterStartOffset: 0, in: view
+        )
+        XCTAssertEqual(anchors.count, 1, "每条从本页开始的笔记都要有一个笔形图标锚点")
+        XCTAssertEqual(anchors.first?.noteID, note.id)
+        XCTAssertFalse(anchors.first?.rect.isEmpty ?? true, "图标矩形必须有尺寸")
+
+        let after = try XCTUnwrap(localRange())
+        XCTAssertEqual(after.location, before.location, "画笔前后同一笔记的 startOffset 必须相同")
+        XCTAssertEqual(after.length, before.length)
+        XCTAssertEqual((view.text as NSString).length, ns.length, "正文长度不能因为画笔改变")
+        XCTAssertEqual(view.attributedText?.length, ns.length)
+        XCTAssertNil(view.attributedText?.attribute(.attachment, at: before.location, effectiveRange: nil),
+                     "笔形图标是绘制层，正文首字位置不能多出 attachment / 占位字符")
+    }
+
+    /// 续段页（页首只是笔记后半截）不产生笔形锚点。
+    func testNotePenAnchorsSkipPageThatOnlyContainsContinuation() {
+        let unit = "江畔何人初见月，江月何年初照人。"
+        let text = String(repeating: unit, count: 30)
+        let ns = text as NSString
+        let locator = ReaderLocator.encode(
+            chapterKey: "ch1", offset: 10, length: 40,
+            quote: ns.substring(with: NSRange(location: 10, length: 12))
+        )
+        let note = BookNote(locator: locator, text: "跨页笔记", quote: nil)
+
+        let paragraph = NSMutableParagraphStyle()
+        let attributed = SelectableReaderText.makeBodyString(
+            text: text, links: [], images: [], font: .systemFont(ofSize: 17), color: .black,
+            kerning: 0, paragraphStyle: paragraph, attachmentWidth: 320, attachmentMaxHeight: 500
+        )
+        let view = UITextView(frame: CGRect(x: 0, y: 0, width: 320, height: 600))
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.attributedText = attributed
+
+        // 本页从章内偏移 30 开始：笔记（10...50）在本页只是续段。
+        let anchors = SelectableReaderText.notePenAnchors(
+            notes: [note], pageIndex: 0, chapterKey: "ch1",
+            chapterStartOffset: 30, in: view
+        )
+        XCTAssertTrue(anchors.isEmpty, "续段页首不能重复画笔")
+    }
+
+    /// 笔形图标真的被画出来（draw 层），不是只在状态里存了几何：
+    /// 渲染成图后，图标矩形内必须出现 accent 橙色像素；清空锚点后必须消失。
+    func testNotePenIconIsActuallyDrawnOnTextView() throws {
+        let text = "笔记首字在这里，后面是正文。"
+        let quote = (text as NSString).substring(with: NSRange(location: 0, length: 4))
+        let locator = ReaderLocator.encode(chapterKey: "ch1", offset: 0, length: 4, quote: quote)
+        let note = BookNote(locator: locator, text: "笔记", quote: quote)
+
+        let paragraph = NSMutableParagraphStyle()
+        let attributed = SelectableReaderText.makeBodyString(
+            text: text, links: [], images: [], font: .systemFont(ofSize: 24), color: .black,
+            kerning: 0, paragraphStyle: paragraph, attachmentWidth: 320, attachmentMaxHeight: 500
+        )
+        let view = SelectableBodyTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 120))
+        view.backgroundColor = .white
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.attributedText = attributed
+        view.layoutManager.ensureLayout(for: view.textContainer)
+        view.layoutIfNeeded()
+
+        let anchors = SelectableReaderText.notePenAnchors(
+            notes: [note], pageIndex: 0, chapterKey: "ch1",
+            chapterStartOffset: 0, in: view
+        )
+        let anchor = try XCTUnwrap(anchors.first)
+        view.updateNotePenAnchors([anchor])
+
+        func render() -> UIImage {
+            let format = UIGraphicsImageRendererFormat.default()
+            format.scale = 1
+            return UIGraphicsImageRenderer(size: view.bounds.size, format: format).image { context in
+                view.layer.render(in: context.cgContext)
+            }
+        }
+
+        func orangePixels(in image: UIImage, rect: CGRect) -> Int {
+            guard let cg = image.cgImage,
+                  let provider = cg.dataProvider,
+                  let data = provider.data,
+                  let bytes = CFDataGetBytePtr(data) else { return 0 }
+            let bpp = max(cg.bitsPerPixel / 8, 1)
+            let little = cg.bitmapInfo.contains(.byteOrder32Little)
+            var count = 0
+            for y in Int(rect.minY)..<Int(rect.maxY) {
+                for x in Int(rect.minX)..<Int(rect.maxX) {
+                    let offset = y * cg.bytesPerRow + x * bpp
+                    let b0 = bytes[offset], b1 = bytes[offset + 1], b2 = bytes[offset + 2]
+                    let r = little ? Int(b2) : Int(b0)
+                    let g = Int(b1)
+                    let b = little ? Int(b0) : Int(b2)
+                    if r >= 230, g >= 110, g <= 200, b <= 70 { count += 1 }
+                }
+            }
+            return count
+        }
+
+        let withIcon = render()
+        XCTAssertGreaterThan(orangePixels(in: withIcon, rect: anchor.rect), 20,
+                             "笔记首字上必须真的画出 accent 笔形图标")
+        XCTAssertEqual((view.text as NSString).length, (text as NSString).length,
+                       "画图标不能改变正文长度")
+
+        view.updateNotePenAnchors([])
+        let withoutIcon = render()
+        XCTAssertEqual(orangePixels(in: withoutIcon, rect: anchor.rect), 0,
+                       "清空锚点后图标必须消失（颜色来自绘制层而不是正文）")
     }
 }

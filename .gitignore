@@ -20,3 +20,7 @@ verify/update-mock/server.log
 
 # 系统
 .DS_Store
+
+# JVM 崩溃日志与本地编译产物（不入库）
+hs_err_pid*.log
+ReaderLogicVerify/runner

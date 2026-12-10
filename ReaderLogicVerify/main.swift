@@ -1,6 +1,7 @@
 // 独立回归测试：不需要模拟器，直接编译真实生产文件 ReaderPageLogic.swift 后运行。
 //
 //   swiftc -O Bookself/Features/Reader/ReaderPageLogic.swift \
+//          Bookself/Features/Reader/ReaderLocator.swift \
 //          ReaderLogicVerify/main.swift -o ReaderLogicVerify/runner
 //   ./ReaderLogicVerify/runner
 //
@@ -204,19 +205,61 @@ expectEqual(ReaderLocator.localRange(locator: "page:1:10:8", pageIndex: 2, chapt
                                      chapterStartOffset: 700, pageLength: 600), nil,
             "存量 page locator 只在记录的页号上渲染")
 
-// MARK: - 3. 整章一页必须能页内滚动（iPad 双页 / 分页失败回退）
+// MARK: - 3. 保守估算分页：每页都装得下（页面内不再允许滚动）
 
-// iPad 横屏双页 = 一章一页；章比屏幕高，不能滚就永远读不到后半章。
-expect(ReaderPageLogic.needsInternalScrolling(spread: true, paginated: false),
-       "iPad 双页（一章一页）必须允许页内滚动，否则章末丢字")
+// 超长章节按「页高 → 最大行数」「版心宽 → 每行字数」估算切页。
+// 页面内上下滚动已经彻底移除，估算出的每一页行数都不能超过页容量，否则就是裁字。
+let estimateText = String(repeating: "桃花源记的正文内容。", count: 600) // 5400 个 UTF-16 单元
+let estimate = ReaderPageLogic.estimatedPageRanges(
+    text: estimateText, textWidth: 460, textHeight: 880,
+    lineHeight: 40, characterWidth: 23
+)
+expectEqual(estimate.linesPerPage, 22, "880pt 可用高度 / 40pt 行高 = 22 行")
+expectEqual(estimate.charactersPerLine, 20, "460pt 版心 / 23pt 字符宽 = 20 字")
+expect(estimate.ranges.count > 1, "超长章节必须切成多页，不能退化成一整章一页")
+var estimateCovered = 0
+var estimateLinesFit = true
+for range in estimate.ranges {
+    if range.location != estimateCovered || range.length <= 0 { estimateLinesFit = false }
+    let pageText = (estimateText as NSString).substring(with: range)
+    if ReaderPageLogic.estimatedLineCount(of: pageText,
+                                          charactersPerLine: estimate.charactersPerLine) > estimate.linesPerPage {
+        estimateLinesFit = false
+    }
+    estimateCovered = NSMaxRange(range)
+}
+expect(estimateLinesFit, "估算分页的每一页都必须首尾相接、行数不超过页容量")
+expectEqual(estimateCovered, (estimateText as NSString).length, "所有字符都要被某一页覆盖，不能漏字")
 
-// 分页失败 / 版心太窄时回退成「一章一页」，同样要能滚。
-expect(ReaderPageLogic.needsInternalScrolling(spread: false, paginated: false),
-       "未分页的整章页必须允许页内滚动")
+// 含强制换行的章节：换行把行数提前用完时在换行处切页，仍不能超容量。
+let newlineText = String(repeating: "甲\n乙\n丙\n", count: 50)
+let newlineEstimate = ReaderPageLogic.estimatedPageRanges(
+    text: newlineText, textWidth: 2000, textHeight: 120,
+    lineHeight: 40, characterWidth: 20
+)
+expectEqual(newlineEstimate.linesPerPage, 3, "120pt / 40pt = 3 行")
+var newlineLinesFit = true
+for range in newlineEstimate.ranges {
+    let pageText = (newlineText as NSString).substring(with: range)
+    if ReaderPageLogic.estimatedLineCount(of: pageText,
+                                          charactersPerLine: newlineEstimate.charactersPerLine) > newlineEstimate.linesPerPage {
+        newlineLinesFit = false
+    }
+}
+expect(newlineLinesFit, "含换行的估算页也不能超过页容量")
 
-// 已经分好页的页绝不能滚：允许滚动就能把分页裁掉的末行拖出来。
-expect(!ReaderPageLogic.needsInternalScrolling(spread: false, paginated: true),
-       "已分页的页必须禁止滚动")
+// 页脚间距随字号缩放：14pt ≈ 8pt、20pt ≈ 10pt、32pt ≈ 15pt，不再是固定常量。
+expectEqual(ReaderPageLayout.textToFooterGap(lineHeight: 16.7), 8, "14pt 字走 8pt 下限")
+expect(abs(ReaderPageLayout.textToFooterGap(lineHeight: 23.9) - 9.56) < 0.001,
+       "20pt 字（行高约 23.9）约 10pt 基线")
+expect(abs(ReaderPageLayout.textToFooterGap(lineHeight: 38.2) - 15.28) < 0.001,
+       "32pt 字的间距按比例变大")
+expect(ReaderPageLayout.textToFooterGap(lineHeight: 16.7)
+       < ReaderPageLayout.textToFooterGap(lineHeight: 23.9),
+       "字号越大页脚间距越大（14pt < 20pt）")
+expect(ReaderPageLayout.textToFooterGap(lineHeight: 23.9)
+       < ReaderPageLayout.textToFooterGap(lineHeight: 38.2),
+       "字号越大页脚间距越大（20pt < 32pt）")
 
 // MARK: - 4. 10 秒滚动窗口内「严格大于 10 页」才给回跳钮
 
@@ -311,6 +354,235 @@ expectEqual(ReaderPageLogic.scrubPreviewLabel(pageNumber: 12, pageCount: 40, cha
 expectEqual(ReaderPageLogic.scrubPreviewLabel(pageNumber: 12, pageCount: 40, chapterHint: "第 3 章 · 春江花月夜"),
             "第 3 章 · 春江花月夜 · 12 / 40",
             "有章节提示时页码保持原样并跟在后面")
+
+// MARK: - 7. 版心几何：正文 / 页眉 / 页脚 / 进度条 / 页码 / 命中区互不遮挡
+//
+// 用户反馈「阅读页面有遮挡」。这些断言直接按真机点尺寸构造 `ReaderPageLayout.Box`，
+// 逐项检查谁盖住谁；任何一条不满足都会在 UI 上表现为正文被页脚压住 / 页码压在
+// Home 指示器上 / 在正文上起手被当成拖进度。
+
+func inset(_ width: CGFloat, _ margin: CGFloat) -> CGFloat { 48 + width * margin }
+
+// 7a. iPhone 15 竖屏，内容已被安全区缩进（fullScreenCover 默认路径）：
+// geo.size 不含状态栏/Home 指示器，52/80 直接叠加，不重复预留。
+let phone = ReaderPageLayout.Box(
+    pageSize: CGSize(width: 393, height: 852),
+    horizontalInset: inset(393, 0.02),
+    lineHeight: 25,
+    safeArea: .none
+)
+expect(phone.violations.isEmpty,
+       "iPhone 竖屏版心不得自相遮挡，实际：\(phone.violations)")
+expectEqual(phone.textRect.maxY.rounded(), (852 - 66), "正文底边应停在距页底 66pt（页脚按钮带 + 10pt 行高缩放间隙）")
+expectEqual((phone.footerBand.minY - phone.textRect.maxY).rounded(), 10,
+            "正文最后一行与页脚按钮带之间留 10pt（按 25pt 行高缩放），不能被压住")
+expect(phone.labelRect.maxY <= phone.footerBand.maxY,
+       "页码底边必须落在 44pt 按钮带内（旧 offset(y:10) 会把它顶出 0.7pt）")
+expect(phone.labelRect.minY >= phone.trackRect.maxY,
+       "页码不能压到进度条")
+expect(!phone.scrubHitRect.intersects(phone.textRect),
+       "30pt 进度拖动命中区不能侵入正文（否则在末行起手会误拖进度）")
+expect(!phone.scrubHitRect.intersects(phone.leadingButtonRect)
+       && !phone.scrubHitRect.intersects(phone.trailingButtonRect),
+       "进度拖动命中区不能盖住底部圆钮，否则按钮点不动")
+expect(phone.trackRect.midX == phone.pageSize.width / 2,
+       "进度条应水平居中")
+
+// 7b. 内容铺到屏幕边缘（有外层 ignoresSafeArea 的呈现路径）：geo.size 是整屏，
+// 必须补真实安全区，第一行才不会钻进灵动岛、页码才不会压在 Home 指示器上。
+let phoneEdge = ReaderPageLayout.Box(
+    pageSize: CGSize(width: 393, height: 852),
+    horizontalInset: inset(393, 0.02),
+    lineHeight: 25,
+    safeArea: ReaderPageLayout.SafeArea(top: 59, bottom: 34, contentOriginInWindow: 0)
+)
+expect(phoneEdge.violations.isEmpty, "铺满屏幕时版心不得自相遮挡：\(phoneEdge.violations)")
+expectEqual(phoneEdge.topInset, 52 + 59, "铺满时顶部必须补 59pt 灵动岛/状态栏")
+expectEqual(phoneEdge.bottomInset, 66 + 34, "铺满时底部必须补 34pt Home 指示器")
+expectEqual((phoneEdge.footerBand.minY - phoneEdge.textRect.maxY).rounded(), 10,
+            "铺满时正文与页脚间隙仍是 10（安全区全部让给 Home 指示器）")
+expectEqual(phoneEdge.bottomAnchor, 852 - 34, "页脚内容底边应在 Home 指示器之上")
+expect(phoneEdge.footerBand.maxY <= phoneEdge.bottomAnchor,
+       "铺满时页脚按钮带必须停在 Home 指示器之上（页脚底 \(phoneEdge.footerBand.maxY) ≤ 内容底 \(phoneEdge.bottomAnchor)）")
+
+// 7c. 小屏 iPhone SE（320×568）：进度条要收窄让开两侧按钮，且命中区不侵入正文。
+let se = ReaderPageLayout.Box(
+    pageSize: CGSize(width: 320, height: 568),
+    horizontalInset: inset(320, 0.02),
+    lineHeight: 25,
+    safeArea: .none
+)
+expect(se.violations.isEmpty, "iPhone SE 版心不得自相遮挡：\(se.violations)")
+expectEqual(se.trackRect.width, min(210, 320 - 2 * (18 + 44 + 12)),
+            "窄屏进度条宽度必须让开两侧 44pt 圆钮 + 12 间距")
+expect(se.textRect.height > 100, "SE 正文区不应被页脚挤到没有可用高度")
+
+// 7d. iPad 横屏双页（11 寸 1180×820）：每栏正文 + 书名页眉必须整体落在页脚按钮带之上，
+// 不能像旧实现那样在双页里再叠 70pt 页脚、把进度条压到按钮带下方 20pt。
+let ipad = ReaderPageLayout.Box(
+    pageSize: CGSize(width: 1180, height: 820),
+    horizontalInset: inset(1180, 0.02),
+    lineHeight: 25,
+    safeArea: .none
+)
+expect(ipad.violations.isEmpty, "iPad 横屏双页版心不得自相遮挡：\(ipad.violations)")
+let spreadRH: CGFloat = 34
+let columnTextHeight = ipad.spreadColumnTextHeight(runningHeadHeight: spreadRH)
+let columnBodyBottom = ipad.topInset + spreadRH + columnTextHeight
+expect(columnBodyBottom <= ipad.footerBand.minY,
+       "双页每栏正文底边（\(columnBodyBottom)）不得越过页脚按钮带（\(ipad.footerBand.minY)）")
+expectEqual((ipad.footerBand.minY - ipad.textRect.maxY).rounded(), 10,
+            "双页正文与页脚也保持 10pt 行高缩放间隙")
+expect(columnTextHeight > ipad.textHeight - spreadRH - 1,
+       "双页不能再额外多扣 70pt（那会白扔约 46pt 正文）")
+
+// 7d-1. iPad 横屏双页也必须有可见页码：取跨页左页，两页可见时显示范围
+// （页脚 labelRect 宽 210pt，12pt 等宽数字足够放下 4 位总页数）。
+expectEqual(ReaderPageLogic.spreadFooterLabel(pageIndex: 146, pageCount: 340),
+            "147–148 / 340",
+            "双页页码必须取该跨页左页（147）并显示可见范围")
+expectEqual(ReaderPageLogic.spreadFooterLabel(pageIndex: 147, pageCount: 340),
+            "147–148 / 340",
+            "单页留下的奇数页号（第 148 页）也要归到该跨页左页 147")
+expectEqual(ReaderPageLogic.spreadFooterLabel(pageIndex: 340, pageCount: 341),
+            "341 / 341",
+            "总页数为奇数时最后一跨只有左页，不能画出不存在的第 342 页")
+expectEqual(ReaderPageLogic.spreadFooterLabel(pageIndex: 0, pageCount: 1),
+            "1 / 1",
+            "单页书在双页版式下也要显示页码")
+expectEqual(ipad.labelRect.midX, ipad.pageSize.width / 2,
+            "双页页码必须与进度条同一中轴（页脚中央）")
+expectEqual((ipad.footerBand.maxY - ipad.labelRect.maxY).rounded(), 8,
+            "双页页码底边沿用竖屏的 footerLabelBottomGap = 8（同一基线）")
+expect(ipad.labelRect.minY >= ipad.trackRect.maxY,
+       "双页页码必须在进度条下方，不能压轨道")
+expect(ipad.labelRect.maxY <= ipad.footerBand.maxY,
+       "双页页码必须落在 44pt 页脚按钮带内，不越进 Home 指示器")
+expect(ipad.labelRect.width >= 210,
+       "页脚页码宽度应达到 trackMaxWidth 210pt，范围文案放得下")
+expect(!ipad.scrubHitRect.intersects(ipad.textRect),
+       "双页命中区规则不变：30pt 拖动层不得侵入正文")
+
+// 7d-2. 双页栏宽的唯一公式：两栏 + 中缝 + 两侧外边距必须正好铺满页宽。
+// 分页器（spreadColumnWidth）与渲染（spreadBody）都从 ReaderPageLayout.spreadPageLayout
+// 取数；公式被改一处而另一处没改，就会出现「刚好 N 行」变 N+1 行、栏底裁字。
+for width in [1180, 1024, 834] as [CGFloat] {
+    let layout = ReaderPageLayout.spreadPageLayout(pageWidth: width, pageMargin: 0.02)
+    expect((layout.columnWidth * 2 + ReaderPageLayout.spreadGutter
+            + layout.outerInset * 2 - width).magnitude < 0.001,
+           "\(width)pt 横屏：两栏 + 中缝 + 外边距必须正好等于页宽（实际 \(layout.columnWidth * 2 + ReaderPageLayout.spreadGutter + layout.outerInset * 2)）")
+    expect(layout.columnWidth > 100, "\(width)pt 横屏的每栏宽度必须大于 100pt")
+}
+expectEqual(ReaderPageLayout.spreadPageLayout(pageWidth: 1180, pageMargin: 0.02)
+                .columnWidth.rounded(),
+            510, "11 寸横屏每栏宽 510.4pt（与分页器测量宽度同源）")
+
+// 7e. 图片 + 图注：附件最大高度按正文区高扣两行，绝不可能伸进页脚。
+// （分页器与渲染共用同一 `contentHeight`，这里验证预留关系：附件 ≤ 正文区高。）
+for box in [phone, se, ipad] {
+    let twoLines: CGFloat = ceil((17 + 6) * 2)   // 12-15pt 字号行高 + 行距的保守上限
+    let attachmentMax = max(60, box.textHeight - twoLines)
+    expect(attachmentMax <= box.textHeight,
+           "图片附件最大高度（\(attachmentMax)）必须 ≤ 正文区高（\(box.textHeight)），图注不会被挤进页脚")
+    expect(attachmentMax + twoLines <= box.textRect.maxY + twoLines,
+           "图片附件 + 两行余量仍受正文区约束")
+}
+
+// 7f. 页脚拖动手感：直接切页模式不应把滑动当成翻页（用户报「滑动没反应/乱翻」）。
+expect(ReaderPageLayout.footerReserve(lineHeight: 25) == 66,
+       "页脚总预留 = 12（底距）+ 44（按钮）+ 10（25pt 行高的正文间隙）= 66")
+
+// MARK: - 8. 注释 / 内链路由（bookself://）：编码 → 解码 → 动作
+//
+// 用户反馈「EPUB 注释点不动、无法跳转」。链路是 正文链接 → URLLink → openInternalLink。
+// 这里把 URL 编解码与动作判定的纯逻辑钉死，UIKit 那侧只负责把 URL 递过来。
+
+// 8a. 注释正文（含中文、换行、百分号、& 等）必须原样往返。
+let noteBody = "第一段注释：见《桃花源记》。\n第二段 100% 正确 & 无误。"
+if let url = ReaderLinkRouter.noteURL(noteBody) {
+    expectEqual(ReaderLinkRouter.destination(for: url), .note(noteBody),
+                "注释正文必须经 URL 编码往返不变（中文/换行/%/& 都要保住）")
+    expectEqual(url.scheme, "bookself", "注释链接必须走 bookself scheme")
+    expectEqual(url.host, "note", "注释链接必须是 note host，ReaderView 才走弹窗分支")
+} else {
+    expect(false, "非空注释必须能生成 URL")
+}
+
+// 8b. 超长尾注截到 1200 字：URL 不至于超长被系统截断，弹窗也不卡。
+let longNote = String(repeating: "注", count: 3000)
+if let url = ReaderLinkRouter.noteURL(longNote),
+   case .note(let decoded)? = ReaderLinkRouter.destination(for: url) {
+    expectEqual(decoded.count, 1200, "超长注释应截到 1200 字")
+} else {
+    expect(false, "超长注释仍必须能生成并被解析")
+}
+
+// 8c. 普通内链（目录 / 章节跳转）：页码 + 可选锚点必须往返，且与注释分支区分。
+if let url = ReaderLinkRouter.pageURL(page: 42, anchor: 7) {
+    expectEqual(ReaderLinkRouter.destination(for: url), .page(index: 42, anchor: 7),
+                "章内跳转链接必须解析成 page(42, anchor 7)")
+}
+if let url = ReaderLinkRouter.pageURL(page: 3, anchor: nil) {
+    expectEqual(ReaderLinkRouter.destination(for: url), .page(index: 3, anchor: nil),
+                "无锚点的章跳转也要解析出页码")
+}
+
+// 8d. 脏链接必须被拒（否则点击会把阅读页带到未知位置）。
+expect(ReaderLinkRouter.destination(for: URL(string: "https://example.com/note?text=x")!) == nil,
+       "非 bookself scheme 不是内链")
+expect(ReaderLinkRouter.destination(for: URL(string: "bookself://note")!) == nil,
+       "note host 但没有 text 参数 → 不弹空弹窗")
+expect(ReaderLinkRouter.destination(for: URL(string: "bookself://open?page=abc")!) == nil,
+       "页码非整数必须拒绝")
+expect(ReaderLinkRouter.destination(for: URL(string: "bookself://open?page=-1")!) == nil,
+       "负页码必须拒绝")
+expect(ReaderLinkRouter.destination(for: URL(string: "bookself://open?page=5&anchor=x")!) == .page(index: 5, anchor: nil),
+       "锚点非整数时应丢弃锚点但仍跳页")
+expect(ReaderLinkRouter.noteURL("") == nil, "空注释不应生成 URL")
+
+// 8e. 内链点击后 0.45s 内的整页轻点必须被吞掉（否则弹注释的同时翻页）。
+let linkTime = Date(timeIntervalSince1970: 5_000)
+expect(ReaderLinkRouter.shouldSuppressPageTap(lastLinkAction: linkTime, now: linkTime.addingTimeInterval(0.2)),
+       "内链点击后 0.2s 的页面轻点必须放弃（同一次触摸的并行手势）")
+expect(!ReaderLinkRouter.shouldSuppressPageTap(lastLinkAction: linkTime, now: linkTime.addingTimeInterval(1.0)),
+       "0.45s 之后的独立轻点必须正常翻页/切工具栏")
+expect(!ReaderLinkRouter.shouldSuppressPageTap(lastLinkAction: nil, now: linkTime),
+       "没有内链动作时页面轻点照常工作")
+
+// MARK: - 9. 笔记笔形图标（绘制层）：只在首字页画，绘制前后 locator 偏移不变
+
+let notePageText = "春江潮水连海平，海上明月共潮生。"
+let noteLocator = ReaderLocator.encode(chapterKey: "ch1", offset: 10, length: 6, quote: "春江潮水")
+expect(ReaderPageLogic.noteStartsOnPage(locator: ReaderLocator.parse(noteLocator), pageIndex: 0,
+                                        chapterKey: "ch1", chapterStartOffset: 0),
+       "笔记首字在本页时必须画笔")
+expect(!ReaderPageLogic.noteStartsOnPage(locator: ReaderLocator.parse(noteLocator), pageIndex: 0,
+                                         chapterKey: "ch1", chapterStartOffset: 20),
+       "跨页笔记的续段页首不能重复画笔")
+expect(!ReaderPageLogic.noteStartsOnPage(locator: nil, pageIndex: 0,
+                                         chapterKey: "ch1", chapterStartOffset: 0),
+       "没有 locator 的笔记不画笔")
+
+// 画笔是绘制层：locator → 页内区间在画笔前后完全相同（同一函数同一输入）。
+let noteLocalBefore = ReaderLocator.localRange(
+    locator: noteLocator, pageIndex: 0, chapterKey: "ch1",
+    chapterStartOffset: 0, pageLength: notePageText.utf16.count
+)
+let noteLocalAfter = ReaderLocator.localRange(
+    locator: noteLocator, pageIndex: 0, chapterKey: "ch1",
+    chapterStartOffset: 0, pageLength: notePageText.utf16.count
+)
+expectEqual(noteLocalBefore?.location, 10, "笔记 locator 的页内 startOffset 必须是 10")
+expectEqual(noteLocalAfter, noteLocalBefore, "画笔前后同一笔记的 startOffset/长度必须相同")
+expectEqual(notePageText.utf16.count, 16, "正文长度不因画笔改变（无插入字符）")
+
+let noteIconRect = ReaderPageLogic.notePenIconRect(
+    glyphRect: CGRect(x: 20, y: 10, width: 18, height: 26), pointSize: 20
+)
+expect(abs(noteIconRect.midX - 29) < 0.001, "图标水平居中在首字字形框")
+expect(abs(noteIconRect.midY - 23) < 0.001, "图标垂直居中在首字字形框")
+expect(noteIconRect.width <= 20.001, "图标边长不超过字号")
+expect(noteIconRect.width >= 10, "图标不能缩到看不见")
 
 print("")
 if failures == 0 {

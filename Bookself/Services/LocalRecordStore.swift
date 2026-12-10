@@ -125,19 +125,46 @@ enum LocalRecordError: LocalizedError {
 
 /// 服务器书的记录：仍然写 `<图书文件夹>/.bookself/records/<bookKey>.json`。
 /// 即使书已经「下载到本机」也只是离线副本，记录依旧写服务器（跨设备共享）。
+///
+/// 带 `settings` 时使用这条 profile 自己的 SMBClient（而不是 `SMBClient.shared`
+/// 的当前连接）：多服务器下，A 服务器的书即使当前激活的是 B，也必须写回 A。
 struct ServerRecordStore: RecordBackend {
     let folderPath: String
+    let settings: ServerSettings?
+    let password: String
+
+    init(folderPath: String) {
+        self.folderPath = folderPath
+        self.settings = nil
+        self.password = ""
+    }
+
+    init(settings: ServerSettings, password: String) {
+        self.folderPath = SMBClient.normalizedPath(settings.folderPath)
+        self.settings = settings
+        self.password = password
+    }
+
+    private var store: SidecarStore {
+        if let settings {
+            return SidecarStore(
+                client: SMBClient(settings: settings, password: password),
+                folderPath: folderPath
+            )
+        }
+        return SidecarStore(folderPath: folderPath)
+    }
 
     func load(key: String) async throws -> BookRecord? {
-        try await SidecarStore(folderPath: folderPath).loadRecord(bookKey: key)
+        try await store.loadRecord(bookKey: key)
     }
 
     func save(_ record: BookRecord) async throws {
-        try await SidecarStore(folderPath: folderPath).saveRecord(record)
+        try await store.saveRecord(record)
     }
 
     func delete(key: String) async throws {
-        try await SidecarStore(folderPath: folderPath).deleteRecord(bookKey: key)
+        try await store.deleteRecord(bookKey: key)
     }
 }
 
@@ -153,6 +180,44 @@ struct RecordRoute: Sendable {
     let usedLocalFallback: Bool
     /// 服务器记录的 relativePath（本机书为空串）。
     let relativePath: String
+    /// 书所属的服务器身份；本机 / 无法归属时为 nil。
+    var identity: String? = nil
+    /// 是否属于**当前激活** profile：只有它才能走 ReaderSyncCoordinator 的
+    /// 长期串行队列与待重试重放（队列按当前身份分区）。
+    var usesCurrentServer: Bool = true
+    /// 所属服务器已找不到（profile 被删）：禁止写入，调用方必须提示。
+    var isBlocked: Bool = false
+    /// 书所属服务器的显示名（跨 profile 路由时用于提示）。
+    var serverName: String? = nil
+}
+
+/// 纯路由选择：给定书身份、当前配置和全部 profile，决定去哪个服务器。
+/// 从 `RecordRouter.route` 抽出来，便于不依赖 SMB / Keychain 的定向测试。
+struct ServerRouteSelection: Equatable {
+    let profile: ServerSettings?
+    let usesCurrentServer: Bool
+    let isBlocked: Bool
+}
+
+enum ServerRoutePlanner {
+    @MainActor
+    static func select(
+        bookIdentity: String?,
+        active: ServerSettings,
+        profiles: [ServerSettings]
+    ) -> ServerRouteSelection {
+        let activeIdentity = ReaderSyncCoordinator.identity(for: active)
+        let identity = bookIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !identity.isEmpty, identity != activeIdentity else {
+            return ServerRouteSelection(profile: active, usesCurrentServer: true, isBlocked: false)
+        }
+        if let profile = profiles.first(where: {
+            ReaderSyncCoordinator.identity(for: $0) == identity
+        }) {
+            return ServerRouteSelection(profile: profile, usesCurrentServer: false, isBlocked: false)
+        }
+        return ServerRouteSelection(profile: nil, usesCurrentServer: false, isBlocked: true)
+    }
 }
 
 enum RecordRouter {
@@ -160,6 +225,11 @@ enum RecordRouter {
     /// - local（含历史样书）→ LocalRecordStore，绝不发 SMB 请求；
     /// - server + 已配置 + 有 remotePath → ServerRecordStore；
     /// - server 但服务器未配置 / 没有 remotePath → 退回 LocalRecordStore 并标记。
+    ///
+    /// 多 profile：**先按书自己的 `remoteShelfIdentity` 路由**。归属另一台
+    /// 仍存在 profile 的书用自己的 server settings/password 读写，绝不落到
+    /// 当前服务器的同名路径上；归属 profile 已被删除时标记 `isBlocked`，
+    /// 调用方必须阻止写入并提示。
     @MainActor
     static func route(for book: Book) -> RecordRoute {
         switch book.originResolved {
@@ -172,23 +242,70 @@ enum RecordRouter {
                 relativePath: ""
             )
         case .server:
-            let settings = ServerSettingsStore.shared.settings
+            let settingsStore = ServerSettingsStore.shared
+            let settings = settingsStore.settings
             let path = book.remotePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if settings.isConfigured, !path.isEmpty {
+            let bookIdentity = book.remoteShelfIdentity?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let selection = ServerRoutePlanner.select(
+                bookIdentity: bookIdentity,
+                active: settings,
+                profiles: settingsStore.profiles
+            )
+
+            // 1) 所属 profile 已被删除：拒绝读写，避免把 A 的记录写到 B。
+            if selection.isBlocked {
                 return RecordRoute(
-                    backend: ServerRecordStore(folderPath: settings.folderPath),
+                    backend: LocalRecordStore.shared,
+                    key: book.id.uuidString,
+                    origin: .server,
+                    usedLocalFallback: false,
+                    relativePath: path,
+                    identity: bookIdentity,
+                    usesCurrentServer: false,
+                    isBlocked: true
+                )
+            }
+
+            // 2) 归属另一台仍存在的 profile：用那条配置自己的连接写回。
+            if let profile = selection.profile, !selection.usesCurrentServer {
+                return RecordRoute(
+                    backend: ServerRecordStore(
+                        settings: profile,
+                        password: settingsStore.password(for: profile)
+                    ),
                     key: SidecarStore.bookKey(forRelativePath: path),
                     origin: .server,
                     usedLocalFallback: false,
-                    relativePath: path
+                    relativePath: path,
+                    identity: ReaderSyncCoordinator.identity(for: profile),
+                    usesCurrentServer: false,
+                    isBlocked: false,
+                    serverName: profile.displayName
                 )
             }
+
+            // 3) 无身份（legacy）或身份就是当前 profile：走当前服务器。
+            if settings.isConfigured, !path.isEmpty {
+                return RecordRoute(
+                    backend: ServerRecordStore(
+                        settings: settings,
+                        password: settingsStore.password(for: settings)
+                    ),
+                    key: SidecarStore.bookKey(forRelativePath: path),
+                    origin: .server,
+                    usedLocalFallback: false,
+                    relativePath: path,
+                    identity: ReaderSyncCoordinator.identity(for: settings)
+                )
+            }
+            // 4) 服务器未配置 / 没有 remotePath：退回本机暂存并提示。
             return RecordRoute(
                 backend: LocalRecordStore.shared,
                 key: book.id.uuidString,
                 origin: .server,
                 usedLocalFallback: true,
-                relativePath: path
+                relativePath: path,
+                identity: bookIdentity
             )
         }
     }
@@ -269,6 +386,350 @@ enum LegacyRecordSeed {
     }
 }
 
+// MARK: - 旧坐标重新锚定（reanchor-1）
+//
+// 背景：章文本会随解析器演进变化（图片占位符与它前后的换行、图注并进图片 attachment、
+// 图标型脚注标记等），修复前写下的 `ep:` 章内偏移会整体漂移。实测《猫的多元宇宙》
+// 第 1 章 +13、第 2 章 +10：漂移量取决于「该位置之前被插入了多少字符」，既不是固定值，
+// 也推不出来（图标型 noteref 在两端都不补占位符，它根本不是漂移来源）。
+//
+// 规则（与 Android `FootnoteOffsetMigration` 逐条一致）：
+//  1. 只碰 `ep:` locator；`page:` 是某套排版的页号，不是章内坐标，迁移不了也不该碰。
+//  2. 不猜漂移量：用 locator 自带的校验片段在**当前**章文本里重新定位
+//     （`ReaderLocator.resolveOffset`：折叠空白后精确匹配，取离旧偏移最近的一处）。
+//  3. 命中位置 == 旧偏移 → 这条本来就是当前坐标，一条都不动（幂等的硬保证）。
+//  4. 命中位置 != 旧偏移 → 偏移改成命中位置，长度保留并夹到章末；校验片段重写成当前
+//     文本在**新偏移**处的片段，这样渲染/跳页用的 `ReaderLocator.resolveOffset` 才能
+//     精确命中。
+//  5. 片段缺失或过短、当前正文里找不到、章文本取不到 → 保守不动并记日志，绝不靠猜。
+//
+// 幂等性由两条独立机制保证：书级持久化标记（记录内 `footnoteOffsetVersion` + 本机
+// `Records/Migrations/<bookKey>.json`）+ 规则 3 的坐标判据。标记只用来省掉重复解析，
+// 坐标判据才是「不重复修正」的硬保证：iOS 写的记录被 Android 重写（会丢掉它不认识的
+// 字段）之后也不会被二次修正。
+
+/// 迁移用的一章只读索引：当前章文本（UTF-16 单元只算一次，迁移结束即释放）。
+final class FootnoteChapterIndex {
+    let text: String
+    /// 诊断用：当前文本里 1 个单元长的 U+FFFC 链接位置。**不参与偏移换算**。
+    let iconOffsets: [Int]
+    private var cachedUnits: [UInt16]?
+    private var cachedFolded: (units: [UInt16], origins: [Int])?
+
+    init(text: String, iconOffsets: [Int] = []) {
+        self.text = text
+        self.iconOffsets = iconOffsets.sorted()
+    }
+
+    var units: [UInt16] {
+        if let cachedUnits { return cachedUnits }
+        let built = Array(text.utf16)
+        cachedUnits = built
+        return built
+    }
+
+    /// 折叠索引：去掉所有 U+FFFC 占位符（图标标记与图片占位符）、空白折成单个空格，
+    /// 并记下「折叠下标 → 当前文本下标」。旧记录是按「没有这些占位符」的正文写的，
+    /// 片段跨过插入点时只有在这份折叠文本里才可能连续命中。
+    var folded: (units: [UInt16], origins: [Int]) {
+        if let cachedFolded { return cachedFolded }
+        let source = units
+        var out: [UInt16] = []
+        var origins: [Int] = []
+        out.reserveCapacity(source.count)
+        origins.reserveCapacity(source.count)
+        var pendingSpace: Int?
+        for index in source.indices {
+            let unit = source[index]
+            if unit == 0xFFFC { continue }
+            if ReaderLocator.isWhitespace(unit) {
+                if pendingSpace == nil { pendingSpace = index }
+            } else {
+                if let space = pendingSpace, !out.isEmpty {
+                    out.append(0x20)
+                    origins.append(space)
+                }
+                pendingSpace = nil
+                out.append(unit)
+                origins.append(index)
+            }
+        }
+        let built = (out, origins)
+        cachedFolded = built
+        return built
+    }
+
+    convenience init(chapter: ParsedChapter) {
+        let ns = chapter.text as NSString
+        var icons: [Int] = []
+        for link in chapter.links {
+            let start = link.range.location
+            guard link.range.length == 1, start >= 0, start < ns.length else { continue }
+            if ns.character(at: start) == 0xFFFC { icons.append(start) }
+        }
+        self.init(text: chapter.text, iconOffsets: icons)
+    }
+}
+
+/// 按需取章索引，最多留 2 章（迁移是一次性顺序扫描，多留无益）。
+final class FootnoteChapterIndexCache {
+    private var entries: [String: FootnoteChapterIndex?] = [:]
+    private var misses = Set<String>()
+    private var order: [String] = []
+    private let limit: Int
+
+    init(limit: Int = 2) { self.limit = max(limit, 1) }
+
+    func index(for key: String, loading: (String) -> FootnoteChapterIndex?) -> FootnoteChapterIndex? {
+        if let cached = entries[key] { return cached }
+        if misses.contains(key) { return nil }
+        guard let built = loading(key) else {
+            misses.insert(key)
+            entries[key] = FootnoteChapterIndex?.none
+            return nil
+        }
+        entries[key] = built
+        order.removeAll { $0 == key }
+        order.append(key)
+        while order.count > limit, let oldest = order.first {
+            order.removeFirst()
+            entries[oldest] = nil
+        }
+        return built
+    }
+}
+
+/// 纯迁移核心：输入记录 + 章索引，输出记录（不做任何 IO）。
+enum FootnoteOffsetMigration {
+    /// 已迁移标记值。改规则必须换版本号，否则旧标记会让新规则不再执行。
+    static let version = "reanchor-2"
+    /// 重新定位时允许的最大漂移；超过就认为「不是同一处文字」，保守不动。
+    static let maxDrift = 4096
+    /// 校验片段短于这个长度就不足以唯一定位，保守不动。
+    static let minimumQuoteUnits = 8
+
+    struct Outcome {
+        var record: BookRecord
+        /// 有 locator 被改写。
+        var changed: Bool = false
+        /// 所有需要的章节都能取到（可以落「已迁移」标记）。
+        var complete: Bool = true
+        var migrated: [String] = []
+        /// 位置对不上、按保守策略原样不动的条目（`kind:id`）。
+        var unresolved: [String] = []
+        /// 章文本取不到、只能留到下次的条目。
+        var deferred: [String] = []
+    }
+
+    static func isMigrated(_ record: BookRecord) -> Bool {
+        record.footnoteOffsetVersion == version
+    }
+
+    /// 记录里是否存在需要按章节文本判断的 `ep:` 坐标。
+    static func needsChapterIndex(_ record: BookRecord) -> Bool {
+        if let raw = record.locator, isChapterLocator(raw) { return true }
+        return record.bookmarks.contains { isChapterLocator($0.locator) }
+            || record.notes.contains { isChapterLocator($0.locator) }
+            || record.highlights.contains { isChapterLocator($0.locator) }
+    }
+
+    static func isChapterLocator(_ raw: String) -> Bool {
+        if case .chapter? = ReaderLocator.parse(raw) { return true }
+        return false
+    }
+
+    static func migrate(
+        _ record: BookRecord,
+        chapterIndex: (String) -> FootnoteChapterIndex?,
+        now: Date = Date()
+    ) -> Outcome {
+        var outcome = Outcome(record: record)
+        if isMigrated(record) { return outcome }
+        guard needsChapterIndex(record) else { return outcome }
+
+        var result = record
+        if let raw = record.locator,
+           let migrated = migratedLocator(raw, id: "record", chapterIndex: chapterIndex, outcome: &outcome) {
+            result.locator = migrated
+        }
+        result.bookmarks = migrateList(
+            result.bookmarks, kind: "bookmark",
+            locator: \.locator, id: { $0.id.uuidString },
+            chapterIndex: chapterIndex, outcome: &outcome
+        )
+        result.notes = migrateList(
+            result.notes, kind: "note",
+            locator: \.locator, id: { $0.id.uuidString },
+            chapterIndex: chapterIndex, outcome: &outcome
+        )
+        result.highlights = migrateList(
+            result.highlights, kind: "highlight",
+            locator: \.locator, id: { $0.id.uuidString },
+            chapterIndex: chapterIndex, outcome: &outcome
+        )
+
+        if outcome.complete {
+            // 只改坐标、不碰时间以外的字段；集合顺序、id、墓碑全部原样保留。
+            result.footnoteOffsetVersion = version
+            if outcome.changed { result.updatedAt = now }
+        }
+        outcome.record = result
+        return outcome
+    }
+
+    // MARK: - 单条 locator
+
+    private static func migratedLocator(
+        _ raw: String,
+        id: String,
+        chapterIndex: (String) -> FootnoteChapterIndex?,
+        outcome: inout Outcome
+    ) -> String? {
+        guard case let .chapter(key, offset, length, quote)? = ReaderLocator.parse(raw) else { return nil }
+        guard let chapter = chapterIndex(key) else {
+            outcome.complete = false
+            outcome.deferred.append("\(id)@\(key)")
+            return nil
+        }
+
+        let needle = Array(ReaderLocator.normalizeSnippet(quote).utf16)
+        guard needle.count >= minimumQuoteUnits else {
+            // 片段缺失或过短：无法证明这条写于哪一版正文，保守不动。
+            outcome.unresolved.append("\(id)：校验片段缺失或过短")
+            return nil
+        }
+
+        // 先在「去掉占位符」的折叠文本里找：旧片段跨过图标/图片占位符时只有这样才连续。
+        let folded = chapter.folded
+        var resolved: Int?
+        if needle.count <= folded.units.count {
+            var bestDistance = Int.max
+            var start = 0
+            while start <= folded.units.count - needle.count {
+                var matched = true
+                var k = 0
+                while k < needle.count {
+                    if folded.units[start + k] != needle[k] { matched = false; break }
+                    k += 1
+                }
+                if matched {
+                    let origin = folded.origins[start]
+                    let distance = abs(origin - offset)
+                    if distance < bestDistance { bestDistance = distance; resolved = origin }
+                }
+                start += 1
+            }
+            if bestDistance > maxDrift { resolved = nil }
+        }
+        // 回退：占位符之外的正文变化（换行、图注并入 attachment 等）用通用解析器再找一次。
+        if resolved == nil {
+            resolved = ReaderLocator.resolveOffset(
+                chapterText: chapter.text, recordedOffset: offset, quote: quote, maxDrift: maxDrift
+            )
+        }
+        guard let resolved else {
+            outcome.unresolved.append("\(id)@\(key)：片段在当前正文里找不到")
+            return nil
+        }
+        if resolved == offset { return nil }  // 已经是当前坐标：绝不二次修正
+
+        let total = chapter.units.count
+        let newLength = max(0, min(length, total - resolved))
+        let quoteLimit = min(max(needle.count, 32), 128)
+        let freshQuote = ReaderLocator.snippet(of: chapter.text, at: resolved, limit: quoteLimit)
+        outcome.changed = true
+        outcome.migrated.append("\(id)@\(key):\(offset)→\(resolved)")
+        return ReaderLocator.encode(
+            chapterKey: key, offset: resolved, length: newLength, quote: freshQuote
+        )
+    }
+
+    private static func migrateList<T>(
+        _ items: [T],
+        kind: String,
+        locator: WritableKeyPath<T, String>,
+        id: (T) -> String,
+        chapterIndex: (String) -> FootnoteChapterIndex?,
+        outcome: inout Outcome
+    ) -> [T] {
+        var result = items
+        for index in result.indices {
+            if let migrated = migratedLocator(
+                result[index][keyPath: locator], id: "\(kind):\(id(result[index]))",
+                chapterIndex: chapterIndex, outcome: &outcome
+            ) {
+                result[index][keyPath: locator] = migrated
+            }
+        }
+        return result
+    }
+}
+
+// MARK: - 迁移完成记录（本机持久化标记）
+
+/// `Documents/Records/Migrations/<bookKey>.json`：每台设备记一份「这本书这一版正文
+/// 已经迁移过」，避免每次打开书都重新解析整本；换正文（文件指纹变了）才会重跑。
+struct FootnoteMigrationLedger: Codable, Equatable {
+    var version: String
+    var bookKey: String
+    var fileFingerprint: String
+    var completedAt: String
+    var migrated: Int
+    var unresolved: Int
+    var deferred: Int
+}
+
+final class FootnoteMigrationLedgerStore: @unchecked Sendable {
+    private let root: URL
+    private let fileManager = FileManager.default
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+
+    init(directory: URL) {
+        root = directory
+        encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        decoder = JSONDecoder()
+    }
+
+    static func forLocalRecords() -> FootnoteMigrationLedgerStore {
+        let records = CoverStore.documentsDirectory.appendingPathComponent("Records", isDirectory: true)
+        return FootnoteMigrationLedgerStore(directory: records.appendingPathComponent("Migrations", isDirectory: true))
+    }
+
+    func read(_ bookKey: String) -> FootnoteMigrationLedger? {
+        guard let data = try? Data(contentsOf: url(bookKey)), !data.isEmpty else { return nil }
+        return try? decoder.decode(FootnoteMigrationLedger.self, from: data)
+    }
+
+    /// 写完即读回校验不必要；失败只影响下次多解析一次，静默即可（但要留日志）。
+    func write(_ ledger: FootnoteMigrationLedger) {
+        guard let data = try? encoder.encode(ledger) else { return }
+        do {
+            try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+            try data.write(to: url(ledger.bookKey), options: [.atomic])
+        } catch {
+            NSLog("Bookself: 迁移记录写入失败（\(ledger.bookKey)）：\(error.localizedDescription)")
+        }
+    }
+
+    func isFresh(_ ledger: FootnoteMigrationLedger, bookKey: String, fingerprint: String) -> Bool {
+        ledger.version == FootnoteOffsetMigration.version
+            && ledger.bookKey == bookKey
+            && ledger.fileFingerprint == fingerprint
+    }
+
+    private func url(_ bookKey: String) -> URL {
+        let trimmed = bookKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safe = trimmed.filter { character in
+            guard character.isASCII else { return false }
+            return character.isLetter || character.isNumber || character == "-" || character == "_"
+        }
+        let base = safe.isEmpty ? SidecarStore.bookKey(forRelativePath: trimmed) : String(safe)
+        return root.appendingPathComponent(base + ".json", isDirectory: false)
+    }
+}
+
 // MARK: - 同步元数据（基线 / 待重试）
 
 /// 本机同步元数据：每个 bookKey 一份「上次成功同步的基线」和一份「待重试暂存」。
@@ -302,7 +763,7 @@ final class FileSyncMetaStore: SyncMetaStore, @unchecked Sendable {
         decode(BookRecord.self, at: url("base", bookKey))
     }
 
-    func writeBaseline(_ bookKey: String, _ record: BookRecord) {
+    func writeBaseline(_ bookKey: String, _ record: BookRecord) -> Bool {
         encode(record, to: url("base", bookKey))
     }
 
@@ -314,12 +775,49 @@ final class FileSyncMetaStore: SyncMetaStore, @unchecked Sendable {
         decode(PendingEdit.self, at: url("pending", bookKey))
     }
 
-    func writePending(_ bookKey: String, _ edit: PendingEdit) {
+    @discardableResult
+    func writePending(_ bookKey: String, _ edit: PendingEdit) -> Bool {
         encode(edit, to: url("pending", bookKey))
     }
 
     func clearPending(_ bookKey: String) {
         try? fileManager.removeItem(at: url("pending", bookKey))
+    }
+
+    // MARK: - Reading plan sync meta
+
+    /// 阅读计划的基线 / 待重试与书籍记录同布局，但固定文件名（全书库只有一份计划）。
+    /// 与服务器身份分区（`SyncMeta/<server-xxx>/plan/`），换服务器不会串目标 / 串待重试。
+    private static let readingPlanFileName = "reading-plan"
+
+    func readReadingPlanBaseline() -> ReadingPlanRecord? {
+        decode(ReadingPlanRecord.self, at: planURL("base"))
+    }
+
+    func writeReadingPlanBaseline(_ record: ReadingPlanRecord) {
+        encode(record, to: planURL("base"))
+    }
+
+    func clearReadingPlanBaseline() {
+        try? fileManager.removeItem(at: planURL("base"))
+    }
+
+    func readReadingPlanPending() -> ReadingPlanRecord? {
+        decode(ReadingPlanRecord.self, at: planURL("pending"))
+    }
+
+    @discardableResult
+    func writeReadingPlanPending(_ record: ReadingPlanRecord) -> Bool {
+        encode(record, to: planURL("pending"))
+    }
+
+    func clearReadingPlanPending() {
+        try? fileManager.removeItem(at: planURL("pending"))
+    }
+
+    private func planURL(_ kind: String) -> URL {
+        root.appendingPathComponent(kind, isDirectory: true)
+            .appendingPathComponent(Self.readingPlanFileName + ".json", isDirectory: false)
     }
 
     // MARK: - Files
@@ -334,15 +832,17 @@ final class FileSyncMetaStore: SyncMetaStore, @unchecked Sendable {
         return try? decoder.decode(T.self, from: data)
     }
 
-    private func encode<T: Encodable>(_ value: T, to url: URL) {
-        guard let data = try? encoder.encode(value) else { return }
+    private func encode<T: Encodable>(_ value: T, to url: URL) -> Bool {
+        guard let data = try? encoder.encode(value) else { return false }
         do {
             try fileManager.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true
             )
             try data.write(to: url, options: [.atomic])
+            return true
         } catch {
             NSLog("Bookself: 同步元数据写入失败（\(url.lastPathComponent)）：\(error.localizedDescription)")
+            return false
         }
     }
 

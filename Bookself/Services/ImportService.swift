@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import PDFKit
 
@@ -71,7 +72,7 @@ enum ImportServiceError: LocalizedError {
 /// 从「文件」导入本机图书：复制到 `Documents/Books/<id 前 12 位>-<原名>`、
 /// 解析书名/作者、写回 `origin = .local`。
 enum ImportService {
-    /// 导入一个文件；返回可直接 upsert 进书库的 Book（id 由文件名 + 字节数决定）。
+    /// 导入一个文件；返回可直接 upsert 进书库的 Book（id 由文件名 + 字节数 + 内容抽样决定）。
     static func importBook(at url: URL) async throws -> Book {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -86,8 +87,13 @@ enum ImportService {
         let byteCount = fileSize(at: url)
         guard byteCount > 0 else { throw ImportServiceError.emptyFile(originalName) }
 
-        // 同一文件（同名 + 同字节数）永远同一个 id：重导 = 更新原条目。
-        let id = Book.localFileID(fileName: originalName, byteCount: byteCount)
+        // id 必须带内容维度：只按「同名 + 同字节数」的话，两本不同来源的 `book.epub`
+        // 恰好大小相同就会得到同一个 id、同一个 `Documents/Books/<id>-book.epub`，
+        // 第二次导入把第一本的文件和元数据一起覆盖掉，用户只剩一本。
+        let fingerprint = contentFingerprint(at: url)
+        let id = Book.localFileID(
+            fileName: originalName, byteCount: byteCount, contentFingerprint: fingerprint
+        )
         let storedName = "\(id.uuidString.prefix(12))-\(storableName(originalName))"
         let destination = CoverStore.booksDirectory.appendingPathComponent(storedName, isDirectory: false)
 
@@ -139,25 +145,82 @@ enum ImportService {
         return 0
     }
 
-    private static func copy(from source: URL, to destination: URL, displayName: String) throws {
-        let fileManager = FileManager.default
-        if fileManager.fileExists(atPath: destination.path) {
-            // 同名 + 同 id 说明是同一本书重导：替换文件内容，条目由 upsert 更新。
-            try? fileManager.removeItem(at: destination)
+    /// 本机已存储书的身份：字节数 + 内容抽样指纹。
+    ///
+    /// 用来判断「这次导入的文件是不是书库里已经有一份」（旧 id 公式时期导入的同一份
+    /// 文件，升级后重导会算出新 id，见 `LibraryStore.upsertImported`）。读不到文件时
+    /// 返回 nil——宁可判成新书，也不要把两本不同的书误并成一本。
+    struct LocalBookFileSignature: Equatable {
+        let byteCount: Int64
+        let fingerprint: String
+    }
+
+    /// `Documents/Books/<name>` 的身份；文件不存在 / 读不出指纹 → nil。
+    static func signature(ofStoredFile name: String) -> LocalBookFileSignature? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let url = CoverStore.booksDirectory.appendingPathComponent(trimmed, isDirectory: false)
+        let size = fileSize(at: url)
+        guard size > 0 else { return nil }
+        let fingerprint = contentFingerprint(at: url)
+        guard !fingerprint.isEmpty else { return nil }
+        return LocalBookFileSignature(byteCount: size, fingerprint: fingerprint)
+    }
+
+    /// 内容抽样摘要：首 4KB + 尾 4KB 的 SHA-256（hex）。
+    ///
+    /// 整本哈希对 100MB+ 的 PDF 太贵（导入路径要读两遍全文），抽样已经足够区分
+    /// 「同名同字节数的不同书」：真出现同首尾 8KB 又同大小的两份，本来也就是同一本书的
+    /// 副本。读不到文件时返回空串，id 退回「文件名 + 字节数」，仍是旧行为而不是新 id。
+    static func contentFingerprint(at url: URL) -> String {
+        let sampleSize = 4096
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? handle.close() }
+        var sample = Data()
+        if let head = try? handle.read(upToCount: sampleSize) { sample.append(head) }
+        if let size = try? handle.seekToEnd(), size > UInt64(sampleSize) {
+            let tailStart = size - UInt64(sampleSize)
+            if (try? handle.seek(toOffset: tailStart)) != nil,
+               let tail = try? handle.read(upToCount: sampleSize) {
+                sample.append(tail)
+            }
         }
+        guard !sample.isEmpty else { return "" }
+        let digest = SHA256.hash(data: sample)
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 拷贝到最终位置：先写同目录临时文件，成功后再替换目标。
+    ///
+    /// 旧实现「目标已存在就先删掉旧文件再 copy」：iCloud /「文件」提供方在中途失败时，
+    /// 书架上原来能读的书已经变成「文件不存在」，而 upsert 还没执行——用户只看到
+    /// 「导入失败」，旧书却没了。现在失败时目标文件原样不动。
+    static func copy(from source: URL, to destination: URL, displayName: String) throws {
+        let fileManager = FileManager.default
+        let temp = destination.deletingLastPathComponent()
+            .appendingPathComponent(".import-\(UUID().uuidString)")
+        defer { try? fileManager.removeItem(at: temp) }
+
         do {
-            try fileManager.copyItem(at: source, to: destination)
+            try fileManager.copyItem(at: source, to: temp)
         } catch {
             // 某些 iCloud /「文件」提供方要求先读取字节才能落地：退化为读 + 写。
             do {
                 let data = try Data(contentsOf: source)
                 guard !data.isEmpty else { throw ImportServiceError.emptyFile(displayName) }
-                try data.write(to: destination, options: [.atomic])
+                try data.write(to: temp, options: [.atomic])
             } catch let inner as ImportServiceError {
                 throw inner
             } catch {
                 throw ImportServiceError.copyFailed(displayName, error.localizedDescription)
             }
+        }
+
+        // 同 id 说明是同一本书重导：新内容落地后才替换旧文件。
+        if fileManager.fileExists(atPath: destination.path) {
+            _ = try fileManager.replaceItemAt(destination, withItemAt: temp)
+        } else {
+            try fileManager.moveItem(at: temp, to: destination)
         }
     }
 
@@ -192,15 +255,63 @@ enum ImportService {
 
 // MARK: - 正文解析
 
+private extension String {
+    /// 空串 / 纯空白视为没有内容（注释正文优先于 alt 兜底）。
+    var nilIfEmpty: String? {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
 /// EPUB（`ZipReader` + OPF spine，每章一篇）与 PDF（每页一篇）的纯文本解析。
 /// 解析结果是「页」数组，供 Reader 直接使用；失败返回 nil，由 Reader 回退示例文本。
 // MARK: - 带链接的章节模型
 
 /// 一段可点击的内部链接：页内 Range + 目标章节（父章节在书里的序号）+ 锚点 id。
+enum ParsedLinkKind: Sendable, Equatable {
+    case internalLink
+    case footnote
+}
+
+/// 章节里的一张图片：`offset` 是章文本里占位符 U+FFFC 的位置。
+/// 图注（figcaption）跟着图片走，不再被当成普通正文段落漂到别处。
+struct ParsedImage: Sendable, Equatable {
+    let offset: Int
+    let path: String
+    let alt: String
+    let caption: String
+    let data: Data
+}
+
 struct ParsedLink: Sendable, Equatable {
     let range: NSRange
     let targetChapter: Int?
     let anchor: String?
+    /// `.footnote` 链接不再跳章，而是弹出 `footnoteText`（Readest 的 noteref 弹窗同思路）。
+    let kind: ParsedLinkKind
+    /// 注释正文（脚注 / 尾注）。目标在 `linear="no"` 的附属文档里时也能抽出来。
+    let footnoteText: String?
+    /// 图标型 noteref 的图片路径（`<a><img class="epub-footnote"/></a>`）。data URI 图标没有条目路径，为 nil。
+    /// 图标只是一个可点标记，不占插图列表，也不单独成页。
+    let iconPath: String?
+    /// 图标图片字节：渲染层按它画真实位图（解码失败才回退 SF Symbol 箭头）。
+    /// 这里一次性从 zip 里取好，渲染时不再碰文件，翻页不会反复解压。
+    let iconData: Data?
+
+    init(range: NSRange, targetChapter: Int?, anchor: String?,
+         kind: ParsedLinkKind = .internalLink, footnoteText: String? = nil,
+         iconPath: String? = nil, iconData: Data? = nil) {
+        self.range = range
+        self.targetChapter = targetChapter
+        self.anchor = anchor
+        self.kind = kind
+        self.footnoteText = footnoteText
+        self.iconPath = iconPath
+        self.iconData = iconData
+    }
+
+    /// 这个链接有没有可画的图标资源（路径或 inline 字节，任一即可）。
+    var hasIcon: Bool { iconPath != nil || iconData != nil }
 }
 
 struct ParsedChapter: Sendable, Equatable {
@@ -212,6 +323,18 @@ struct ParsedChapter: Sendable, Equatable {
     let links: [ParsedLink]
     /// 锚点 id → 章节文本内的 UTF-16 偏移。
     let anchors: [String: Int]
+    /// 章内图片（含图注）。图片在文本里占一个 U+FFFC 占位符，分页与渲染都按它排版。
+    let images: [ParsedImage]
+
+    init(title: String, text: String, key: String, links: [ParsedLink],
+         anchors: [String: Int], images: [ParsedImage] = []) {
+        self.title = title
+        self.text = text
+        self.key = key
+        self.links = links
+        self.anchors = anchors
+        self.images = images
+    }
 }
 
 struct ParsedBook: Sendable, Equatable {
@@ -264,8 +387,10 @@ enum BookFileParser {
             let spineIndex: Int
             let title: String
             let text: String
+            let html: String
             let anchors: [String: Int]
             let rawLinks: [RawLink]
+            let rawImages: [RawImage]
         }
 
         var drafts: [Draft] = []
@@ -281,52 +406,127 @@ enum BookFileParser {
                 spineIndex: spineIndex,
                 title: chapterTitle(fromHTML: html, index: drafts.count),
                 text: parsed.text,
+                html: html,
                 anchors: parsed.anchors,
-                rawLinks: parsed.links
+                rawLinks: parsed.links,
+                rawImages: parsed.images
             ))
         }
 
-        // path（归一化后）→ 章下标；spine 下标 → 章下标。
+        // `linear="no"` 的 spine 文档通常是脚注 / 尾注页：不进正文顺序，但注释链接
+        // 必须能从里面抽到正文，否则点脚注号毫无反应。
+        var auxiliaryByPath: [String: (text: String, html: String, anchors: [String: Int])] = [:]
+        for path in package.nonlinearSpine {
+            let key = normalizedEntryPath(path)
+            guard auxiliaryByPath[key] == nil,
+                  let data = package.data(forPath: path),
+                  let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                continue
+            }
+            let parsed = linkedChapter(fromHTML: html)
+            if !parsed.text.isEmpty {
+                auxiliaryByPath[key] = (parsed.text, html, parsed.anchors)
+            }
+        }
+
+        // path（归一化后）→ 章下标；spine 下标 → 章下标；path → 章文本 / 原始 HTML（注释抽取用）。
         var chapterIndexByPath: [String: Int] = [:]
         var chapterIndexBySpine: [Int: Int] = [:]
+        var textByPath: [String: (text: String, html: String, anchors: [String: Int])] = [:]
         for (chapterIndex, draft) in drafts.enumerated() {
             chapterIndexBySpine[draft.spineIndex] = chapterIndex
             let key = normalizedEntryPath(draft.path)
             if chapterIndexByPath[key] == nil { chapterIndexByPath[key] = chapterIndex }
+            if textByPath[key] == nil { textByPath[key] = (draft.text, draft.html, draft.anchors) }
         }
 
         var chapters: [ParsedChapter] = []
         chapters.reserveCapacity(drafts.count)
         for draft in drafts {
             let base = (draft.path as NSString).deletingLastPathComponent
-            let links: [ParsedLink] = draft.rawLinks.compactMap { raw in
+            let ownPath = normalizedEntryPath(draft.path)
+            let links: [ParsedLink] = draft.rawLinks.compactMap { raw -> ParsedLink? in
                 guard let href = raw.href?.trimmingCharacters(in: .whitespacesAndNewlines), !href.isEmpty else {
                     return nil
                 }
                 let pieces = href.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
                 let pathPart = String(pieces.first ?? "").trimmingCharacters(in: .whitespaces)
                 let anchor = pieces.count > 1 ? String(pieces[1]).trimmingCharacters(in: .whitespaces) : nil
+                let resolvedPath: String
+                if pathPart.isEmpty || pathPart == "." {
+                    resolvedPath = ownPath
+                } else {
+                    resolvedPath = normalizedEntryPath(base.isEmpty ? pathPart : base + "/" + pathPart)
+                }
+
                 var target: Int?
                 if pathPart.isEmpty || pathPart == "." {
                     target = chapterIndexBySpine[draft.spineIndex]
                 } else {
-                    let resolved = normalizedEntryPath(base.isEmpty ? pathPart : base + "/" + pathPart)
-                    target = chapterIndexByPath[resolved]
-                        ?? spineIndexByPath[resolved].flatMap { chapterIndexBySpine[$0] }
+                    target = chapterIndexByPath[resolvedPath]
+                        ?? spineIndexByPath[resolvedPath].flatMap { chapterIndexBySpine[$0] }
                 }
-                guard let targetChapter = target else { return nil }
+
+                // 注释（脚注 / 尾注）的两种行为（对齐 Android / Apple Books）：
+                //  · 弹出型：同文件锚点、aside[epub:type=footnote|endnote]、图标型标记、
+                //    或目标根本不在正文页序里 → 点击直接弹面板（不跳页、不询问）。
+                //  · 跳转型：跨文档尾注（如 K-Pop 的 bm01.xhtml）→ 直接跳过去。
+                var note: NoteTarget?
+                if raw.isFootnote, let anchor, !anchor.isEmpty {
+                    let docHTML: String?
+                    if resolvedPath == ownPath {
+                        docHTML = draft.html
+                    } else {
+                        docHTML = textByPath[resolvedPath]?.html ?? auxiliaryByPath[resolvedPath]?.html
+                    }
+                    if let docHTML {
+                        note = Self.noteTarget(fromHTML: docHTML, anchorID: anchor)
+                    }
+                }
+                let popsUp = raw.isFootnote && anchor?.isEmpty == false && (
+                    raw.sameDoc || raw.icon != nil || note?.noteBlock == true ||
+                        (target == nil && note != nil)
+                )
+                // 图标型标记取不到 aside 正文时，用 <img alt> 兜底（多数书的 alt 就是注释全文）。
+                let footnoteText: String? = popsUp
+                    ? (note?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .nilIfEmpty ?? raw.iconAlt?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+                    : nil
+
+                if target == nil, footnoteText == nil, raw.icon == nil { return nil }
+                let isFootnote = footnoteText?.isEmpty == false
+                let icon = raw.icon.flatMap { Self.iconAsset($0, base: base, package: package) }
                 return ParsedLink(
                     range: raw.range,
-                    targetChapter: targetChapter,
-                    anchor: (anchor?.isEmpty == false) ? anchor : nil
+                    targetChapter: target,
+                    anchor: (anchor?.isEmpty == false) ? anchor : nil,
+                    kind: isFootnote ? .footnote : .internalLink,
+                    footnoteText: isFootnote ? footnoteText : nil,
+                    iconPath: icon?.path,
+                    iconData: icon?.data
                 )
             }
+
+            let images: [ParsedImage] = draft.rawImages.compactMap { raw in
+                guard let src = raw.src, !src.isEmpty else { return nil }
+                let path = Self.resolveEntry(src, base: base)
+                guard let data = package.data(forPath: path) else { return nil }
+                return ParsedImage(
+                    offset: raw.offset,
+                    path: normalizedEntryPath(path),
+                    alt: raw.alt,
+                    caption: raw.caption.isEmpty ? raw.alt : raw.caption,
+                    data: data
+                )
+            }
+
             chapters.append(ParsedChapter(
-                title: draft.title,
+                title: package.tocTitles[ownPath] ?? draft.title,
                 text: draft.text,
-                key: normalizedEntryPath(draft.path),
+                key: ownPath,
                 links: links,
-                anchors: draft.anchors
+                anchors: draft.anchors,
+                images: images
             ))
         }
 
@@ -339,12 +539,26 @@ enum BookFileParser {
                 }
                 let parsed = linkedChapter(fromHTML: html)
                 guard !parsed.text.isEmpty else { continue }
+                let base = (path as NSString).deletingLastPathComponent
+                let images: [ParsedImage] = parsed.images.compactMap { raw in
+                    guard let src = raw.src, !src.isEmpty else { return nil }
+                    let resolved = Self.resolveEntry(src, base: base)
+                    guard let data = package.data(forPath: resolved) else { return nil }
+                    return ParsedImage(
+                        offset: raw.offset,
+                        path: normalizedEntryPath(resolved),
+                        alt: raw.alt,
+                        caption: raw.caption.isEmpty ? raw.alt : raw.caption,
+                        data: data
+                    )
+                }
                 chapters.append(ParsedChapter(
                     title: chapterTitle(fromHTML: html, index: chapters.count),
                     text: parsed.text,
                     key: normalizedEntryPath(path),
                     links: [],
-                    anchors: parsed.anchors
+                    anchors: parsed.anchors,
+                    images: images
                 ))
             }
         }
@@ -356,23 +570,92 @@ enum BookFileParser {
     private struct RawLink {
         let range: NSRange
         let href: String?
+        let isFootnote: Bool
+        /// href 只有 `#anchor`：目标与被引用文字在同一文档里。
+        let sameDoc: Bool
+        /// 链接里包的图（图标型 noteref 标记）原始 src / alt。
+        let icon: String?
+        let iconAlt: String?
     }
 
-    /// 一次遍历 HTML：同时产出纯文本、链接 Range（UTF-16）与锚点偏移。
+    private struct RawImage {
+        let offset: Int
+        let src: String?
+        let alt: String
+        let caption: String
+    }
+
+    #if DEBUG
+    /// 测试探针：验证 figcaption 被消费且不会重复出现在正文里。
+    /// 只暴露纯解析结果，不改变生产路径。
+    static func chapterProbe(fromHTML html: String) -> (text: String, images: [(offset: Int, caption: String)]) {
+        let parsed = linkedChapter(fromHTML: html)
+        return (parsed.text, parsed.images.map { ($0.offset, $0.caption) })
+    }
+    #endif
+
+    /// 一次遍历 HTML：同时产出纯文本、链接 Range（UTF-16）、锚点、图片与图注。
     /// 偏移必须落在**解码 + 折叠空白后的文本**上，所以这里不做会改变整体偏移的全局替换。
-    private static func linkedChapter(fromHTML html: String) -> (text: String, links: [RawLink], anchors: [String: Int]) {
+    private static func linkedChapter(fromHTML html: String) -> (text: String, links: [RawLink], anchors: [String: Int], images: [RawImage]) {
         var cleaned = Self.replacing(#"(?is)<(script|style|head)[^>]*>.*?</(script|style|head)>"#, in: html, with: " ")
+        let figureCaptions = Self.figureCaptions(in: cleaned)
+        // 图注已经跟着图片存了，原 `<figcaption>` 段落不能再当普通正文拼进去，
+        // 否则同一段文字在图片下方出现两次（图注 + 正文）。
+        let figcaptionSkipRanges = Self.captionedFigcaptionRanges(in: cleaned, captions: figureCaptions)
         let ns = cleaned as NSString
         guard let regex = try? NSRegularExpression(pattern: "<[^>]*>", options: []) else {
-            return (Self.plainText(fromHTML: html), [], [:])
+            return (Self.plainText(fromHTML: html), [], [:], [])
         }
 
         var output = ""
         var length = 0
         var links: [RawLink] = []
         var anchors: [String: Int] = [:]
-        var openLink: (start: Int, href: String?)?
+        var images: [RawImage] = []
+        var openLink: (start: Int, href: String?, isFootnote: Bool,
+                       icon: String?, iconAlt: String?, iconMarked: Bool)?
+        var openLinkHadSuperscript = false
+        var superscriptDepth = 0
         var cursor = 0
+        // 就地注释块（`aside[epub:type=footnote]` 等）不进正文：它的文字只应该出现在
+        // 点开的注释面板里。块内的 id 仍然记成锚点，「跳到注释」和 noteref 的目标解析照常。
+        var skipTag: String?
+        var skipDepth = 0
+
+        func closeOpenLink() {
+            guard let open = openLink else { return }
+            // 图标型 noteref（`<a> <img/></a>`）：链接里只有空白（或压根没字）时，把那段
+            // 空白换成 **恰好 1 个** U+FFFC——与 Android 同一口径，图标在两端都占 1 个
+            // 可点字符。以前这里要求「链接长度 == 起点」，而 `<a> <img/></a>` 里的空白
+            // 会被保留下来，于是同一本书 iOS 不补占位符、Android 补，双端章内偏移分叉。
+            if open.icon != nil {
+                if length > open.start {
+                    let tail = String(decoding: output.utf16.dropFirst(open.start), as: UTF16.self)
+                    if tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let cut = String.Index(utf16Offset: open.start, in: output)
+                        output = String(output[..<cut])
+                        length = open.start
+                    }
+                }
+                if length == open.start {
+                    output += "\u{FFFC}"
+                    length += 1
+                }
+            }
+            if length > open.start {
+                links.append(RawLink(
+                    range: NSRange(location: open.start, length: length - open.start),
+                    href: open.href,
+                    isFootnote: open.isFootnote || openLinkHadSuperscript || open.iconMarked,
+                    sameDoc: open.href?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .hasPrefix("#") == true,
+                    icon: open.icon,
+                    iconAlt: open.iconAlt
+                ))
+            }
+            openLink = nil
+            openLinkHadSuperscript = false
+        }
 
         func trimTrailingSpaces() {
             while output.hasSuffix(" ") {
@@ -384,7 +667,13 @@ enum BookFileParser {
         func appendText(_ raw: String) {
             guard !raw.isEmpty else { return }
             let decoded = Self.decodeEntities(in: raw)
-            let collapsed = Self.replacing(#"[ \t\r\n\u{00A0}]+"#, in: decoded, with: " ")
+            var collapsed = Self.replacing(#"[ \t\r\n\u00A0]+"#, in: decoded, with: " ")
+            guard !collapsed.isEmpty else { return }
+            // 与 Android 同一口径：紧跟在空格/换行后的前导空格没有任何排版意义，丢掉。
+            // 否则块之间的源码缩进会在正文里留成「\n 」这种隐形字符，两端偏移对不上。
+            if output.hasSuffix(" ") || output.hasSuffix("\n") {
+                while collapsed.hasPrefix(" ") { collapsed.removeFirst() }
+            }
             guard !collapsed.isEmpty else { return }
             output += collapsed
             length += collapsed.utf16.count
@@ -393,43 +682,134 @@ enum BookFileParser {
         func appendMarker(_ marker: String) {
             trimTrailingSpaces()
             if output.isEmpty { return }
-            if marker == "\n\n", output.hasSuffix("\n\n") { return }
-            if marker == "\n", output.hasSuffix("\n\n") { return }
-            output += marker
-            length += marker.utf16.count
+            // 与 Android `appendNewline()` 同一条规则：尾部换行封顶 2 个，任何块级/换行
+            // 标记最多补到 2。以前 iOS 对 "\n" 只判 `hasSuffix("\n\n")`，连续块会堆到
+            // 3 个以上换行，同一章比 Android 多几十个字符，章内偏移就分叉了。
+            var trailingNewlines = 0
+            for character in output.reversed() {
+                guard character == "\n" else { break }
+                trailingNewlines += 1
+            }
+            guard trailingNewlines < 2 else { return }
+            output += "\n"
+            length += 1
         }
 
         for match in regex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
-            if match.range.location > cursor {
-                appendText(ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
-            }
+            let matchStart = match.range.location
             let tag = ns.substring(with: match.range)
             let lower = tag.lowercased()
-
-            if lower.hasPrefix("</a") {
-                if let open = openLink {
-                    if length > open.start {
-                        links.append(RawLink(
-                            range: NSRange(location: open.start, length: length - open.start),
-                            href: open.href
-                        ))
-                    }
-                    openLink = nil
+            let closing = lower.hasPrefix("</")
+            let name = Self.tagName(in: tag)
+            let selfClosing = tag.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/>")
+            // 正在跳过注释块：块内文字、链接、图片一律不进正文，只记 id 锚点。
+            if skipDepth > 0 {
+                if !closing, name == skipTag, !selfClosing {
+                    skipDepth += 1
+                } else if closing, name == skipTag {
+                    skipDepth -= 1
+                    if skipDepth == 0 { skipTag = nil }
                 }
-            } else if lower.hasPrefix("<a") {
+                if !closing, let id = Self.attributeValue("id", in: tag), anchors[id] == nil {
+                    anchors[id] = length
+                }
+                cursor = match.range.location + match.range.length
+                continue
+            }
+            // 落在要跳过的 figcaption 块里：连标签带里面的文字一起忽略。
+            if figcaptionSkipRanges.contains(where: {
+                matchStart >= $0.location && matchStart < NSMaxRange($0)
+            }) {
+                cursor = match.range.location + match.range.length
+                continue
+            }
+            if match.range.location > cursor {
+                let gap = NSRange(location: cursor, length: match.range.location - cursor)
+                let insideSkippedCaption = figcaptionSkipRanges.contains(where: {
+                    gap.location >= $0.location && NSMaxRange(gap) <= NSMaxRange($0)
+                })
+                if !insideSkippedCaption {
+                    appendText(ns.substring(with: gap))
+                }
+            }
+            // 就地注释块开标签：从这里开始整块不进正文（见 skipTag 说明）。
+            if !closing, !selfClosing, Self.isNoteBlockTag(tag) {
+                closeOpenLink()
+                skipTag = name
+                skipDepth = 1
                 if let id = Self.attributeValue("id", in: tag), anchors[id] == nil {
                     anchors[id] = length
                 }
-                if openLink == nil {
-                    openLink = (length, Self.attributeValue("href", in: tag))
+                cursor = match.range.location + match.range.length
+                continue
+            }
+
+            if name == "a" {
+                if closing {
+                    // 收链接只有一处实现：图标型 noteref 的占位符口径也在里面。
+                    closeOpenLink()
+                } else {
+                    let isFootnote = superscriptDepth > 0 || Self.isFootnoteAnchor(tag: tag)
+                    if let id = Self.attributeValue("id", in: tag), anchors[id] == nil {
+                        anchors[id] = length
+                    }
+                    // 只有「带 href 且非自闭合」的 <a> 才是链接。`<a id="page2"/>` 与
+                    // `<a id="fn1">` 只是跳转落点；旧实现一律开链接，会把后面第一个真正的
+                    // </a> 当成它的结束，夹在中间的 noteref 整条消失（K-Pop 实测）。
+                    let href = Self.attributeValue("href", in: tag)
+                    let selfClosing = tag.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/>")
+                    if openLink == nil, let href, !selfClosing {
+                        openLink = (length, href, isFootnote, nil, nil, false)
+                        openLinkHadSuperscript = false
+                    }
                 }
-            } else if lower.hasPrefix("<br") {
+            } else if name == "sup" {
+                if closing {
+                    superscriptDepth = max(0, superscriptDepth - 1)
+                } else {
+                    superscriptDepth += 1
+                    if openLink != nil { openLinkHadSuperscript = true }
+                    if let id = Self.attributeValue("id", in: tag), anchors[id] == nil {
+                        anchors[id] = length
+                    }
+                }
+            } else if name == "img", !closing {
+                // 链接里的图是图标型 noteref 标记，不是正文插图：记成链接的 icon，绝不单独成页。
+                if var open = openLink {
+                    let src = Self.attributeValue("src", in: tag)
+                    if open.icon == nil, let src, !src.isEmpty {
+                        open.icon = src
+                        open.iconAlt = Self.attributeValue("alt", in: tag)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if Self.isFootnoteMarker(tag: tag) { open.iconMarked = true }
+                    openLink = open
+                } else {
+                    // 不在链接里的脚注图标（class 含 footnote）也不进插图列表。
+                    let src = Self.attributeValue("src", in: tag)
+                    let alt = Self.attributeValue("alt", in: tag)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if let src, !src.isEmpty, !src.lowercased().hasPrefix("data:"),
+                       !Self.isFootnoteMarker(tag: tag) {
+                        appendMarker("\n")
+                        let offset = length
+                        output += "\u{FFFC}"
+                        length += 1
+                        appendMarker("\n")
+                        let caption = figureCaptions[src]?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        // 图注只存进 ParsedImage，由渲染端并进图片 attachment；
+                        // 不再作为正文段落出现，也不会被重复渲染。
+                        images.append(RawImage(offset: offset, src: src, alt: alt, caption: caption))
+                    }
+                }
+            } else if name == "br", !closing {
                 appendMarker("\n")
-            } else if lower.hasPrefix("</td") || lower.hasPrefix("</th") {
+            } else if (name == "td" || name == "th") && closing {
                 if output.isEmpty { output += " " } else if !output.hasSuffix(" ") { output += " "; length += 1 }
-            } else if lower.hasPrefix("</") , Self.isBlockEndTag(lower) {
+            } else if closing, Self.isBlockEndTag(lower) {
                 appendMarker("\n\n")
-            } else if let id = Self.attributeValue("id", in: tag), anchors[id] == nil {
+            } else if !closing, let id = Self.attributeValue("id", in: tag), anchors[id] == nil {
                 anchors[id] = length
             }
 
@@ -439,7 +819,7 @@ enum BookFileParser {
             appendText(ns.substring(from: cursor))
         }
 
-        // 统一裁掉首尾空白，并把 Range / 锚点跟着平移。
+        // 统一裁掉首尾空白，并把 Range / 锚点 / 图片占位符跟着平移。
         let rawText = output
         let nsText = rawText as NSString
         var start = 0
@@ -460,31 +840,526 @@ enum BookFileParser {
             guard clipped.length > 0 else { return nil }
             return RawLink(
                 range: NSRange(location: clipped.location - start, length: clipped.length),
-                href: link.href
+                href: link.href,
+                isFootnote: link.isFootnote,
+                sameDoc: link.sameDoc,
+                icon: link.icon,
+                iconAlt: link.iconAlt
             )
         }
         var adjustedAnchors: [String: Int] = [:]
         for (id, offset) in anchors {
-            let shifted = offset - start
+            // 章首锚点可能落在被裁掉的前导空白里：夹到 0，别把「页首」丢掉。
+            let shifted = offset <= start ? 0 : offset - start
             if shifted >= 0, shifted <= text.utf16.count { adjustedAnchors[id] = shifted }
         }
-        return (text, adjustedLinks, adjustedAnchors)
+        let adjustedImages: [RawImage] = images.compactMap { image in
+            let shifted = image.offset - start
+            guard shifted >= 0, shifted < text.utf16.count else { return nil }
+            return RawImage(offset: shifted, src: image.src, alt: image.alt, caption: image.caption)
+        }
+        return (text, adjustedLinks, adjustedAnchors, adjustedImages)
+    }
+
+    /// `<figure>` 里的 `<img>` → `<figcaption>` 文字。图注跟图片一起存，渲染时贴在图片下方，
+    /// 不再作为普通段落被拼到上一段末尾。
+    private static func figureCaptions(in html: String) -> [String: String] {
+        var result: [String: String] = [:]
+        guard let figure = try? NSRegularExpression(pattern: #"(?is)<figure[^>]*>(.*?)</figure>"#, options: []) else {
+            return result
+        }
+        let ns = html as NSString
+        for match in figure.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+            let block = ns.substring(with: match.range)
+            guard let imgTag = Self.firstTag("img", in: block),
+                  let src = Self.attributeValue("src", in: imgTag) else { continue }
+            var caption = ""
+            if let capRegex = try? NSRegularExpression(pattern: #"(?is)<figcaption[^>]*>(.*?)</figcaption>"#, options: []),
+               let capMatch = capRegex.firstMatch(in: block, range: NSRange(location: 0, length: (block as NSString).length)) {
+                let inner = (block as NSString).substring(with: capMatch.range(at: 1))
+                caption = Self.strippingCaption(inner)
+            }
+            if !caption.isEmpty, result[src] == nil {
+                result[src] = caption
+            }
+        }
+        return result
+    }
+
+    /// 已经捕获图注的 `<figcaption>` 在 HTML 里的整段 Range：解析正文时整段跳过，
+    /// 避免图注文字既作为图片说明、又作为普通段落出现两次。
+    private static func captionedFigcaptionRanges(in html: String, captions: [String: String]) -> [NSRange] {
+        var ranges: [NSRange] = []
+        guard let figure = try? NSRegularExpression(pattern: #"(?is)<figure[^>]*>(.*?)</figure>"#, options: []),
+              let capRegex = try? NSRegularExpression(pattern: #"(?is)<figcaption[^>]*>.*?</figcaption>"#, options: []) else {
+            return ranges
+        }
+        let ns = html as NSString
+        for match in figure.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+            let block = ns.substring(with: match.range)
+            guard let imgTag = Self.firstTag("img", in: block),
+                  let src = Self.attributeValue("src", in: imgTag),
+                  let caption = captions[src], !caption.isEmpty,
+                  let capMatch = capRegex.firstMatch(in: block, range: NSRange(location: 0, length: (block as NSString).length)) else { continue }
+            let global = NSRange(
+                location: match.range.location + capMatch.range.location,
+                length: capMatch.range.length
+            )
+            ranges.append(global)
+        }
+        return ranges
+    }
+
+    private static func firstTag(_ name: String, in text: String) -> String? {
+        let pattern = "<" + name + #"\s[^>]*"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) else {
+            return nil
+        }
+        return (text as NSString).substring(with: match.range)
+    }
+
+    private static func strippingCaption(_ text: String) -> String {
+        let stripped = Self.replacing(#"<[^>]*>"#, in: text, with: " ")
+        let decoded = Self.decodeEntities(in: stripped)
+        return Self.replacing(#"[ \t\r\n\u00A0]+"#, in: decoded, with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 注释目标：正文 + 是否 `aside[epub:type=footnote|endnote]` 这类就地注释块。
+    struct NoteTarget {
+        let text: String
+        let noteBlock: Bool
+    }
+
+    /// 块级元素：注释正文的边界、以及多段拼接的分隔。
+    private static let noteBlockTags: Set<String> = [
+        "p", "div", "li", "ul", "ol", "dl", "dd", "dt", "td", "th", "tr", "blockquote",
+        "aside", "section", "article", "figure", "figcaption", "pre",
+        "h1", "h2", "h3", "h4", "h5", "h6",
+    ]
+
+    /// 段落级块：读注释正文时到 `</p>` / `</li>` 就停，不越过它去拿下一段正文。
+    private static let noteParagraphTags: Set<String> = [
+        "p", "li", "dd", "dt", "td", "th", "blockquote", "figcaption", "pre",
+        "h1", "h2", "h3", "h4", "h5", "h6",
+    ]
+
+    /// 只由这些字形组成的链接是「返回正文」的回跳箭头。
+    private static let backlinkGlyphs = "↩↑↵⇧⏎↖←」』"
+
+    /// 注释弹窗正文上限：href 指向整节尾注时也只取开头一段。
+    private static let maxNoteChars = 1000
+
+    private final class NoteNode {
+        let tag: String
+        let attributes: [String: String]
+        var text: String?
+        var children: [NoteNode] = []
+        weak var parent: NoteNode?
+
+        init(tag: String, attributes: [String: String] = [:], text: String? = nil) {
+            self.tag = tag
+            self.attributes = attributes
+            self.text = text
+        }
+
+        var id: String? {
+            attributes["id"] ?? attributes["xml:id"]
+        }
+
+        var textContent: String {
+            if let text { return text }
+            return children.map(\.textContent).joined()
+        }
+
+        func descendants(tag name: String) -> [NoteNode] {
+            var result: [NoteNode] = []
+            for child in children {
+                if child.tag == name { result.append(child) }
+                result.append(contentsOf: child.descendants(tag: name))
+            }
+            return result
+        }
+    }
+
+    /// 从 HTML 建一棵宽松的标签树。真实 EPUB 常带 `&nbsp;` 等 XML 未定义实体，
+    /// Foundation 的 XMLParser 会直接失败；这里按标签流建树，只求注释抽取够稳。
+    private static func noteTree(from html: String) -> NoteNode {
+        let cleaned = Self.replacing(#"(?is)<(head|script|style)[^>]*>.*?</(head|script|style)>"#,
+                                     in: html, with: " ")
+        let root = NoteNode(tag: "#root")
+        var stack: [NoteNode] = [root]
+        guard let regex = try? NSRegularExpression(pattern: "<[^>]*>", options: []) else { return root }
+        let ns = cleaned as NSString
+        var cursor = 0
+
+        func appendText(_ raw: String) {
+            guard !raw.isEmpty else { return }
+            let node = NoteNode(tag: "#text", text: Self.decodeEntities(in: raw))
+            node.parent = stack.last
+            stack.last?.children.append(node)
+        }
+
+        for match in regex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
+            if match.range.location > cursor {
+                appendText(ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
+            }
+            let tag = ns.substring(with: match.range)
+            let lower = tag.lowercased()
+            guard let name = Self.tagName(in: tag) else {
+                cursor = match.range.location + match.range.length
+                continue
+            }
+            if lower.hasPrefix("</") {
+                if let index = stack.lastIndex(where: { $0.tag == name }), index > 0 {
+                    stack.removeSubrange(index..<stack.count)
+                }
+            } else {
+                let node = NoteNode(tag: name, attributes: Self.tagAttributes(in: tag))
+                node.parent = stack.last
+                stack.last?.children.append(node)
+                let selfClosing = tag.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/>")
+                let voidTags: Set<String> = ["br", "img", "hr", "meta", "link", "input",
+                                             "area", "base", "embed", "source", "track", "wbr", "col"]
+                if !selfClosing, !voidTags.contains(name) { stack.append(node) }
+            }
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < ns.length { appendText(ns.substring(from: cursor)) }
+        return root
+    }
+
+    private static func tagAttributes(in tag: String) -> [String: String] {
+        var result: [String: String] = [:]
+        guard let regex = try? NSRegularExpression(
+            pattern: #"([A-Za-z_:][A-Za-z0-9_:.\-]*)\s*=\s*(\"([^\"]*)\"|'([^']*)')"#,
+            options: []
+        ) else { return result }
+        let ns = tag as NSString
+        for match in regex.matches(in: tag, range: NSRange(location: 0, length: ns.length)) {
+            let name = ns.substring(with: match.range(at: 1)).lowercased()
+            var value = match.range(at: 3).location != NSNotFound
+                ? ns.substring(with: match.range(at: 3))
+                : ns.substring(with: match.range(at: 4))
+            value = Self.decodeEntities(in: value)
+            if result[name] == nil { result[name] = value }
+        }
+        return result
+    }
+
+    private static func findNoteNode(_ root: NoteNode, id: String) -> NoteNode? {
+        var loose: NoteNode?
+        func walk(_ node: NoteNode) {
+            if node.id == id { loose = loose ?? node }
+            for child in node.children { walk(child) }
+        }
+        walk(root)
+        if let loose { return loose }
+        func walkLoose(_ node: NoteNode) {
+            if let nodeID = node.id, nodeID.caseInsensitiveCompare(id) == .orderedSame {
+                loose = loose ?? node
+            }
+            for child in node.children { walkLoose(child) }
+        }
+        walkLoose(root)
+        return loose
+    }
+
+    /// 取「锚点所指的注释正文」。取不到时返回 nil：调用方保持普通内链，绝不弹空面板。
+    static func extractNoteText(fromHTML html: String, anchorID: String) -> String? {
+        guard let target = noteTarget(fromHTML: html, anchorID: anchorID) else { return nil }
+        let trimmed = target.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed.count <= maxNoteChars
+            ? trimmed
+            : String(trimmed.prefix(maxNoteChars)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    private static func noteTarget(fromHTML html: String, anchorID: String) -> NoteTarget? {
+        let id = anchorID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return nil }
+        let root = noteTree(from: html)
+        guard let element = findNoteNode(root, id: id) else { return nil }
+        let fullText = domNoteText(element).trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = fullText.count <= maxNoteChars
+            ? fullText
+            : String(fullText.prefix(maxNoteChars)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        return NoteTarget(text: text, noteBlock: isNoteBlockElement(element))
+    }
+
+    /// 目标元素是不是 `aside/section[epub:type=footnote|endnote]` 这类「就地注释块」。
+    private static func isNoteBlockElement(_ element: NoteNode) -> Bool {
+        guard noteBlockTags.contains(element.tag) else { return false }
+        let type = (element.attributes["epub:type"] ?? element.attributes["type"] ?? "").lowercased()
+        let role = (element.attributes["role"] ?? "").lowercased()
+        return type.contains("footnote") || type.contains("endnote") ||
+            role == "doc-footnote" || role == "doc-endnote"
+    }
+
+    /// 开标签是不是就地注释块（与 `isNoteBlockElement` 同一判据，只是工作在原始标签上）。
+    /// 判据必须两端逐字一致：注释块一旦进正文，同一章在两端的字符偏移就不同，
+    /// 跨设备写下的 `ep:` locator 会互相错位。
+    private static func isNoteBlockTag(_ tag: String) -> Bool {
+        let name = Self.tagName(in: tag)
+        guard ["aside", "section", "div", "article", "p", "li", "ol", "ul", "blockquote", "td"]
+            .contains(name) else { return false }
+        let type = (Self.attributeValue("epub:type", in: tag)
+                    ?? Self.attributeValue("type", in: tag) ?? "").lowercased()
+        let role = (Self.attributeValue("role", in: tag) ?? "").lowercased()
+        return type.contains("footnote") || type.contains("endnote") ||
+            role == "doc-footnote" || role == "doc-endnote"
+    }
+
+    /// 注释正文的两种真实形态：
+    ///  1. 锚点自己是块（`<div id="fn1"><p>…</p><p>…</p></div>`、`<aside …>`）→ 取整块，多段拼接；
+    ///  2. 锚点是正文里的内联标记（K-Pop 的 `<p><a id="fn1">1</a>. James Boswell…</p>`）
+    ///     → 注释正文是它的兄弟文本，取所在段落块并剥掉开头序号。
+    private static func domNoteText(_ element: NoteNode) -> String {
+        if noteBlockTags.contains(element.tag) {
+            let paragraphs = element.descendants(tag: "p")
+            if !paragraphs.isEmpty {
+                let joined = paragraphs
+                    .map { blockText($0) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
+                if !joined.isEmpty { return joined }
+            }
+            let own = stripLeadingNoteMarker(blockText(element))
+            if !own.isEmpty { return own }
+        }
+
+        guard let block = nearestNoteBlock(element) else {
+            return element.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // 容器块（div/section）里可能并排堆着好几条注释：遇到下一个带 id 的块就收手。
+        let stopAtBlockId = !noteParagraphTags.contains(block.tag)
+        let marker = element.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tail = textAfter(element, block: block, stopAtBlockId: stopAtBlockId)
+        let body = stripLeadingNoteMarker(tail, marker: marker)
+        if !body.isEmpty { return body }
+        // 锚点挂在段末（`<p>注释正文<a id="fn1"/></p>`）：正文在锚点之前，退回整段。
+        return stripLeadingNoteMarker(blockText(block), marker: marker)
+    }
+
+    private static func nearestNoteBlock(_ element: NoteNode) -> NoteNode? {
+        var node = element.parent
+        var container: NoteNode?
+        while let candidate = node, candidate.tag != "#root" {
+            if noteParagraphTags.contains(candidate.tag) { return candidate }
+            if container == nil, noteBlockTags.contains(candidate.tag) { container = candidate }
+            node = candidate.parent
+        }
+        return container
+    }
+
+    private static func textAfter(_ element: NoteNode, block: NoteNode,
+                                  stopAtBlockId: Bool) -> String {
+        var result = ""
+        var node = element
+        while true {
+            guard let parent = node.parent,
+                  let index = parent.children.firstIndex(where: { $0 === node }) else { break }
+            for sibling in parent.children[(index + 1)...] {
+                if appendNodeText(sibling, into: &result, stopAtBlockId: stopAtBlockId) {
+                    return result
+                }
+            }
+            if parent === block { break }
+            node = parent
+        }
+        return result
+    }
+
+    /// 整个块（跳过回跳链接），块内多段之间留空行。
+    private static func blockText(_ element: NoteNode) -> String {
+        var result = ""
+        _ = appendNodeText(element, into: &result, stopAtBlockId: false)
+        return normalizeNoteText(result)
+    }
+
+    /// 返回 true 表示「撞到下一条注释的块」，调用方应停止收集。
+    private static func appendNodeText(_ node: NoteNode, into result: inout String,
+                                       stopAtBlockId: Bool) -> Bool {
+        if node.tag == "#text" {
+            result += node.text ?? ""
+            return false
+        }
+        if isBacklink(node) { return false }
+        if node.tag == "br" {
+            result += "\n"
+            return false
+        }
+        if stopAtBlockId, noteBlockTags.contains(node.tag), node.id?.isEmpty == false {
+            return true
+        }
+        let blockLevel = noteBlockTags.contains(node.tag)
+        if blockLevel, !result.isEmpty, !result.hasSuffix("\n\n") { result += "\n\n" }
+        for child in node.children {
+            if appendNodeText(child, into: &result, stopAtBlockId: stopAtBlockId) { return true }
+        }
+        if blockLevel, !result.isEmpty, !result.hasSuffix("\n\n") { result += "\n\n" }
+        return false
+    }
+
+    private static func isBacklink(_ element: NoteNode) -> Bool {
+        guard element.tag == "a" else { return false }
+        let type = (element.attributes["epub:type"] ?? element.attributes["type"] ?? "").lowercased()
+        let role = (element.attributes["role"] ?? "").lowercased()
+        let classes = (element.attributes["class"] ?? "").lowercased()
+        if type.contains("backlink") || role.contains("doc-backlink") || classes.contains("backlink") {
+            return true
+        }
+        let text = element.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !text.isEmpty && text.allSatisfy { backlinkGlyphs.contains($0) }
+    }
+
+    /// 去掉注释开头的「回跳标记 / 序号」：`1. James Boswell…` → `James Boswell…`。
+    /// 只在确实是「标记 + 分隔符」时动手，避免把「1990 年代…」这类正文年份吃掉。
+    private static func stripLeadingNoteMarker(_ text: String, marker: String = "") -> String {
+        var body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = marker.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prefix.isEmpty, body.hasPrefix(prefix) {
+            let after = body.index(body.startIndex, offsetBy: prefix.count)
+            if after == body.endIndex || (!body[after].isLetter && !body[after].isNumber) {
+                body = String(body[after...])
+            }
+        }
+        // 序号 + 分隔符（`1.` / `[2]、` / `(3):`）。
+        body = Self.replacing(#"^\s*(?:[\[(（]\d{1,3}[\])）]|\d{1,3})\s*[.、．:：)）]\s*"#,
+                              in: body, with: "")
+        // 序号后残留的纯标点（去掉锚点后剩下的那个「.」）。
+        let punctuation = Set(".．,，、;；:：)）]】}»-—–")
+        while let first = body.first, first.isWhitespace || punctuation.contains(first) {
+            body.removeFirst()
+        }
+        return body
+    }
+
+    private static func normalizeNoteText(_ text: String) -> String {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            let collapsed = Self.replacing(#"[ \t\u{000B}\f]+"#, in: String(line), with: " ")
+            return collapsed.trimmingCharacters(in: .whitespaces)
+        }
+        return Self.replacing(#"\n{3,}"#, in: lines.joined(separator: "\n"), with: "\n\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// `epub:type="noteref"` / `role="doc-noteref"` / `class="noteref"`，且排除回跳链接。
+    private static func isFootnoteAnchor(tag: String) -> Bool {
+        let type = (Self.attributeValue("epub:type", in: tag)
+            ?? Self.attributeValue("type", in: tag) ?? "").lowercased()
+        let role = (Self.attributeValue("role", in: tag) ?? "").lowercased()
+        let classes = (Self.attributeValue("class", in: tag) ?? "").lowercased()
+        if type.contains("backlink") || role.contains("doc-backlink") || classes.contains("backlink") {
+            return false
+        }
+        let tokens = (type + " " + role + " " + classes)
+            .split(whereSeparator: { $0 == " " || $0 == "\t" })
+        return tokens.contains { $0 == "noteref" || $0 == "doc-noteref" || $0 == "footnoteref" }
+    }
+
+    /// 脚注引用图（72×72 的小箭头）不是正文插图：class 里标了 footnote 的一律跳过。
+    private static func isFootnoteMarker(tag: String) -> Bool {
+        (Self.attributeValue("class", in: tag) ?? "").lowercased().contains("footnote")
+    }
+
+    private static func tagName(in tag: String) -> String? {
+        var body = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        if body.hasPrefix("</") { body = String(body.dropFirst(2)) }
+        else if body.hasPrefix("<") { body = String(body.dropFirst()) }
+        let name = body.prefix { character in
+            character.isLetter || character.isNumber || character == ":" || character == "_"
+        }
+        return name.isEmpty ? nil : String(name).lowercased()
+    }
+
+    /// 从章内锚点位置向后取一条注释正文：读到下一个空行（段落分隔）或 1200 字为止。
+    static func footnoteBody(in text: String, at offset: Int) -> String? {
+        let ns = text as NSString
+        guard offset >= 0, offset <= ns.length else { return nil }
+        let tailRange = NSRange(location: offset, length: ns.length - offset)
+        let tail = ns.substring(with: tailRange) as NSString
+        var cut = tail.length
+        let blank = tail.range(of: "\n\n").location
+        if blank != NSNotFound { cut = blank }
+        var body = tail.substring(to: min(cut, 1200))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // 去掉开头重复的注释序号（「1.」「[1]」「①」），只留正文。
+        body = body.replacingOccurrences(
+            of: #"^[\[\(（【〔]\s*(?:\d+|[①-⑳])\s*[\]\)）】〕]?[.、．:：]?\s*"#,
+            with: "",
+            options: .regularExpression
+        )
+        body = body.replacingOccurrences(
+            of: #"^(?:\d+|[①-⑳])\s*[.、．:：]\s*"#,
+            with: "",
+            options: .regularExpression
+        )
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// 把 OPF / 章节里的相对 href 解析成 zip 根下的条目路径（去 `..`、反斜杠）。
+    private static func resolveEntry(_ href: String, base: String) -> String {
+        var path = href.removingPercentEncoding ?? href
+        if !base.isEmpty { path = base + "/" + path }
+        var parts: [String] = []
+        for part in path.replacingOccurrences(of: "\\", with: "/").split(separator: "/") {
+            if part == ".." {
+                if !parts.isEmpty { parts.removeLast() }
+            } else if part != "." {
+                parts.append(String(part))
+            }
+        }
+        return parts.joined(separator: "/")
+    }
+
+    /// 图标型 noteref 的真实图片资源：EPUB 内部相对路径（zip 条目）或 data URI。
+    /// 路径存在但 zip 里没有这张图时 `data` 为 nil —— 渲染层据此回退箭头，点击不受影响。
+    private struct IconAsset {
+        let path: String?
+        let data: Data?
+    }
+
+    private static func iconAsset(_ src: String, base: String, package: EPUBPackage) -> IconAsset? {
+        if src.lowercased().hasPrefix("data:") {
+            guard let data = inlineDataURI(src) else { return nil }
+            return IconAsset(path: nil, data: data)
+        }
+        let path = normalizedEntryPath(resolveEntry(src, base: base))
+        guard !path.isEmpty else { return nil }
+        return IconAsset(path: path, data: package.data(forPath: path))
+    }
+
+    /// `data:image/png;base64,…` → 字节。非 base64 的 data URI 解不出来，交给渲染层回退箭头。
+    private static func inlineDataURI(_ src: String) -> Data? {
+        guard let comma = src.firstIndex(of: ","),
+              src[..<comma].lowercased().contains("base64") else { return nil }
+        let payload = String(src[src.index(after: comma)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return Data(base64Encoded: payload, options: [.ignoreUnknownCharacters])
     }
 
     private static func attributeValue(_ name: String, in tag: String) -> String? {
-        let pattern = name + #"\s*=\s*"([^"]*)""#
+        // 属性名要有左边界（避免 `data-id="…"` 被当成 `id`），值支持单/双引号。
+        let escaped = NSRegularExpression.escapedPattern(for: name)
+        let pattern = #"(?:^|\s)"# + escaped + #"\s*=\s*("([^"]*)"|'([^']*)')"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-              let match = regex.firstMatch(in: tag, range: NSRange(location: 0, length: (tag as NSString).length)),
-              match.numberOfRanges > 1 else { return nil }
-        return (tag as NSString).substring(with: match.range(at: 1))
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
+              let match = regex.firstMatch(in: tag, range: NSRange(location: 0, length: (tag as NSString).length))
+        else { return nil }
+        let group = match.range(at: 2).location != NSNotFound ? 2 : 3
+        guard match.range(at: group).location != NSNotFound else { return nil }
+        return Self.decodeEntities(in: (tag as NSString).substring(with: match.range(at: group)))
     }
 
     private static func isBlockEndTag(_ lowerTag: String) -> Bool {
         let names = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr",
-                     "blockquote", "section", "article", "pre"]
+                     "blockquote", "section", "article", "pre", "figure", "figcaption"]
         return names.contains { lowerTag.hasPrefix("</" + $0) }
     }
 
@@ -592,7 +1467,7 @@ enum BookFileParser {
         text = Self.decodeEntities(in: text)
 
         // 源文件里的排版换行/缩进统一压成单个空格，只保留我们自己插入的标记。
-        text = Self.replacing(#"[ \t\r\n\u{00A0}]+"#, in: text, with: " ")
+        text = Self.replacing(#"[ \t\r\n\u00A0]+"#, in: text, with: " ")
         text = text.replacingOccurrences(of: " \u{2028} ", with: "\u{2028}")
         text = text.replacingOccurrences(of: "\u{2028}", with: "\n")
         text = text.replacingOccurrences(of: " \u{2029} ", with: "\u{2029}")
@@ -657,8 +1532,12 @@ private struct EPUBPackage {
     let author: String?
     /// spine 顺序里的文件路径（已相对 zip 根解析好）。
     let spine: [String]
+    /// `linear="no"` 的 spine 文档（脚注 / 尾注）：不进正文顺序，但注释要从里面抽。
+    let nonlinearSpine: [String]
     /// manifest 里所有 HTML/XHTML 文件路径（spine 坏掉时的兜底）。
     let htmlItems: [String]
+    /// 归一化条目路径 → 目录标题（EPUB3 nav / EPUB2 NCX 的跳转文字）。
+    let tocTitles: [String: String]
 
     /// 按 OPF / container 里的路径取条目数据。
     ///
@@ -717,25 +1596,88 @@ private struct EPUBPackage {
 
         let resolvedBase = baseDirectory
         var spine: [String] = []
+        var nonlinearSpine: [String] = []
         for tag in Self.tags(named: "itemref", in: opfText) {
-            // linear="no" 是脚注/封面跳转目标，不属于正文顺序。
-            if let linear = Self.attribute("linear", in: tag)?.lowercased(), linear == "no" {
-                continue
-            }
             guard let idref = Self.attribute("idref", in: tag), let item = manifest[idref] else { continue }
-            spine.append(Self.resolve(item.href, base: resolvedBase))
+            let path = Self.resolve(item.href, base: resolvedBase)
+            // linear="no" 是脚注/尾注/封面跳转目标，不属于正文顺序；但脚注正文要从这里读。
+            if let linear = Self.attribute("linear", in: tag)?.lowercased(), linear == "no" {
+                nonlinearSpine.append(path)
+            } else {
+                spine.append(path)
+            }
         }
         self.spine = spine
+        self.nonlinearSpine = nonlinearSpine
 
         var html: [String] = []
+        var ncxPath: String? = nil
         for (_, item) in manifest {
             let media = item.mediaType.lowercased()
             let ext = (item.href as NSString).pathExtension.lowercased()
             if media.contains("html") || ["xhtml", "html", "htm"].contains(ext) {
                 html.append(Self.resolve(item.href, base: resolvedBase))
+            } else if media.contains("dtbncx") || ext == "ncx" {
+                ncxPath = Self.resolve(item.href, base: resolvedBase)
             }
         }
         self.htmlItems = html
+        self.tocTitles = Self.loadTOCTitles(htmlItems: html, ncxPath: ncxPath, in: zip)
+    }
+
+    // MARK: 目录标题（EPUB3 nav / EPUB2 NCX）
+
+    /// 目录要显示书里真实章节名，而不是 HTML `<title>`（常常是「Untitled」）。
+    /// EPUB3 从 `nav[epub:type=toc]` 的 `<a href>` 取文字，EPUB2 从 NCX 的
+    /// `<navPoint>`/`<text>`/`<src href>` 取；键是归一化的目标文档路径。
+    private static func loadTOCTitles(htmlItems: [String], ncxPath: String?, in zip: ZipReader) -> [String: String] {
+        var result: [String: String] = [:]
+
+        let anchorPattern = try? NSRegularExpression(pattern: #"(?is)<a\s*([^>]*)>(.*?)</a>"#, options: [])
+        for path in htmlItems {
+            guard let fileData = data(forPath: path, in: zip),
+                  let text = String(data: fileData, encoding: .utf8) ?? String(data: fileData, encoding: .isoLatin1) else { continue }
+            let lower = text.lowercased()
+            guard lower.contains("epub:type=\"toc\"") || lower.contains("epub:type='toc'")
+                || (lower.contains("<nav") && lower.contains("toc")) else { continue }
+            let base = (path as NSString).deletingLastPathComponent
+            let ns = text as NSString
+            for match in anchorPattern?.matches(in: text, range: NSRange(location: 0, length: ns.length)) ?? [] {
+                let attrs = ns.substring(with: match.range(at: 1))
+                guard let href = attribute("href", in: attrs), !href.isEmpty else { continue }
+                let label = strippingTags(ns.substring(with: match.range(at: 2)))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !label.isEmpty else { continue }
+                let pathPart = href.split(separator: "#", maxSplits: 1).first.map(String.init) ?? href
+                guard !pathPart.isEmpty else { continue }
+                let resolved = resolve(pathPart, base: base)
+                let key = normalizedEntryPath(resolved)
+                if result[key] == nil { result[key] = label }
+            }
+        }
+
+        if let ncxPath,
+           let ncxData = data(forPath: ncxPath, in: zip),
+           let text = String(data: ncxData, encoding: .utf8) ?? String(data: ncxData, encoding: .isoLatin1) {
+            let base = (ncxPath as NSString).deletingLastPathComponent
+            let ns = text as NSString
+            if let pointRegex = try? NSRegularExpression(pattern: #"(?is)<navPoint[^>]*>(.*?)</navPoint>"#, options: []) {
+                for match in pointRegex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                    let block = ns.substring(with: match.range)
+                    guard let textRegex = try? NSRegularExpression(pattern: #"(?is)<text[^>]*>(.*?)</text>"#, options: []),
+                          let textMatch = textRegex.firstMatch(in: block, range: NSRange(location: 0, length: (block as NSString).length)),
+                          let srcTag = tags(named: "src", in: block).first,
+                          let href = attribute("href", in: srcTag) else { continue }
+                    let label = strippingTags((block as NSString).substring(with: textMatch.range(at: 1)))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !label.isEmpty else { continue }
+                    let pathPart = href.split(separator: "#", maxSplits: 1).first.map(String.init) ?? href
+                    let key = normalizedEntryPath(resolve(pathPart, base: base))
+                    if result[key] == nil { result[key] = label }
+                }
+            }
+        }
+        return result
     }
 
     // MARK: 简易 XML 扫描

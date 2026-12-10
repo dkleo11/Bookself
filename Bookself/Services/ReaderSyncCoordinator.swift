@@ -83,8 +83,93 @@ final class ReaderSyncCoordinator: ObservableObject {
     /// 自动重试的最小间隔：切回前台很频繁，不能每次都去敲服务器。
     private let retryInterval: TimeInterval = 60
 
+    /// 阅读计划（每日目标 + 阅读时长）也走同一条服务器侧车：
+    /// 与书籍记录共用串行链、服务器身份与待重试语义，但文件是独立的
+    /// `.bookself/reading-plan.json`，不碰 bookKey / locator / deletions 契约。
+    private var lastReadingPlanSyncAt: Date = .distantPast
+    /// 计划同步的最小间隔：和记录重试一样，避免切前台就敲服务器。
+    private let readingPlanSyncInterval: TimeInterval = 60
+    private static let readingPlanChainKey = "$reading-plan"
+
     init() {
         refreshConfiguration()
+    }
+
+    // MARK: - 阅读计划同步
+
+    /// 把本机阅读目标与阅读时长并入服务器侧车：读远端 → 合并 → 写回 → 更新本机。
+    /// 断网 / 读失败时把本次快照落成待重试（`SyncMeta/<服务器>/plan/pending.json`），
+    /// 下次 `retryPendingIfNeeded` 会重放；全程绑定发起时的服务器身份。
+    func syncReadingPlan(force: Bool = false) {
+        if !force, Date().timeIntervalSince(lastReadingPlanSyncAt) < readingPlanSyncInterval { return }
+        guard let target = makeTarget() else { return }
+        lastReadingPlanSyncAt = Date()
+
+        Task { @MainActor in
+            await self.serializedPlan {
+                guard self.matchesCurrentConfiguration(target.identity) else { return }
+                let meta = self.metaStore(for: target)
+                let deviceID = ReadingPlanLocal.deviceID()
+
+                // 基线用于判断「用户是否在本机改过目标」：与基线一致说明没改，
+                // 沿用基线里的修改时间；改过 → 本次同步时刻；从未同步过 → 空串，
+                // 让服务器上已有的目标优先。
+                var local = ReadingPlanRecord.makeLocal(
+                    goalMinutes: ReadingPlanLocal.goalMinutes(),
+                    ownDays: ReadingPlanLocal.ownDays(),
+                    deviceID: deviceID,
+                    baseline: meta.readReadingPlanBaseline(),
+                    now: Date()
+                )
+                if let pending = meta.readReadingPlanPending() {
+                    local = ReadingPlanRecord.merged(local: local, remote: pending)
+                }
+
+                // 先落本机待重试副本：SMB 写入途中 App 被挂起 / 杀掉，这份快照还在。
+                meta.writeReadingPlanPending(local)
+
+                do {
+                    // 吸收旧版阅读时长快照（混合版本期间旧客户端只写这个目录）。
+                    let legacy = try await target.store.loadLegacyReadingTimeSegments()
+                    if !legacy.isEmpty {
+                        var legacyPlan = ReadingPlanRecord()
+                        legacyPlan.days = ReadingPlanRecord.daysFromDeviceSegments(legacy)
+                        local = ReadingPlanRecord.merged(local: local, remote: legacyPlan)
+                        meta.writeReadingPlanPending(local)
+                    }
+                    let remote = try await target.store.loadReadingPlan()
+                    // 服务器还没有计划文件时以本机为准，不能拿默认值参与合并
+                    // （否则用户设的 10 分钟目标会被默认 30 分钟盖掉）。
+                    let merged = remote.map { ReadingPlanRecord.merged(local: local, remote: $0) } ?? local
+                    if !(remote.map { ReadingPlanRecord.sameContent($0, merged) } ?? false) {
+                        try await target.store.saveReadingPlan(merged)
+                    }
+                    guard self.matchesCurrentConfiguration(target.identity) else { return }
+                    ReadingPlanLocal.apply(merged, settings: target.settings)
+                    meta.writeReadingPlanBaseline(merged)
+                    meta.clearReadingPlanPending()
+                    // 把本机时长写回旧目录，旧客户端也能看到这台设备的进度（尽力而为）。
+                    try? await target.store.writeLegacyReadingTimeSnapshot(
+                        deviceID: deviceID,
+                        days: ReadingPlanRecord.ownDays(merged, deviceID: deviceID)
+                    )
+                } catch {
+                    // 网络 / IO 失败：本机值不动，pending 留在磁盘，下次重试再推。
+                    NSLog("Bookself: 阅读计划同步失败（已暂存本机）：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    /// 阅读计划专用串行链；和书籍记录共用 `chains`，key 不会与 bookKey（纯 hex）冲突。
+    private func serializedPlan(_ work: @escaping @MainActor () async -> Void) async {
+        let previous = chains[Self.readingPlanChainKey]
+        let task = Task { @MainActor in
+            _ = await previous?.value
+            await work()
+        }
+        chains[Self.readingPlanChainKey] = Task { @MainActor in _ = await task.value }
+        await task.value
     }
 
     // MARK: - 身份与元数据目录
@@ -131,17 +216,38 @@ final class ReaderSyncCoordinator: ObservableObject {
         })
     }
 
-    /// 设置页换服务器 / 换文件夹后调用：清掉上一台服务器留下的界面状态。
+    /// 设置页换服务器 / 换文件夹后调用：只清掉「真的换了服务器身份」时的界面状态与串行链。
+    ///
+    /// 旧实现无条件 `chains = [:]`：在设置页把缓存上限从 300MB 改成 50MB、改服务器显示名
+    /// 这类与本服务器身份无关的字段，也会把正在等待的按 bookKey 串行链清空。旧任务继续
+    /// 跑，新任务不再 await 旧任务，两次 `loadRecord → save` 交错（直写路径没有
+    /// `guardedSave` 兜底），本来一次能成的写入变成 stale 或互相覆盖。
     func configurationChanged() {
-        alert = nil
-        conflict = nil
-        chains = [:]
-        cachedTarget = nil
-        refreshConfiguration()
+        let newIdentity = Self.identity(for: ServerSettingsStore.shared.settings)
+        configurationChanged(newIdentity: newIdentity)
     }
 
-    private func refreshConfiguration() {
-        let identity = Self.identity(for: ServerSettingsStore.shared.settings)
+    /// 只比服务器身份（host:port/share/folder）。同一身份下任何设置变化都不打断串行链。
+    func configurationChanged(newIdentity: String) {
+        alert = nil
+        conflict = nil
+        cachedTarget = nil
+        if Self.shouldResetChains(currentIdentity: currentIdentity, newIdentity: newIdentity) {
+            // 身份变了：旧链写的是另一台服务器 / 另一个目录，留着只会与新链并行。
+            // 旧任务自身的身份守卫（`matchesCurrentConfiguration`）会作废它的 UI 结果。
+            chains = [:]
+        }
+        refreshConfiguration(identity: newIdentity)
+    }
+
+    /// 串行链只在服务器身份变化时清空：改缓存上限、改服务器显示名、改字号这类设置
+    /// 不影响「每本书串行」，清了会让新旧任务并行做 load→save。
+    static func shouldResetChains(currentIdentity: String, newIdentity: String) -> Bool {
+        currentIdentity != newIdentity
+    }
+
+    private func refreshConfiguration(identity: String? = nil) {
+        let identity = identity ?? Self.identity(for: ServerSettingsStore.shared.settings)
         if identity != currentIdentity {
             currentIdentity = identity
             states = [:]
@@ -256,46 +362,88 @@ final class ReaderSyncCoordinator: ObservableObject {
 
         Task { @MainActor in
             _ = await self.serialized(key) {
-                // 排队期间切换了服务器：这条保存属于旧配置，直接丢弃，
-                // 下次打开书会按新配置重新写。
-                guard self.matchesCurrentConfiguration(target.identity) else {
-                    self.states[key] = .notSynced
-                    return nil
-                }
-
-                var local: BookRecord
-                do {
-                    local = try await target.store.loadRecord(bookKey: key)
-                        ?? BookRecord(bookKey: key, relativePath: relativePath, title: title)
-                } catch {
-                    // 读不到远端（断网 / 超时）：拿上一次的待重试副本当底稿，
-                    // 这样书签、标注不会被这次的「空记录」盖掉。
-                    local = self.metaStore(for: target).readPending(key)?.record
-                        ?? BookRecord(bookKey: key, relativePath: relativePath, title: title)
-                }
-
-                mutate(&local)
-                local.bookKey = key
-                if local.relativePath.isEmpty { local.relativePath = relativePath }
-                if local.title.isEmpty { local.title = title }
-                local.updatedAt = Date()
-                local.deviceName = SidecarStore.deviceName
-
-                // 先落本机待重试副本，再尝试走网络：App 在 SMB 写入途中被系统
-                // 挂起 / 杀掉时这份进度仍然在，下次打开书或点「同步阅读记录」
-                // 就能重放；同步成功后 syncer 会把它清掉。
-                self.metaStore(for: target).writePending(
-                    key,
-                    PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: Date())
+                // 排队期间切换了服务器也照常写 `target`（发起时的那台 / 那个目录）：
+                // 直接 `return nil` 会让刚刚在书里加的书签、写的笔记永久丢失，
+                // 而写回旧服务器本身是安全的（target 自带连接与密码快照）。
+                // 界面结果是否发布由 `handle()` 的身份守卫决定。
+                let meta = self.metaStore(for: target)
+                let outcome = await Self.performReaderSave(
+                    key: key,
+                    relativePath: relativePath,
+                    title: title,
+                    meta: meta,
+                    mutate: mutate,
+                    loadRemote: { try await target.store.loadRecord(bookKey: key) },
+                    onPendingStaged: {
+                        // 只有仍然属于当前配置才登记到内存里的待重试集合 / 状态：
+                        // 旧配置的 pending 文件在它自己的身份目录下，由那台服务器重扫时发现。
+                        guard self.matchesCurrentConfiguration(target.identity) else { return }
+                        self.pendingKeys.insert(key)
+                        self.states[key] = .inProgress
+                    },
+                    sync: { await self.syncer(for: target).sync(bookKey: key, local: $0) }
                 )
-                self.pendingKeys.insert(key)
-
-                self.states[key] = .inProgress
-                let outcome = await self.syncer(for: target).sync(bookKey: key, local: local)
                 self.handle(outcome, bookID: bookID, key: key, trigger: .reader, target: target)
                 return outcome
             }
         }
+    }
+
+    /// 阅读器保存的两阶段落盘（纯逻辑，可单测顺序契约）。
+    ///
+    /// 一阶段：用 `pending ?? baseline` 当底稿，`mutate` 之后**立刻**原子写 pending ——
+    /// 这时还没有碰网络。旧实现先 `await loadRecord` 再写 pending，App 在 SMB 读等待
+    /// 期间被挂起 / 上滑杀掉时，这次翻页 / 标注从未落盘，下次打开回到上一页。
+    /// 二阶段：读远端做正式合并（读失败就保留已落盘的 pending，由 syncer 重试）；
+    /// 合并后保留本地标量（本次写入方胜出），再 mutate 一次补齐远端集合上的删除意图。
+    @discardableResult
+    static func performReaderSave(
+        key: String,
+        relativePath: String,
+        title: String,
+        meta: any SyncMetaStore,
+        mutate: (inout BookRecord) -> Void,
+        loadRemote: () async throws -> BookRecord?,
+        onPendingStaged: () -> Void,
+        sync: (BookRecord) async -> SyncOutcome
+    ) async -> SyncOutcome {
+        var local = meta.readPending(key)?.record
+            ?? meta.readBaseline(key)
+            ?? BookRecord(bookKey: key, relativePath: relativePath, title: title)
+        local.bookKey = key
+        if local.relativePath.isEmpty { local.relativePath = relativePath }
+        if local.title.isEmpty { local.title = title }
+
+        // 一阶段：改动先落本机。
+        mutate(&local)
+        local.updatedAt = Date()
+        local.deviceName = SidecarStore.deviceName
+        meta.writePending(
+            key,
+            PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: Date())
+        )
+        onPendingStaged()
+
+        // 二阶段：读远端合并（失败不影响已落盘的 pending）。
+        if let remote = try? await loadRemote(), remote != local {
+            let scalars = local
+            local = SidecarStore.merged(local: local, remote: remote)
+            local = BookRecordSyncPlanner.withScalars(local, scalarFrom: scalars)
+            local.bookKey = key
+            if local.relativePath.isEmpty { local.relativePath = relativePath }
+            if local.title.isEmpty { local.title = title }
+            // 再执行一次 mutate：删除墓碑 / 书签快照要作用在「含远端集合」的那份上，
+            // 否则远端那条本机这次没加载到的条目会被并集合并复活。
+            mutate(&local)
+            if local.updatedAt < scalars.updatedAt { local.updatedAt = scalars.updatedAt }
+            meta.writePending(
+                key,
+                PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: Date())
+            )
+        }
+
+        // 写远端之前 pending 已在磁盘上：App 在读 / 写途中被杀也能重放。
+        return await sync(local)
     }
 
     /// 打开书时读记录：服务器书读侧车，并把本机待重试的进度合并回来
@@ -303,7 +451,18 @@ final class ReaderSyncCoordinator: ObservableObject {
     func loadReadingRecord(for book: Book) async throws -> BookRecord? {
         guard let key = bookKey(for: book), let target = makeTarget() else {
             let route = RecordRouter.route(for: book)
-            return try await route.backend.load(key: route.key)
+            // 所属服务器已被删除：不读本机/当前服务器的同名路径，交给界面提示。
+            if route.isBlocked { return nil }
+            guard let loaded = try await route.backend.load(key: route.key) else { return nil }
+            guard let context = await footnoteMigration(for: loaded, book: book) else { return loaded }
+            let migrated = context.apply(loaded)
+            guard migrated != loaded else { return loaded }
+            do {
+                try await route.backend.save(migrated)
+            } catch {
+                NSLog("Bookself: 本机记录迁移写回失败：《\(book.title)》\(error.localizedDescription)")
+            }
+            return migrated
         }
 
         var record: BookRecord?
@@ -313,7 +472,7 @@ final class ReaderSyncCoordinator: ObservableObject {
             // 断网打开书：读不到侧车，但本机还有待重试的那一份，先按它恢复页码，
             // 否则用户会看到进度退回到上一次成功同步的位置。
             if let pending = metaStore(for: target).readPending(key) {
-                return pending.record
+                return await migratedOnLoad(pending.record, book: book, key: key)
             }
             throw error
         }
@@ -326,8 +485,135 @@ final class ReaderSyncCoordinator: ObservableObject {
                 record = pending.record
             }
         }
-        return record
+        guard let record else { return nil }
+        return await migratedOnLoad(record, book: book, key: key)
     }
+
+    // MARK: - 旧标注偏移迁移（U+FFFC 图标占位符）
+
+    /// 迁移上下文：把任意一份**同一版正文**的记录换算成当前坐标的纯函数。
+    /// 可以重复调用（幂等），所以「读到的记录」和「待重试副本」都能各自换算一次。
+    struct FootnoteMigrationContext {
+        let recordKey: String
+        let apply: (BookRecord) -> BookRecord
+    }
+
+    private static let footnoteLedger = FootnoteMigrationLedgerStore.forLocalRecords()
+    /// 每本书迁移结果只打一次日志，避免每次打开书都刷屏。
+    private static var footnoteLoggedKeys: Set<String> = []
+
+    /// 正文指纹：换文件 / 换版本才重跑迁移；文件名与大小足以区分（记录本来就是按书存的）。
+    static func footnoteFingerprint(for book: Book) -> String {
+        let path = book.remotePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = book.fileName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let size = book.remoteSize.map(String.init) ?? "-"
+        return "\(book.format.rawValue)|\(path)|\(name)|\(size)"
+    }
+
+    /// 需要迁移才返回上下文；不需要（已迁移 / 本机已记过这一版 / 没有 `ep:` 坐标）返回 nil。
+    /// 章文本取不到时返回 nil 并留日志——不落「已迁移」标记，下次文件可用再试。
+    func footnoteMigration(for record: BookRecord, book: Book) async -> FootnoteMigrationContext? {
+        guard !FootnoteOffsetMigration.isMigrated(record) else { return nil }
+        let recordKey = bookKey(for: book) ?? book.id.uuidString
+        let fingerprint = Self.footnoteFingerprint(for: book)
+        if let ledger = Self.footnoteLedger.read(recordKey),
+           Self.footnoteLedger.isFresh(ledger, bookKey: recordKey, fingerprint: fingerprint) {
+            return nil
+        }
+        guard FootnoteOffsetMigration.needsChapterIndex(record) else {
+            // 全是 `page:` 坐标：没有章内偏移要修，记一笔完成，之后不再解析这本书。
+            writeFootnoteLedger(
+                recordKey: recordKey, fingerprint: fingerprint,
+                migrated: 0, unresolved: 0, deferred: 0
+            )
+            return nil
+        }
+        guard let indexer = await footnoteChapterIndexer(for: book) else {
+            Self.logFootnoteMigration(book: book, key: recordKey, text: "推迟：正文文件还不可用")
+            return nil
+        }
+
+        let probe = FootnoteOffsetMigration.migrate(record, chapterIndex: indexer)
+        if probe.complete {
+            writeFootnoteLedger(
+                recordKey: recordKey, fingerprint: fingerprint,
+                migrated: probe.migrated.count,
+                unresolved: probe.unresolved.count,
+                deferred: probe.deferred.count
+            )
+        }
+        Self.logFootnoteMigration(
+            book: book, key: recordKey,
+            text: "本轮修正 \(probe.migrated.count) 条，无法判定 \(probe.unresolved.count) 条，待重试 \(probe.deferred.count) 条"
+                + (probe.unresolved.isEmpty ? "" : "；未动：\(probe.unresolved.prefix(3).joined(separator: "、"))")
+        )
+        return FootnoteMigrationContext(recordKey: recordKey) { record in
+            FootnoteOffsetMigration.migrate(record, chapterIndex: indexer).record
+        }
+    }
+
+    /// 服务器书：迁移后立即走同一条串行队列落盘（load→merge→save 由 syncer 保证）。
+    private func migratedOnLoad(_ record: BookRecord, book: Book, key: String) async -> BookRecord {
+        guard let context = await footnoteMigration(for: record, book: book) else { return record }
+        let migrated = context.apply(record)
+        guard migrated != record else { return record }
+        // 队列里再跑一遍同一套换算：读到的是服务器上的旧副本也不会把没迁移的坐标推回去。
+        enqueueReaderSave(book: book) { local in local = context.apply(local) }
+        return migrated
+    }
+
+    private func writeFootnoteLedger(
+        recordKey: String, fingerprint: String,
+        migrated: Int, unresolved: Int, deferred: Int
+    ) {
+        Self.footnoteLedger.write(FootnoteMigrationLedger(
+            version: FootnoteOffsetMigration.version,
+            bookKey: recordKey,
+            fileFingerprint: fingerprint,
+            completedAt: ISO8601DateFormatter().string(from: Date()),
+            migrated: migrated,
+            unresolved: unresolved,
+            deferred: deferred
+        ))
+    }
+
+    private static func logFootnoteMigration(book: Book, key: String, text: String) {
+        guard !footnoteLoggedKeys.contains("\(key)|\(text)") else { return }
+        footnoteLoggedKeys.insert("\(key)|\(text)")
+        NSLog("Bookself: 《\(book.title)》旧标注偏移迁移 \(text)")
+    }
+
+    /// 章索引来源：优先用阅读器已经解析好的那份（零成本），否则解析一次正文文件并
+    /// 存进 `ReaderPageCache`，阅读页随后直接复用，不会重复解析。
+    private func footnoteChapterIndexer(for book: Book) async -> ((String) -> FootnoteChapterIndex?)? {
+        if let parsed = await ReaderPageCache.shared.parsedBook(for: book.id) {
+            return Self.footnoteIndexer(from: parsed)
+        }
+        guard let url = await BookFileLocator.fileURL(for: book) else { return nil }
+        let format = book.format
+        let parsed = await Task.detached(priority: .utility) {
+            BookFileParser.parseBook(at: url, format: format)
+        }.value
+        guard let parsed, !parsed.chapters.isEmpty else { return nil }
+        await ReaderPageCache.shared.store(parsed, for: book.id)
+        return Self.footnoteIndexer(from: parsed)
+    }
+
+    /// 章 key → 索引；索引按 LRU 只留 2 章，整本书的解析结果由 `ReaderPageCache` 管，
+    /// 迁移本身不额外常驻任何整本数据。
+    private static func footnoteIndexer(from parsed: ParsedBook) -> ((String) -> FootnoteChapterIndex?)? {
+        var chapters: [String: ParsedChapter] = [:]
+        for chapter in parsed.chapters where chapters[chapter.key] == nil {
+            chapters[chapter.key] = chapter
+        }
+        guard !chapters.isEmpty else { return nil }
+        let cache = FootnoteChapterIndexCache(limit: 2)
+        return { key in
+            guard let chapter = chapters[key] else { return nil }
+            return cache.index(for: key) { _ in FootnoteChapterIndex(chapter: chapter) }
+        }
+    }
+
 
     // MARK: - 手动同步
 
@@ -358,14 +644,30 @@ final class ReaderSyncCoordinator: ObservableObject {
                 local = try await target.store.loadRecord(bookKey: key)
                     ?? BookRecord(bookKey: key, relativePath: book.remotePath ?? "", title: book.title)
             } catch {
-                // 读不到远端：用上次的待重试副本当底稿（没有就新建），交给 syncer
-                // 去走「加载失败 → 暂存待重试」的路径，而不是在这里直接返回，
-                // 否则 pending 文件没写，下次重试会找不到记录。
-                local = self.metaStore(for: target).readPending(key)?.record
-                    ?? BookRecord(bookKey: key, relativePath: book.remotePath ?? "", title: book.title)
+                // 读不到远端：用上次的待重试副本、其次「上次成功同步的基线」当底稿。
+                // 两者都没有时不要伪造一条空记录：它会被盖上 now 的时间戳，联网后
+                // 自动重试会把服务器上的进度覆盖成 0（读到 80% 的书回到第 1 页）。
+                // 这次同步直接失败并说明原因，服务器上的进度保持不动。
+                if let pending = self.metaStore(for: target).readPending(key)?.record {
+                    local = pending
+                } else if let baseline = self.metaStore(for: target).readBaseline(key) {
+                    local = baseline
+                } else {
+                    self.states[key] = .notSynced
+                    self.alert = SyncAlert(
+                        title: "无法读取服务器上的阅读记录",
+                        message: "本次没有同步，也没有改动服务器上的进度。请联网后重试。\n\(error.localizedDescription)"
+                    )
+                    return nil
+                }
             }
             if local.relativePath.isEmpty { local.relativePath = book.remotePath ?? "" }
             if local.title.isEmpty { local.title = book.title }
+            // 手动同步也可能是这本书升级后第一次碰记录：先把旧偏移换算到当前坐标，
+            // 否则会把没迁移的坐标推回服务器。
+            if let context = await self.footnoteMigration(for: local, book: book) {
+                local = context.apply(local)
+            }
 
             // 上一轮写入时被别的设备抢先（stale）就再来一次：第二轮会带着新的
             // 远端快照重新决策，要么合并推送，要么给出冲突面板。
@@ -417,6 +719,8 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     /// 切回前台 / 进书库时调用。默认 60 秒内只试一次，避免反复敲服务器。
     func retryPendingIfNeeded(books: [Book], force: Bool = false) {
+        // 阅读计划与书籍记录同一触发点：网络恢复 / 回到前台时把目标与时长并进侧车。
+        syncReadingPlan()
         guard !pendingKeys.isEmpty else { return }
         if !force, Date().timeIntervalSince(lastRetryAt) < retryInterval { return }
         guard let target = makeTarget() else { return }

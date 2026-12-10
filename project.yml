@@ -12,12 +12,15 @@ settings:
     GENERATE_INFOPLIST_FILE: YES
     # 版本 / 构建号写进产物 Info.plist：更新检查靠 CFBundleShortVersionString +
     # CFBundleVersion 与软件源比较，缺省时只会退回 1.0/1，判定就不准了。
-    MARKETING_VERSION: "1.0.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.0.2"
+    CURRENT_PROJECT_VERSION: "3"
     INFOPLIST_KEY_CFBundleDisplayName: Bookself
     INFOPLIST_KEY_UILaunchScreen_Generation: YES
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
     INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Bookself 需要访问局域网内的家庭服务器以读取图书。"
+    # 方向：iPhone 只支持竖屏；iPad 额外开放横屏，阅读器据此启用双页跨页
+    #（`ReaderView.spread` = regular size class + 宽大于高）。两个键分别生成
+    # UISupportedInterfaceOrientations~iphone / ~ipad，互不覆盖。
     INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
     INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
     ENABLE_USER_SCRIPT_SANDBOXING: NO

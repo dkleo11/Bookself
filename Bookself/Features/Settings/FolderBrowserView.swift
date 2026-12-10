@@ -1,9 +1,22 @@
 import SwiftUI
 
 /// One folder page. Settings pushes each subfolder through the system navigation stack.
+///
+/// 子文件夹 / 「上一级」/「回到共享根目录」都是 `NavigationLink(value: FolderRoute(path:))`，
+/// 所以**承载它的 NavigationStack 必须声明 `navigationDestination(for: FolderRoute.self)`**
+/// （设置页根栈与「服务器详情」sheet 里的栈各声明一次）。没有声明时 SwiftUI 会静默
+/// 丢弃这次点击，页面看起来就是「点不动」。
 struct FolderLevelView: View {
     let path: String
+    /// 每台服务器用自己的客户端：设置页编辑非当前服务器时，也能浏览它自己的共享。
+    let client: SMBClient
     let onSelect: (String) -> Void
+
+    init(path: String, client: SMBClient = .shared, onSelect: @escaping (String) -> Void) {
+        self.path = path
+        self.client = client
+        self.onSelect = onSelect
+    }
 
     @State private var folders: [RemoteEntry] = []
     @State private var isLoading = true
@@ -11,13 +24,16 @@ struct FolderLevelView: View {
     /// 只接受最新一次 load 的结果：`.task` 与下拉刷新可能并发。
     @State private var loadToken = 0
 
+    /// 规范化后的路由值；页面标题、面包屑、上一级都从它派生，避免各自算一套。
+    private var route: FolderRoute { FolderRoute(path: path) }
+
     var body: some View {
         List {
             Section {
-                if path != "/" {
+                if let parent = route.parent {
                     // 浏览器以「当前配置的文件夹」为栈底，没有这一行就永远回不到上一级
                     // （返回按钮退不出栈底，报错分支之外也没有回根目录的入口）。
-                    NavigationLink(value: parentPath) {
+                    NavigationLink(value: parent) {
                         Label("上一级", systemImage: "arrow.up")
                             .foregroundStyle(.primary)
                     }
@@ -30,13 +46,13 @@ struct FolderLevelView: View {
                     emptyRow
                 } else {
                     ForEach(folders) { folder in
-                        NavigationLink(value: folder.path) {
+                        NavigationLink(value: FolderRoute(path: folder.path)) {
                             folderRow(folder)
                         }
                     }
                 }
             } header: {
-                Text(breadcrumb)
+                Text(route.breadcrumb)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -45,11 +61,11 @@ struct FolderLevelView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(title)
+        .navigationTitle(route.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("选择此文件夹") { onSelect(path) }
+                Button("选择此文件夹") { onSelect(route.path) }
                     .disabled(isLoading || errorMessage != nil)
             }
         }
@@ -97,8 +113,8 @@ struct FolderLevelView: View {
             }
             .font(.footnote)
             .buttonStyle(.borderless)
-            if path != "/" {
-                NavigationLink("回到共享根目录", value: "/")
+            if !route.isRoot {
+                NavigationLink("回到共享根目录", value: FolderRoute.root)
                     .font(.footnote)
             }
         }
@@ -117,39 +133,20 @@ struct FolderLevelView: View {
     }
 
     // MARK: Titles
-
-    /// Full path from the share root, e.g. "共享根目录 › 图书 › 小说".
-    private var breadcrumb: String {
-        let parts = path.split(separator: "/").map(String.init)
-        if parts.isEmpty { return "共享根目录" }
-        return (["共享根目录"] + parts).joined(separator: " › ")
-    }
-
-    private var title: String {
-        path.split(separator: "/").last.map(String.init) ?? "选择图书文件夹"
-    }
-
-    /// 上一级目录（`/` 的上一级还是 `/`）。
-    private var parentPath: String {
-        let normalized = SMBClient.normalizedPath(path)
-        guard normalized != "/" else { return "/" }
-        var parts = normalized.split(separator: "/").map(String.init)
-        guard !parts.isEmpty else { return "/" }
-        parts.removeLast()
-        return parts.isEmpty ? "/" : "/" + parts.joined(separator: "/")
-    }
+    // 标题、面包屑、上一级都由 `FolderRoute` 派生（见 `route`），这里不再各算一套。
 
     // MARK: Loading
 
     private func load() async {
         loadToken += 1
         let token = loadToken
+        let target = route.path
         isLoading = true
         errorMessage = nil
         defer { if token == loadToken { isLoading = false } }
 
         do {
-            let entries = try await SMBClient.shared.list(path)
+            let entries = try await client.list(target)
             guard !Task.isCancelled, token == loadToken else { return }
             folders = entries.filter { $0.isDirectory }
         } catch {
@@ -161,5 +158,10 @@ struct FolderLevelView: View {
 }
 
 #Preview {
-    NavigationStack { FolderLevelView(path: "/") { _ in } }
+    NavigationStack {
+        FolderLevelView(path: "/") { _ in }
+            .navigationDestination(for: FolderRoute.self) { route in
+                FolderLevelView(path: route.path) { _ in }
+            }
+    }
 }

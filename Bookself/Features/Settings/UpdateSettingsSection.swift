@@ -14,6 +14,7 @@ struct UpdateSettingsSection: View {
     var body: some View {
         Section {
             Toggle("自动检查更新", isOn: $autoCheck)
+                .tint(BooksTheme.accent)
 
             Button {
                 runManualCheck()
@@ -23,6 +24,7 @@ struct UpdateSettingsSection: View {
                         ProgressView().controlSize(.small)
                     } else {
                         Image(systemName: "arrow.triangle.2.circlepath")
+                            .foregroundStyle(BooksTheme.accent)
                     }
                     Text(isManualChecking ? "正在检查…" : "立即检查更新")
                     Spacer()

@@ -2,6 +2,172 @@ import CryptoKit
 import Foundation
 import SwiftUI
 
+// MARK: - Home shelf (与 Android `HomeShelfSections` 逐条一致)
+
+/// 首页四个分区的纯数据快照。
+///
+/// 用户口径：首页显示的内容由「当前激活服务器」决定，服务器上的
+/// `<图书文件夹>/.bookself/home.json` 是首页应有内容的记录文件。
+/// 三个服务器分区只从这台服务器的 home.json（本机离线镜像 + 书架快照）派生：
+/// - 继续阅读 = 进度 > 0 且未读完（按 `lastOpened` 倒序）；
+/// - 待读 = 进度为 0 且未读完，包含从未打开过、以及 home.json 没有条目的书；
+/// - 已读完 = home.json 标记 `isFinished`（按完成状态 `updatedAt` 倒序）。
+/// 本机书永不进服务器三分区，固定落在 `local` 分区；书库页的「来源」按钮
+/// 只是书库列表筛选，不影响首页（见 Android `HomeShelf.kt`）。
+struct HomeShelfSections: Equatable {
+    var continueReading: [Book] = []
+    var wantToRead: [Book] = []
+    var finished: [Book] = []
+    var local: [Book] = []
+
+    /// 服务器三个分区是否都为空（本机分区不算）。
+    var serverIsEmpty: Bool {
+        continueReading.isEmpty && wantToRead.isEmpty && finished.isEmpty
+    }
+
+    var isEmpty: Bool { serverIsEmpty && local.isEmpty }
+
+    /// 首页当前展示的全部书（按分区顺序）。
+    var allBooks: [Book] { continueReading + wantToRead + finished + local }
+
+    /// 从当前激活服务器的 home.json 记录派生首页分区（与 Android
+    /// `homeShelfSections` 的判据、排序逐条一致）。
+    ///
+    /// - Parameters:
+    ///   - serverBooks: 当前激活服务器的书架（调用方已按服务器身份过滤）
+    ///   - homeIndex: 这台服务器的首页记录（服务器 home.json 与本机离线镜像的合并结果）；
+    ///     nil 表示记录文件尚不可用，此时按书架快照回退
+    ///   - localBooks: 本机书（单独「本机」分区）
+    ///   - finishedStateAt: 本机「已读完状态」的修改时间（iOS `Book` 没有该字段，
+    ///     由 `LibraryStore` 单独持久化，语义与 Android `book.finishedUpdatedAt` 一致）
+    static func from(
+        serverBooks: [Book],
+        homeIndex: HomeIndex?,
+        localBooks: [Book],
+        finishedStateAt: (UUID) -> Date? = { _ in nil }
+    ) -> HomeShelfSections {
+        // home.json 条目按归一化路径与 bookKey 双索引：旧记录可能只带其中一个。
+        var byPath: [String: HomeIndexEntry] = [:]
+        var byKey: [String: HomeIndexEntry] = [:]
+        for entry in homeIndex?.books ?? [] {
+            let key = entry.bookKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let path = entry.relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if key.isEmpty && path.isEmpty { continue }
+            if !path.isEmpty { byPath[SMBClient.normalizedPath(path)] = entry }
+            if !key.isEmpty { byKey[key] = entry }
+        }
+
+        let classified = serverBooks.map { book -> Classified in
+            let path = book.remotePath
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : SMBClient.normalizedPath($0) }
+            let entry = path.flatMap { normalized in
+                byPath[normalized] ?? byKey[SidecarStore.bookKey(forRelativePath: normalized)]
+            }
+            if let entry {
+                let progress = entry.progress.isFinite ? min(max(entry.progress, 0), 1) : 0
+                return Classified(
+                    book: book,
+                    progress: progress,
+                    isFinished: entry.isFinished,
+                    openedAt: isoDate(entry.lastOpened),
+                    stateAt: isoDate(entry.updatedAt)
+                )
+            }
+            // 记录文件缺失（首次启动 / 离线且还没有镜像）：用书架快照回退，
+            // 绝不因为记录文件缺失就假装没书。
+            if homeIndex == nil {
+                let progress = book.progress.isFinite ? min(max(book.progress, 0), 1) : 0
+                let stateAt = finishedStateAt(book.id) ?? (book.isFinished ? book.lastOpened : nil)
+                return Classified(
+                    book: book,
+                    progress: progress,
+                    isFinished: book.isFinished,
+                    openedAt: book.lastOpened,
+                    stateAt: stateAt
+                )
+            }
+            // 记录存在但这本书没有条目：从未打开过，留在「待读」。
+            return Classified(book: book, progress: 0, isFinished: false, openedAt: nil, stateAt: nil)
+        }
+
+        let continueReading = classified
+            .filter { $0.progress > 0 && !$0.isFinished }
+            .sorted { lhs, rhs in
+                let l = lhs.openedAt ?? .distantPast
+                let r = rhs.openedAt ?? .distantPast
+                if l != r { return l > r }
+                return lhs.book.id.uuidString < rhs.book.id.uuidString
+            }
+        let wantToRead = classified.filter { $0.progress <= 0 && !$0.isFinished }
+        let finished = classified
+            .filter(\.isFinished)
+            .sorted { lhs, rhs in
+                let l = lhs.stateAt ?? .distantPast
+                let r = rhs.stateAt ?? .distantPast
+                if l != r { return l > r }
+                let lo = lhs.openedAt ?? .distantPast
+                let ro = rhs.openedAt ?? .distantPast
+                if lo != ro { return lo > ro }
+                return lhs.book.id.uuidString < rhs.book.id.uuidString
+            }
+
+        return HomeShelfSections(
+            continueReading: continueReading.map(\.book),
+            wantToRead: wantToRead.map(\.book),
+            finished: finished.map(\.book),
+            local: localBooks
+        )
+    }
+
+    private struct Classified {
+        let book: Book
+        let progress: Double
+        let isFinished: Bool
+        let openedAt: Date?
+        let stateAt: Date?
+    }
+
+    /// ISO-8601（无小数秒，与 home.json 的写出口径一致）；空串 / 坏值当作没有。
+    private static func isoDate(_ value: String) -> Date? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: trimmed)
+    }
+}
+
+/// 「服务器这次一本都没列出来」的采纳策略。
+///
+/// SMB 在共享正在重挂、权限抖动、选到同名空目录时会**成功**返回 0 条书。一次就采纳
+/// 等于把整库从书架和首页上一起抹掉（书还在记录里，但用户看到的是「书全没了」，
+/// 甚至可能被吓到重新导入 / 删服务器）。这里要求连续两次空列表才采纳：第一次保留
+/// 上一次的书架快照并提示，第二次说明确实没书了，照实清空。
+struct RemoteShelfEmptyListingGuard: Equatable {
+    /// 连续「成功但 0 本」的次数。
+    private(set) var emptyStreak = 0
+
+    mutating func reset() {
+        emptyStreak = 0
+    }
+
+    /// - Parameters:
+    ///   - previousCount: 这次刷新前当前服务器书架里的书数
+    ///   - newCount: 这次列出来的书数
+    /// - Returns: 是否采纳这次结果（false = 保留旧书架、不删书）
+    mutating func shouldAdopt(previousCount: Int, newCount: Int) -> Bool {
+        guard newCount == 0 else {
+            emptyStreak = 0
+            return true
+        }
+        // 书架本来就是空的：没有可保护的内容，也没有「书消失」的观感。
+        guard previousCount > 0 else { return true }
+        emptyStreak += 1
+        return emptyStreak > 1
+    }
+}
+
 /// Owns the local library. No network, no store: books come from the _bookself
 /// folder (Documents/Books) and metadata lives in Documents/library.json.
 @MainActor
@@ -9,6 +175,13 @@ final class LibraryStore: ObservableObject {
     @Published var books: [Book] = []
     @Published var sortOrder: SortOrder = .recentlyRead
     @Published var remoteState: RemoteLoadState = .idle
+    /// 当前激活服务器的首页记录（服务器 `home.json` 的离线镜像 + 本机书架快照合并）。
+    /// 首页三个服务器分区只从这里派生；切换激活服务器后整组替换。
+    @Published private(set) var homeIndex: HomeIndex?
+    /// 首页记录是否已就绪（本地同步读取，主要供「加载中」判据，避免假空态）。
+    @Published private(set) var homeIndexReady = false
+    /// `homeIndex` 属于哪台服务器：切换后旧记录绝不允许串到新服务器的书架。
+    private var homeIndexIdentity = ""
 
     enum RemoteLoadState: Equatable {
         case idle
@@ -36,26 +209,74 @@ final class LibraryStore: ObservableObject {
     /// 上次成功列出的服务器文件夹路径，用来判断「0 本书」到底是新文件夹配错还是真的清空了。
     private let lastFolderPathKey = "bookself.lastRemoteFolderPath"
     private let lastEndpointKey = "bookself.lastRemoteEndpoint"
+    /// 最后一次成功列出时记录的服务端身份。旧版本没有这个 key，回退到
+    /// folder/endpoint 比对；有它才能在一次刷新换成别的服务器后，仍把
+    /// 无身份的 legacy 书正确归还给原来那台。
+    private let lastIdentityKey = "bookself.lastRemoteIdentity"
 
     private func remoteEndpoint(_ settings: ServerSettings) -> String {
         settings.serverURLText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func serverBooks(for settings: ServerSettings) -> [Book] {
-        guard settings.isConfigured,
-              defaults.string(forKey: lastFolderPathKey) == SMBClient.normalizedPath(settings.folderPath),
-              defaults.string(forKey: lastEndpointKey) == remoteEndpoint(settings) else { return [] }
-        return serverBooks
+    /// 这台配置是不是「最后一次成功列出服务器文件夹」的那台。
+    /// 优先按持久化的 lastRemoteIdentity 判断；旧版本没有该 key 时回退到
+    /// host/share + folder 比对。
+    private func isRememberedListing(_ settings: ServerSettings) -> Bool {
+        if let remembered = rememberedListingIdentity(),
+           remembered == ReaderSyncCoordinator.identity(for: settings) {
+            return true
+        }
+        return defaults.string(forKey: lastFolderPathKey) == SMBClient.normalizedPath(settings.folderPath)
+            && defaults.string(forKey: lastEndpointKey) == remoteEndpoint(settings)
     }
+
+    /// 上次成功列出的服务器身份。优先读新 key；老安装按 endpoint + folder
+    /// 重建（`smb://host:port/share` 是记录 endpoint 的格式）。
+    private func rememberedListingIdentity() -> String? {
+        if let stored = defaults.string(forKey: lastIdentityKey), !stored.isEmpty {
+            return stored
+        }
+        guard let folder = defaults.string(forKey: lastFolderPathKey),
+              let endpoint = defaults.string(forKey: lastEndpointKey),
+              let components = URLComponents(string: endpoint),
+              let host = components.host, !host.isEmpty else { return nil }
+        let share = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !share.isEmpty else { return nil }
+        let port = components.port ?? 445
+        return "smb://\(host.lowercased()):\(port)/\(share)\(SMBClient.normalizedPath(folder))"
+    }
+
+    func serverBooks(for settings: ServerSettings) -> [Book] {
+        guard settings.isConfigured else { return [] }
+        // 每台服务器（host/port/share/folder）一组：切换 profile 只换当前这组，
+        // 其它服务器的书仍留在 library.json 里，离线也能立刻切回去。
+        let identity = ReaderSyncCoordinator.identity(for: settings)
+        let adoptsLegacy = isRememberedListing(settings)
+        return books.filter { book in
+            guard book.originResolved == .server else { return false }
+            guard let bookIdentity = book.remoteShelfIdentity else {
+                // 无身份的 legacy 书：仅当这台配置就是上次列出的那台时才算它的。
+                return adoptsLegacy
+            }
+            return bookIdentity == identity
+        }
+    }
+
     /// 同一时刻只允许一次远程刷新，两次 list 交叉返回会互相覆盖 books。
     private var isRefreshing = false
     private var pendingRefresh = false
     /// 封面提取任务（一次只跑一条，避免重复读同一个 EPUB）。
     private var coverTask: Task<Void, Never>?
+    /// 「服务器成功返回 0 本书」的连续次数（见 `RemoteShelfEmptyListingGuard`）。
+    private var emptyListingGuard = RemoteShelfEmptyListingGuard()
+    /// 上面那个计数属于哪台服务器：换服务器就重新计。
+    private var emptyListingGuardIdentity = ""
     /// 服务器书封面提取任务 + 本次运行已试过的书（失败的不反复重试）。
     private var serverCoverTask: Task<Void, Never>?
     private var attemptedCoverIDs: Set<UUID> = []
     private var attemptedCoverIdentity = ""
+    /// 首页记录同步的防抖任务（阅读器每翻页都会 markOpened，不能每次都写 SMB）。
+    private var homeSyncTask: Task<Void, Never>?
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -66,7 +287,31 @@ final class LibraryStore: ObservableObject {
            defaults.string(forKey: lastFolderPathKey) == settings.folderPath {
             defaults.set(remoteEndpoint(settings), forKey: lastEndpointKey)
         }
+        adoptLegacyServerIdentity()
+        applyOfflineHomeIndex()
         ensureCovers()
+    }
+
+    /// 升级到多服务器前写入的书没有 `remoteShelfIdentity`。归属只在「它确实是
+    /// 上次成功列出的那组」时确定：当前配置就是那台，或上次成功列出的身份
+    /// 仍可从持久化记录重建。避免把别的服务器误认成这台。
+    private func adoptLegacyServerIdentity() {
+        let settings = ServerSettingsStore.shared.settings
+        let target: String?
+        if settings.isConfigured, isRememberedListing(settings) {
+            target = ReaderSyncCoordinator.identity(for: settings)
+        } else {
+            target = rememberedListingIdentity()
+        }
+        guard let target, !target.isEmpty else { return }
+        var changed = false
+        for index in books.indices where books[index].originResolved == .server {
+            if books[index].remoteShelfIdentity == nil {
+                books[index].remoteShelfIdentity = target
+                changed = true
+            }
+        }
+        if changed { save() }
     }
 
     // MARK: Derived shelves
@@ -84,17 +329,25 @@ final class LibraryStore: ObservableObject {
         localBooks + serverBooks(for: ServerSettingsStore.shared.settings)
     }
 
-    var continueReading: [Book] {
-        accessibleBooks.filter { $0.progress > 0 && !$0.isFinished }
-            .sorted(by: Self.mostRecentlyOpenedFirst)
+    /// 首页四分区的唯一数据源：三个服务器分区由「当前激活服务器的 home.json」派生，
+    /// 本机书固定单独一个「本机」分区；切服务器只换服务器分区。
+    /// 读取 `homeIndex` / `books`（都是 @Published），任一变化都会触发界面刷新。
+    var homeSections: HomeShelfSections {
+        let settings = ServerSettingsStore.shared.settings
+        let identity = ReaderSyncCoordinator.identity(for: settings)
+        // 记录缺失 / 还没读到这一台的记录：传 nil，让派生退回书架快照，绝不假空态。
+        let index = homeIndexIdentity == identity ? homeIndex : nil
+        return homeSections(for: settings, homeIndex: index)
     }
 
-    var wantToRead: [Book] {
-        accessibleBooks.filter { $0.progress == 0 && !$0.isFinished }
-    }
-
-    var finished: [Book] {
-        accessibleBooks.filter(\.isFinished)
+    /// 按指定服务器派生首页分区（纯计算，不读写任何存储；单测用它模拟切换服务器）。
+    func homeSections(for settings: ServerSettings, homeIndex: HomeIndex?) -> HomeShelfSections {
+        HomeShelfSections.from(
+            serverBooks: serverBooks(for: settings),
+            homeIndex: settings.isConfigured ? homeIndex : nil,
+            localBooks: localBooks,
+            finishedStateAt: { [weak self] id in self?.finishedStateDate(id) }
+        )
     }
 
     func sorted(_ list: [Book]) -> [Book] {
@@ -149,7 +402,27 @@ final class LibraryStore: ObservableObject {
             books[idx].progress = min(max(progress, 0), 1)
         }
         save()
+        if books[idx].originResolved == .server {
+            // 首页分区由 home.json 派生：先把本机书架快照并进记录并发布，
+            // 点击「继续阅读 / 标记已读完」立刻生效，不等防抖 + SMB 往返。
+            publishLocalHomeIndexChange()
+            scheduleHomeSync()
+        }
     }
+
+    /// 设置里切换当前服务器后调用：清掉上一台的加载状态、重算首页、按需补封面。
+    /// 书本身不删——每台服务器的书架都留在 library.json，离线切换也能显示。
+    func activeServerChanged() {
+        remoteState = .idle
+        // 切回「上次成功列出」的那台时，把无身份旧书补上身份，
+        // 否则它们会以 legacy 状态一直隐藏。
+        adoptLegacyServerIdentity()
+        books = books
+        applyOfflineHomeIndex()
+        ensureCovers()
+        scheduleHomeSync()
+    }
+
 
     func toggleFinished(_ book: Book) {
         guard let idx = books.firstIndex(where: { $0.id == book.id }) else { return }
@@ -167,7 +440,39 @@ final class LibraryStore: ObservableObject {
             books[idx].isFinished = true
             books[idx].progress = 1
         }
+        // 记录「已读完状态」的修改时间：home.json 的 updatedAt 用它，而不是
+        // lastOpened。这样普通翻页不会把完成状态的时间戳顶新，另一台设备更晚
+        // 的完成/取消状态不会被普通阅读冲掉。
+        setFinishedStateDate(books[idx].id, Date())
+        let isServer = books[idx].originResolved == .server
         save()
+        // 服务器书：用户按下按钮后立刻写 home.json（不走 3 秒翻页防抖），
+        // 让另一台设备尽快看到完成状态；本机书状态仍只留本机。
+        if isServer {
+            // 首页「已读完 / 继续阅读」由 home.json 派生：先本地合并一次，点击即生效。
+            publishLocalHomeIndexChange()
+            scheduleHomeSync(delay: 0)
+        }
+    }
+
+    // MARK: - Finished-state timestamp (per book)
+
+    /// 每本书「已读完状态」的最后修改时间。iOS 的 `Book` 模型（不在本次改动
+    /// 白名单内）没有 finishedUpdatedAt 字段，所以单独持久化一份，语义与
+    /// Android `Book.finishedUpdatedAt` 完全一致：只在本机切换完成状态、或从
+    /// 服务器采纳更晚状态时写入；普通翻页永不改动它。
+    private let finishedStateKey = "bookself.finishedStateAt"
+
+    private func finishedStateDate(_ id: UUID) -> Date? {
+        let map = defaults.dictionary(forKey: finishedStateKey) as? [String: Double]
+        guard let seconds = map?[id.uuidString] else { return nil }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    private func setFinishedStateDate(_ id: UUID, _ date: Date) {
+        var map = (defaults.dictionary(forKey: finishedStateKey) as? [String: Double]) ?? [:]
+        map[id.uuidString] = date.timeIntervalSince1970
+        defaults.set(map, forKey: finishedStateKey)
     }
 
     // MARK: Remote library
@@ -185,6 +490,8 @@ final class LibraryStore: ObservableObject {
             remoteState = .idle
             return
         }
+        // 刷新前先补 legacy 身份（仅当这台就是上次成功列出的服务器）。
+        adoptLegacyServerIdentity()
         guard !isRefreshing else {
             pendingRefresh = true
             return
@@ -206,9 +513,25 @@ final class LibraryStore: ObservableObject {
                 remoteState = .idle
                 return
             }
-            let currentServerBooks = serverBooks(for: settings)
             let shelfIdentity = ReaderSyncCoordinator.identity(for: settings)
-            let localBooks = books.filter { $0.originResolved == .local }
+            // 当前这台服务器的书（含可归属的无身份 legacy 书）：它们的 id / 阅读
+            // 状态要被复用，然后整组被这次列出的结果替换。
+            let currentServerBooks = serverBooks(for: settings)
+            // 「成功但 0 本书」不当真：见 `RemoteShelfEmptyListingGuard`。连续两次才采纳。
+            if emptyListingGuardIdentity != shelfIdentity {
+                emptyListingGuard = RemoteShelfEmptyListingGuard()
+                emptyListingGuardIdentity = shelfIdentity
+            }
+            let bookFileCount = entries.filter(\.isBookFile).count
+            let adoptEmptyListing = emptyListingGuard.shouldAdopt(
+                previousCount: currentServerBooks.count, newCount: bookFileCount
+            )
+            let currentIDs = Set(currentServerBooks.map(\.id))
+            // 只替换「当前这台服务器」的组；本机书和其它服务器的书原样保留。
+            let retainedBooks = books.filter { book in
+                if book.originResolved == .local { return true }
+                return !currentIDs.contains(book.id)
+            }
             // 同一 remotePath 理论上只会出现一次；万一出现重复，保留先来的那条，
             // 而不是让 Dictionary(uniqueKeysWithValues:) 直接 fatalError。
             let existingByPath = Dictionary(
@@ -243,41 +566,344 @@ final class LibraryStore: ObservableObject {
             }
             defaults.set(SMBClient.normalizedPath(settings.folderPath), forKey: lastFolderPathKey)
             defaults.set(remoteEndpoint(settings), forKey: lastEndpointKey)
-            books = localBooks + remote
+            defaults.set(shelfIdentity, forKey: lastIdentityKey)
+            // 成功返回 0 本、但上次明明有书：先保留上次的书架，并明确告诉用户
+            // 这次没有采纳（再刷新一次才确认是不是真的清空了）。
+            if bookFileCount == 0, currentServerBooks.count > 0, !adoptEmptyListing {
+                remoteState = .failed(
+                    "服务器这次没有列出任何书（上次有 \(currentServerBooks.count) 本）。"
+                    + "书架暂时保留上次的结果——可能是共享正在重挂或权限抖动，再刷新一次即可确认。"
+                )
+                return
+            }
+            books = retainedBooks + remote
             remoteState = .loaded(remote.count)
             save()
             ensureCovers()
+            // 书架换了：首页记录里没有条目的新书按「从未打开」进待读，旧条目
+            // 匹配不到已删除的书会被跳过；先发布一次快照，给用户即时反馈。
+            publishLocalHomeIndexChange()
+            // 首页内容记录：拉取服务器上的最近阅读并按 lastOpened 合并。
+            scheduleHomeSync(delay: 0.5)
         } catch {
             remoteState = settingsStore.settings == settings ? .failed(error.localizedDescription) : .idle
         }
+    }
+
+    // MARK: - Home shelf record sync
+
+    /// 最近阅读跨端同步：把「打开时间 + 当时进度」写进服务器的
+    /// `<图书文件夹>/.bookself/home.json`，并在本机 `Records/Home/` 留离线镜像。
+    /// 阅读器每翻一页都会 markOpened，这里用 3 秒防抖合并成一次写入。
+    private func scheduleHomeSync(delay: TimeInterval = 3) {
+        homeSyncTask?.cancel()
+        let settings = ServerSettingsStore.shared.settings
+        let identity = ReaderSyncCoordinator.identity(for: settings)
+        guard settings.isConfigured, !identity.isEmpty else { return }
+        let password = ServerSettingsStore.shared.password(for: settings)
+        homeSyncTask = Task { [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            guard !Task.isCancelled, let self else { return }
+            // 写入放到独立任务：下一次翻页只取消防抖计时，不会中断正在进行的 SMB 写。
+            Task { await self.syncHomeIndex(settings: settings, identity: identity, password: password) }
+        }
+    }
+
+    private func syncHomeIndex(settings: ServerSettings, identity: String, password: String) async {
+        // 发起后切换了服务器：这份结果作废，绝不写到新服务器。
+        guard ReaderSyncCoordinator.identity(for: ServerSettingsStore.shared.settings) == identity else { return }
+        let folder = SMBClient.normalizedPath(settings.folderPath)
+        let remoteStore = SidecarStore(
+            client: SMBClient(settings: settings, password: password),
+            folderPath: folder
+        )
+        // 本机这一份 = 离线镜像 + 书架快照。先应用并发布：断网 / 服务器慢时
+        // 首页顺序也不等网络（与 Android syncHomeIndex 的顺序一致）。
+        let local = HomeIndex.merged(
+            loadOfflineHomeIndex(identity: identity),
+            homeIndexFromBooks(identity: identity)
+        )
+        applyHomeIndex(local, identity: identity)
+        writeOfflineHomeIndex(local, identity: identity)
+        publishHomeIndex(local, identity: identity)
+
+        let remote: HomeIndex?
+        do {
+            remote = try await remoteStore.loadHomeIndex()
+        } catch {
+            // 离线：只更新本机镜像，下次联网再合并。
+            writeOfflineHomeIndex(local, identity: identity)
+            return
+        }
+        let merged = HomeIndex.merged(local, remote)
+        applyHomeIndex(merged, identity: identity)
+        writeOfflineHomeIndex(merged, identity: identity)
+        // 服务器 home.json 才是首页应有内容的记录文件：拉到后整组刷新首页。
+        publishHomeIndex(merged, identity: identity)
+        guard ReaderSyncCoordinator.identity(for: ServerSettingsStore.shared.settings) == identity else { return }
+        if remote == nil || !HomeIndex.sameEntries(remote!.books, merged.books) {
+            try? await remoteStore.saveHomeIndex(merged)
+        }
+    }
+
+    /// 本机书库里的「最近阅读」快照（只取当前服务器这一组）。
+    /// 进过首页的书：读过（有 `lastOpened`），或被标记过已读完 / 未读完（有状态时间）。
+    /// 后者即使从没打开过也要留一条，否则「已读完」分区在 home.json 里没有依据
+    /// （与 Android `homeIndexFromBooks` 一致）。
+    private func homeIndexFromBooks(identity: String) -> HomeIndex {
+        let entries = books.compactMap { book -> HomeIndexEntry? in
+            guard book.originResolved == .server,
+                  book.remoteShelfIdentity == identity,
+                  let path = book.remotePath else { return nil }
+            let opened = book.lastOpened
+            let stateDate = finishedStateDate(book.id)
+            guard opened != nil || stateDate != nil || book.isFinished else { return nil }
+            let stamp = opened.map(HomeIndex.stamp) ?? ""
+            return HomeIndexEntry(
+                bookKey: SidecarStore.bookKey(forRelativePath: path),
+                relativePath: path,
+                title: book.title,
+                lastOpened: stamp,
+                progress: book.progress.isFinite ? min(max(book.progress, 0), 1) : 0,
+                // 完成状态的修改时间优先；从未改过状态的旧书退回 lastOpened，
+                // 和旧记录格式一致。
+                updatedAt: stateDate.map(HomeIndex.stamp) ?? stamp,
+                deviceName: SidecarStore.deviceName,
+                isFinished: book.isFinished
+            )
+        }
+        return HomeIndex(version: 1, books: entries, updatedAt: HomeIndex.stamp(Date()))
+    }
+
+    /// 把合并后的最近阅读写回当前书架。
+    ///
+    /// 阅读位置只接受「比本机更晚打开」的条目，本机刚读过的书不会被另一台设备的
+    /// 旧记录盖回去；已读完状态独立决胜，只接受「比本机已知状态修改时间更新」的
+    /// 条目，所以取消已读也能跨端生效，且普通翻页不会把远端更新的完成状态冲掉。
+    private func applyHomeIndex(_ index: HomeIndex, identity: String) {
+        var changed = false
+        for entry in index.books {
+            guard let bookIndex = books.firstIndex(where: {
+                $0.originResolved == .server
+                    && $0.remoteShelfIdentity == identity
+                    && $0.remotePath == entry.relativePath
+            }) else { continue }
+            let book = books[bookIndex]
+            var updated = book
+
+            // 1) 阅读位置：只接受比本机更晚打开的时间。
+            if let opened = ISO8601DateFormatter().date(from: entry.lastOpened) {
+                let current = book.lastOpened ?? .distantPast
+                if opened > current {
+                    updated.lastOpened = opened
+                    if entry.progress.isFinite {
+                        updated.progress = min(max(entry.progress, 0), 1)
+                    }
+                }
+            }
+
+            // 2) 已读完状态：独立按 updatedAt 决胜，与本机已知状态修改时间比较。
+            let stateStamp = HomeIndex.date(entry.updatedAt)
+            // 旧的本地数据没有单独的 finished 时间戳：已读完的旧书按最后一次打开
+            // 时间算，未读完的旧书算「无穷早」，任何真实记录都比它新。
+            let knownState = finishedStateDate(book.id)
+                ?? (book.isFinished ? book.lastOpened : nil)
+                ?? .distantPast
+            if stateStamp > knownState {
+                if updated.isFinished != entry.isFinished {
+                    if entry.isFinished {
+                        updated.isFinished = true
+                        if updated.progress.isFinite, updated.progress < 1 {
+                            updated.progressBeforeFinish = updated.progress
+                        }
+                    } else {
+                        let restored = updated.progressBeforeFinish ?? updated.progress
+                        updated.isFinished = false
+                        updated.progress = restored.isFinite ? min(max(restored, 0), 1) : 0.99
+                        updated.progressBeforeFinish = nil
+                    }
+                }
+                setFinishedStateDate(book.id, stateStamp)
+            }
+
+            if updated != book {
+                books[bookIndex] = updated
+                changed = true
+            }
+        }
+        if changed { save() }
+    }
+
+    private func offlineHomeFile(identity: String) -> URL {
+        CoverStore.documentsDirectory
+            .appendingPathComponent("Records", isDirectory: true)
+            .appendingPathComponent("Home", isDirectory: true)
+            .appendingPathComponent(ReaderSyncCoordinator.directoryName(for: identity) + ".json")
+    }
+
+    private func loadOfflineHomeIndex(identity: String) -> HomeIndex? {
+        let url = offlineHomeFile(identity: identity)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(HomeIndex.self, from: data)
+    }
+
+    private func writeOfflineHomeIndex(_ index: HomeIndex, identity: String) {
+        let url = offlineHomeFile(identity: identity)
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let data = try JSONEncoder().encode(index)
+            try data.write(to: url, options: [.atomic])
+        } catch {
+            NSLog("Bookself: 首页记录离线镜像写入失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 首次加载 / 切换激活服务器 / 离线回退：当前服务器的首页记录 =
+    /// 本机离线镜像 + 书架快照合并。没有镜像、甚至没有 home.json 时也给出
+    /// 书架快照这一份，绝不因为记录文件缺失把首页显示成空态。结果同时发布给 UI。
+    private func applyOfflineHomeIndex() {
+        reloadHomeIndex(for: ServerSettingsStore.shared.settings)
+    }
+
+    /// 读取指定服务器的首页记录（离线镜像 + 书架快照）并发布。
+    /// 切换激活服务器后整组换；纯本地读取，不碰网络，也不担心离线。
+    func reloadHomeIndex(for settings: ServerSettings) {
+        guard settings.isConfigured else {
+            homeIndex = nil
+            homeIndexIdentity = ""
+            homeIndexReady = true
+            return
+        }
+        let identity = ReaderSyncCoordinator.identity(for: settings)
+        let merged = HomeIndex.merged(
+            loadOfflineHomeIndex(identity: identity),
+            homeIndexFromBooks(identity: identity)
+        )
+        applyHomeIndex(merged, identity: identity)
+        publishHomeIndex(merged, identity: identity, for: settings)
+    }
+
+    /// 把「当前激活服务器的首页记录」发布给首页。
+    private func publishHomeIndex(_ index: HomeIndex?, identity: String) {
+        publishHomeIndex(index, identity: identity, for: ServerSettingsStore.shared.settings)
+    }
+
+    /// 发起同步后用户又切换了服务器：这份结果直接丢弃，绝不写进新服务器的首页。
+    private func publishHomeIndex(_ index: HomeIndex?, identity: String, for settings: ServerSettings) {
+        guard settings.isConfigured else {
+            homeIndex = nil
+            homeIndexIdentity = ""
+            homeIndexReady = true
+            return
+        }
+        guard ReaderSyncCoordinator.identity(for: settings) == identity else { return }
+        homeIndex = index
+        homeIndexIdentity = identity
+        homeIndexReady = true
+    }
+
+    /// 本机书架上的阅读状态刚变了（翻页 / 标记已读完 / 刷新书架）：
+    /// 立刻并进当前服务器的首页记录并发布，首页分区点击即变，不等防抖 + SMB 往返。
+    /// 真正写服务器仍由 `scheduleHomeSync` 负责。
+    private func publishLocalHomeIndexChange() {
+        let settings = ServerSettingsStore.shared.settings
+        guard settings.isConfigured else { return }
+        let identity = ReaderSyncCoordinator.identity(for: settings)
+        // 旧服务器的记录先丢掉，避免切换瞬间把别台的条目并进来。
+        let base = homeIndexIdentity == identity ? homeIndex : nil
+        let merged = HomeIndex.merged(base, homeIndexFromBooks(identity: identity))
+        publishHomeIndex(merged, identity: identity)
     }
 
     // MARK: Local import
 
     /// 从「文件」导入：按 `book.id` upsert。同一文件重导 = 更新原条目（进度 / 书签 /
     /// 读完状态都保留），条目数不变。
+    ///
+    /// 旧版 id 公式（`文件名 + 字节数`）时期导入过的同一份文件，重导时会算出**新 id**：
+    /// 只按 id upsert 会多出一条「同名、进度 0」的副本，而进度 / 书签 / 已读完状态
+    /// （记录也按旧 id 存）全留在旧条目上。所以 id 匹配不上时再按「存储文件名尾缀 +
+    /// 字节数 + 内容指纹」认一次旧条目，命中就把新副本并回旧 id（见 `legacyDuplicateBook`）。
     func upsertImported(_ imported: Book) {
         var book = imported
         book.origin = .local
         book.remotePath = nil
+        var finalBook = book
         if let index = books.firstIndex(where: { $0.id == imported.id }) {
-            let existing = books[index]
-            book.progress = existing.progress
-            book.progressBeforeFinish = existing.progressBeforeFinish
-            book.isFinished = existing.isFinished
-            book.lastOpened = existing.lastOpened
-            book.dateAdded = existing.dateAdded
-            book.collection = existing.collection
-            book.pageCount = existing.pageCount
-            book.currentPage = existing.currentPage
-            // 封面按 book.id 命名，文件还在就继续用，不必重提。
-            book.coverName = CoverStore.existingCoverName(for: existing) ?? existing.coverName
+            book = adoptImport(book, over: books[index])
+            finalBook = book
             books[index] = book
+        } else if let legacy = Self.legacyDuplicateBook(
+            of: book, in: books, signature: ImportService.signature(ofStoredFile:)
+        ), let index = books.firstIndex(where: { $0.id == legacy.id }) {
+            var adopted = adoptImport(book, over: legacy)
+            adopted.id = legacy.id
+            finalBook = adopted
+            books[index] = adopted
+            // 新副本已在，旧文件删掉：否则同一本书在磁盘上存两份（100MB 的 PDF 很贵）。
+            Self.removeStoredFile(legacy.fileName, keeping: adopted.fileName)
         } else {
             books.insert(book, at: 0)
         }
         save()
-        extractCover(for: book)
+        extractCover(for: finalBook)
+    }
+
+    /// 新导入的书覆盖旧条目时保留的阅读状态（导入只换文件与元数据，不重置阅读）。
+    private func adoptImport(_ imported: Book, over existing: Book) -> Book {
+        var book = imported
+        book.progress = existing.progress
+        book.progressBeforeFinish = existing.progressBeforeFinish
+        book.isFinished = existing.isFinished
+        book.lastOpened = existing.lastOpened
+        book.dateAdded = existing.dateAdded
+        book.collection = existing.collection
+        book.pageCount = existing.pageCount
+        book.currentPage = existing.currentPage
+        // 封面按 book.id 命名，文件还在就继续用，不必重提。
+        book.coverName = CoverStore.existingCoverName(for: existing) ?? existing.coverName
+        return book
+    }
+
+    /// 存储文件名里 `-` 之后的部分（`<id 前 12 位>-<原名>`，新旧命名同一格式）。
+    static func storedNameSuffix(_ storedName: String) -> String {
+        guard let dash = storedName.firstIndex(of: "-") else { return storedName }
+        return String(storedName[storedName.index(after: dash)...])
+    }
+
+    /// 书库里已经存着同一份文件、但 id 来自旧公式的条目。
+    ///
+    /// 判据是「尾缀相同 + 字节数相同 + 内容指纹相同」：三者都一致才算同一份文件，
+    /// 这样旧公式本来分不开的「同名同字节数的两本不同书」仍不会被误合并。读不到文件
+    /// 时 `signature` 返回 nil，直接判成新书——宁可多一条，也不要把两本书并成一本。
+    static func legacyDuplicateBook(
+        of imported: Book,
+        in books: [Book],
+        signature: (String) -> ImportService.LocalBookFileSignature?
+    ) -> Book? {
+        guard let importedName = imported.fileName,
+              let importedSignature = signature(importedName) else { return nil }
+        let suffix = storedNameSuffix(importedName)
+        return books.first { book in
+            guard book.originResolved == .local,
+                  let name = book.fileName, name != importedName,
+                  storedNameSuffix(name) == suffix,
+                  let stored = signature(name) else { return false }
+            return stored.byteCount == importedSignature.byteCount
+                && stored.fingerprint == importedSignature.fingerprint
+        }
+    }
+
+    /// 删掉被替换掉的旧正文文件（同目录）。失败不影响书库：旧文件只是白占空间。
+    static func removeStoredFile(_ oldName: String?, keeping newName: String?) {
+        guard let oldName, !oldName.isEmpty, oldName != newName else { return }
+        let url = CoverStore.booksDirectory.appendingPathComponent(oldName, isDirectory: false)
+        try? FileManager.default.removeItem(at: url)
     }
 
     /// 单本封面提取（导入后立刻做，不等 ensureCovers 的批量任务）。
@@ -301,23 +927,33 @@ final class LibraryStore: ObservableObject {
         ensureServerCovers()
     }
 
-    /// 给本地已有文件的图书补齐真实封面（EPUB 内嵌封面 / PDF 首页）。
+    /// 给「正文文件已经在本机」的图书补齐真实封面（EPUB 内嵌封面 / PDF 首页）。
     /// 后台提取、一次 save；界面通过 Book.coverName 自动换成真封面。
+    ///
+    /// 候选只看「本机有没有这本文件」，不看来源：本机书看 `Documents/Books`，
+    /// 服务器书看 `BookCache` 里已下载的离线副本。以前只按 `CoverStore.canExtract`
+    /// （仅认 Documents/Books）过滤，服务器 PDF 下载到缓存后 `fileName` 仍是 nil，
+    /// 于是永远停在渐变封面；而走 `ensureServerCovers` 还要求服务器已配置、书属于当前
+    /// profile、且本次运行没试过（`attemptedCoverIDs`），离线 / 换 profile / 下载发生在
+    /// 尝试之后都不会补。封面由正文文件决定，这些条件都不该参与。
     private func ensureLocalCovers() {
         guard coverTask == nil else { return }
         syncCoverNames()
-        let candidates = books.filter {
-            CoverStore.canExtract(for: $0) && CoverStore.existingCoverName(for: $0) == nil
-        }
+        let candidates = books.filter { CoverStore.existingCoverName(for: $0) == nil }
         guard !candidates.isEmpty else { return }
 
         coverTask = Task { [weak self] in
             var changed = false
             for book in candidates {
-                let name = await CoverStore.makeCover(for: book)
                 guard let self else { return }
+                // 未下载的服务器书在这里拿不到文件 → 跳过（保持渐变封面，符合产品口径）。
+                guard let fileURL = await BookFileLocator.fileURL(for: book) else { continue }
+                let name = await CoverStore.makeCover(
+                    fromFileAt: fileURL, bookID: book.id, format: book.format
+                )
+                guard let name else { continue }
                 guard let index = self.books.firstIndex(where: { $0.id == book.id }) else { continue }
-                if let name {
+                if self.books[index].coverName != name {
                     self.books[index].coverName = name
                     changed = true
                 }
@@ -346,6 +982,7 @@ final class LibraryStore: ObservableObject {
         // 本机已有缓存文件的优先（本地提取最快）。
         let candidates = books.filter {
             $0.originResolved == .server
+                && $0.remoteShelfIdentity == identity
                 && CoverStore.existingCoverName(for: $0) == nil
                 && !attemptedCoverIDs.contains($0.id)
         }
@@ -402,30 +1039,95 @@ final class LibraryStore: ObservableObject {
         ))
     }
 
+    /// 逐条解码本机书库：整份 `[Book]` 解析失败时不能让整个书架消失——先用
+    /// `JSONSerialization` 取出数组，再逐条单独解码，坏的条目跳过并计数（保留其余书）。
+    static func decodeBooks(from data: Data) -> (books: [Book], skipped: Int) {
+        let decoder = JSONDecoder()
+        if let books = try? decoder.decode([Book].self, from: data) { return (books, 0) }
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let raw = object as? [Any] else { return ([], 1) }
+        var books: [Book] = []
+        var skipped = 0
+        for element in raw {
+            guard let elementData = try? JSONSerialization.data(withJSONObject: element),
+                  let book = try? decoder.decode(Book.self, from: elementData) else {
+                skipped += 1
+                continue
+            }
+            books.append(book)
+        }
+        return (books, skipped)
+    }
+
+    private var backupURL: URL {
+        fileURL.deletingLastPathComponent().appendingPathComponent("library.json.bak")
+    }
+
     private func load() {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        let data: Data
         do {
-            let data = try Data(contentsOf: fileURL)
-            books = try JSONDecoder().decode([Book].self, from: data)
+            data = try Data(contentsOf: fileURL)
         } catch {
-            // 坏文件不静默丢：改名归档一份，便于事后找回书名/进度，
-            // 同时避免每次启动都在同一个坏文件上失败。
-            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-            let broken = fileURL.deletingLastPathComponent()
-                .appendingPathComponent("library.json.broken-\(stamp)")
-            try? FileManager.default.moveItem(at: fileURL, to: broken)
-            NSLog("Bookself: 本地书库解析失败（已归档为 \(broken.lastPathComponent)）：\(error.localizedDescription)")
+            NSLog("Bookself: 本地书库读取失败：\(error.localizedDescription)")
+            return
         }
+        let decoded = Self.decodeBooks(from: data)
+        if decoded.skipped == 0 {
+            books = decoded.books
+            return
+        }
+        if !decoded.books.isEmpty {
+            // 部分条目损坏：保留能解出来的书，原始文件另存一份便于事后找回，
+            // 再把这批好条目写回主文件（否则每次启动都要重新跳一遍坏条目）。
+            archiveBrokenLibrary()
+            books = decoded.books
+            NSLog("Bookself: 本地书库有 \(decoded.skipped) 条无法解析，已跳过并归档原文件")
+            save()
+            return
+        }
+        // 整份都解不出来：先试上一份良好副本，再不行才归档成空书架。
+        if let backup = try? Data(contentsOf: backupURL) {
+            let restored = Self.decodeBooks(from: backup)
+            if !restored.books.isEmpty {
+                archiveBrokenLibrary()
+                books = restored.books
+                NSLog("Bookself: 本地书库已从 library.json.bak 恢复 \(restored.books.count) 本")
+                save()
+                return
+            }
+        }
+        archiveBrokenLibrary()
+        NSLog("Bookself: 本地书库解析失败（已归档，书架为空）")
+    }
+
+    private func archiveBrokenLibrary() {
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let broken = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("library.json.broken-\(stamp)")
+        // 用 copy 而不是 move：主文件在「部分损坏」时还要继续用，归档只为留证。
+        try? FileManager.default.copyItem(at: fileURL, to: broken)
     }
 
     private func save() {
         do {
             let data = try JSONEncoder().encode(books)
+            // 保留上一份良好副本：主文件被写坏 / 手动编辑出错时还能回退。
+            // 翻页会频繁 save，所以最多每 10 分钟刷新一次，避免把写盘量翻倍。
+            if shouldRotateBackup(), let previous = try? Data(contentsOf: fileURL), !previous.isEmpty {
+                try? previous.write(to: backupURL, options: [.atomic])
+            }
             try data.write(to: fileURL, options: [.atomic])
         } catch {
             // 磁盘满/权限问题会让「改了却没保存」变成静默数据丢失，至少留下日志痕迹。
             NSLog("Bookself: 本地书库写入失败：\(error.localizedDescription)")
         }
+    }
+
+    private func shouldRotateBackup() -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: backupURL.path)
+        guard let stamp = attributes?[.modificationDate] as? Date else { return true }
+        return Date().timeIntervalSince(stamp) >= 600
     }
 
     static var preview: LibraryStore {

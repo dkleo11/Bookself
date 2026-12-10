@@ -27,6 +27,15 @@
       },
       "versions": [
         {
+          "version": "1.0.2",
+          "buildVersion": "3",
+          "date": "2026-12-10",
+          "downloadURL": "https://github.com/dkleo11/Bookself/releases/download/v1.0.2/Bookself-1.0.2.ipa",
+          "size": 17684059,
+          "localizedDescription": "记录同步与阅读器稳定性修复：阅读记录侧车文件改为原子写入，损坏后可自检恢复且不再覆盖有效记录；删除图书的墓碑记录不再被同步复活；收藏夹改动并发合并后不再互相覆盖；切换服务器来源后书签与进度不再丢失；阅读器修复落页位置错乱、翻页时分页任务取消不及时、切页丢阅读状态的问题。",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.0.1",
           "buildVersion": "2",
           "date": "2026-12-08",

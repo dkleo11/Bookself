@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 /// 这里只负责卡片本体（圆角 material 卡片 + 可滚动内容）。
 ///
 /// 自订主题新增的持久化 key（全部用 @AppStorage）：
-/// - "bookself.reader.customFont"      String：system / songti / pingfang / yuanti
+/// - "bookself.reader.customFont"      String：system / songti / pingfang / yuanti / `imported:<family>`
 /// - "bookself.reader.customColumns"   String：automatic / single / double
 /// - "bookself.reader.customAlignment" String：left / justified
 /// - "bookself.reader.autoWrapLines"   Int 0/1：自动换行
@@ -73,7 +73,12 @@ struct ReaderCustomThemeView: View {
 
     /// 本机已导入的字体清单（导入 / 删除后刷新）。
     @State private var installedFonts: [ReaderFontLibrary.InstalledFont] = []
+    /// 用户自己导入的任意字体（不在固定目录里，按真实 family name 展示）。
+    @State private var importedOptions: [ReaderFontOption] = []
     @State private var importCandidate: ReaderFontOption?
+    /// 用户点了「选择字体文件」后真正要导入到的固定槽位。alert 关闭时
+    /// `importCandidate` 会被清空，所以必须单独记住它，否则仓耳校验会被当成通用导入。
+    @State private var pendingImportOption: ReaderFontOption?
     @State private var removeCandidate: ReaderFontOption?
     @State private var showFileImporter = false
     @State private var importing = false
@@ -87,7 +92,7 @@ struct ReaderCustomThemeView: View {
     private var cardMaxHeight: CGFloat { isRegular ? 620 : 650 }
 
     private var selectedFont: ReaderFontOption {
-        ReaderFontCatalog.option(id: fontFamily) ?? ReaderFontCatalog.options[0]
+        ReaderFontLibrary.shared.option(id: fontFamily) ?? ReaderFontCatalog.options[0]
     }
 
     private var selectedFontResolution: ReaderFontLibrary.Resolution {
@@ -177,6 +182,9 @@ struct ReaderCustomThemeView: View {
         )
         .onAppear {
             normalizeStoredValues()
+            refreshInstalledFonts()
+        }
+        .onChange(of: fontRevision) { _, _ in
             refreshInstalledFonts()
         }
     }
@@ -453,6 +461,31 @@ struct ReaderCustomThemeView: View {
                         }
                     }
                 }
+
+                // 用户自己导入的字体：不再写死任何一个字体名，导入什么就列出什么。
+                if !importedOptions.isEmpty {
+                    Divider()
+                    ForEach(importedOptions) { option in
+                        menuChoice("\(option.label)（已导入）",
+                                   isSelected: selectedFont.id == option.id) {
+                            select(option)
+                        }
+                        Button(role: .destructive) {
+                            removeCandidate = option
+                        } label: {
+                            Label("删除已导入的\(option.label)", systemImage: "trash")
+                        }
+                    }
+                }
+
+                Divider()
+                Button {
+                    importCandidate = nil
+                    pendingImportOption = nil
+                    DispatchQueue.main.async { showFileImporter = true }
+                } label: {
+                    Label("导入字体文件…", systemImage: "square.and.arrow.down")
+                }
             }
 
             rowDivider
@@ -468,7 +501,8 @@ struct ReaderCustomThemeView: View {
             presenting: importCandidate
         ) { option in
             Button("选择字体文件") {
-                showFileImporter = true
+                pendingImportOption = option
+                DispatchQueue.main.async { showFileImporter = true }
             }
             Button("取消", role: .cancel) {}
         } message: { option in
@@ -570,7 +604,8 @@ struct ReaderCustomThemeView: View {
     }
 
     private func handleImportResult(_ result: Result<[URL], Error>) {
-        guard let option = importCandidate else { return }
+        let catalogOption = pendingImportOption
+        pendingImportOption = nil
         switch result {
         case .failure(let error):
             importCandidate = nil
@@ -578,14 +613,22 @@ struct ReaderCustomThemeView: View {
             fontStatusNote = message
             onFontMessage(message)
         case .success(let urls):
-            guard let url = urls.first else { return }
+            guard let url = urls.first else {
+                importCandidate = nil
+                return
+            }
             importCandidate = nil
             importing = true
             Task {
                 let outcome: Result<ReaderFontLibrary.InstalledFont, Error>
                 do {
                     let face = try await Task.detached(priority: .userInitiated) {
-                        try ReaderFontLibrary.shared.importFont(from: url, optionId: option.id)
+                        if let catalogOption {
+                            return try ReaderFontLibrary.shared.importFont(
+                                from: url, optionId: catalogOption.id
+                            )
+                        }
+                        return try ReaderFontLibrary.shared.importFont(from: url)
                     }.value
                     outcome = .success(face)
                 } catch {
@@ -595,11 +638,15 @@ struct ReaderCustomThemeView: View {
                     importing = false
                     switch outcome {
                     case .success(let face):
-                        fontFamily = option.id
+                        fontFamily = face.optionId
                         fontStatusNote = "已导入：\(face.info.displayName)（\(face.fileName)）"
                         refreshInstalledFonts()
                         UISelectionFeedbackGenerator().selectionChanged()
-                        onFontMessage("已导入\(option.label)（\(face.info.displayName)）")
+                        if let catalogOption {
+                            onFontMessage("已导入\(catalogOption.label)（\(face.info.displayName)）")
+                        } else {
+                            onFontMessage("已导入\(face.info.displayName)")
+                        }
                     case .failure(let error):
                         fontStatusNote = error.localizedDescription
                         refreshInstalledFonts()
@@ -614,7 +661,7 @@ struct ReaderCustomThemeView: View {
         removeCandidate = nil
         let removed = ReaderFontLibrary.shared.removeImported(optionId: option.id)
         guard !removed.isEmpty else { return }
-        if ReaderFontCatalog.normalize(id: fontFamily) == option.id {
+        if fontFamily == option.id || ReaderFontCatalog.normalize(id: fontFamily) == option.id {
             fontFamily = ReaderFontCatalog.systemId
         }
         fontStatusNote = "已删除\(option.label)，正文已回退系统字体"
@@ -624,12 +671,13 @@ struct ReaderCustomThemeView: View {
 
     private func refreshInstalledFonts() {
         installedFonts = ReaderFontLibrary.shared.installedFonts()
+        importedOptions = ReaderFontLibrary.shared.importedFontOptions()
     }
 
-    /// ttf / otf / ttc：选择器按 UTI 过滤，真正的校验在 name 表核对那一关。
+    /// 文件选择器按 UTI 过滤；支持范围与服务层的格式校验共用同一份定义。
     private static let acceptedFontTypes: [UTType] = {
         var types: [UTType] = [.font]
-        for ext in ["ttf", "otf", "ttc"] {
+        for ext in ReaderFontLibrary.supportedExtensions {
             if let type = UTType(filenameExtension: ext), !types.contains(type) {
                 types.append(type)
             }

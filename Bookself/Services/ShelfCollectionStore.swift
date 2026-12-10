@@ -16,6 +16,97 @@ struct ShelfCollection: Identifiable, Codable, Equatable {
     }
 }
 
+/// 一次收藏夹改动要写回远端时的「意图」。
+///
+/// 收藏夹文件是整份 `collections-v1.json`，SMB 没有 CAS：只把本机改完的快照整份写回，
+/// 会覆盖另一台设备刚建的收藏夹 / 刚加进去的书（用户只看到「收藏夹里少了一本」，
+/// 没有任何错误）。所以写前重读远端，并按意图合并：
+/// - 本机有、远端没有的收藏夹整份并入（新建不会丢）；
+/// - 目标收藏夹的成员按「加 / 移出」显式意图作用在**远端最新**那一份上；
+/// - 没被这次操作碰到的收藏夹一律保留远端版本（不把另一台设备的移出复活）。
+enum ShelfCollectionEdit: Equatable {
+    case create(collectionID: String)
+    case add(bookKey: String, collectionID: String)
+    case remove(bookKey: String, collectionID: String)
+}
+
+/// 收藏夹的纯合并逻辑（无 IO，可单测）。
+enum ShelfCollectionMerge {
+    static func apply(
+        local: [ShelfCollection],
+        remote: [ShelfCollection],
+        edit: ShelfCollectionEdit
+    ) -> [ShelfCollection] {
+        var result = remote
+
+        switch edit {
+        case .create(let collectionID):
+            guard let localItem = local.first(where: { $0.id == collectionID }) else { return result }
+            // 同 id 已在远端（另一台设备先同步了这一份）：成员取并集。
+            if let index = result.firstIndex(where: { $0.id == collectionID }) {
+                var keys = result[index].bookKeys
+                for key in localItem.bookKeys where !keys.contains(key) { keys.append(key) }
+                result[index].bookKeys = keys
+                return result
+            }
+            // 远端已有同名收藏夹：把成员并进去，不建第二份重名收藏夹。
+            if let index = result.firstIndex(where: { $0.name == localItem.name }) {
+                var keys = result[index].bookKeys
+                for key in localItem.bookKeys where !keys.contains(key) { keys.append(key) }
+                result[index].bookKeys = keys
+                return result
+            }
+            result.append(localItem)
+            return result
+
+        case .add(let bookKey, let collectionID):
+            // 本机新建、远端快照里还没有的收藏夹：整份并入（不能因为「远端没有」就丢掉）。
+            Self.appendLocalOnly(&result, local: local)
+            guard let index = result.firstIndex(where: { $0.id == collectionID }) else { return result }
+            if !result[index].bookKeys.contains(bookKey) {
+                result[index].bookKeys.append(bookKey)
+            }
+            return result
+
+        case .remove(let bookKey, let collectionID):
+            Self.appendLocalOnly(&result, local: local)
+            guard let index = result.firstIndex(where: { $0.id == collectionID }) else { return result }
+            result[index].bookKeys.removeAll { $0 == bookKey }
+            return result
+        }
+    }
+
+    private static func appendLocalOnly(_ result: inout [ShelfCollection], local: [ShelfCollection]) {
+        for item in local where !result.contains(where: { $0.id == item.id }) {
+            result.append(item)
+        }
+    }
+}
+
+/// 同一收藏夹文件的写入闸门：同一身份同一时刻只允许一条 load→merge→save。
+///
+/// `LibraryView` 已经用 Task 链把界面上连续点出的操作串起来了，但那条链只在那个
+/// 视图实例里有效（刷新、App 重启、另一条入口都会另起一条）。Store 层再串一次，
+/// 保证任何调用方都不会让两次整份写交错。
+actor ShelfCollectionWriteGate {
+    static let shared = ShelfCollectionWriteGate()
+    private var tails: [String: Task<Void, Never>] = [:]
+
+    func run(
+        key: String,
+        _ work: @escaping @Sendable () async throws -> [ShelfCollection]
+    ) async throws -> [ShelfCollection] {
+        let previous = tails[key]
+        let task = Task { () -> Result<[ShelfCollection], Error> in
+            _ = await previous?.value
+            do { return .success(try await work()) } catch { return .failure(error) }
+        }
+        tails[key] = Task { _ = await task.value }
+        let result = await task.value
+        return try result.get()
+    }
+}
+
 struct ShelfCollectionStore {
     private let client: SMBClient?
     private let folder: String?
@@ -30,11 +121,16 @@ struct ShelfCollectionStore {
         SMBClient.normalizedPath((folder ?? "/") + "/.bookself")
     }
 
+    private var filePath: String { directory + "/collections-v1.json" }
+
+    /// 串行闸门的 key：按文件身份而不是对象实例（每次调用方都可能新建 store）。
+    private var gateKey: String { client == nil ? "local" : filePath }
+
     func load() async throws -> [ShelfCollection] {
         let data: Data
         if let client {
             do {
-                data = try await client.data(at: directory + "/collections-v1.json")
+                data = try await client.data(at: filePath)
             } catch SMBClientError.notFound {
                 return []
             }
@@ -42,39 +138,62 @@ struct ShelfCollectionStore {
             guard let stored = UserDefaults.standard.data(forKey: defaultsKey) else { return [] }
             data = stored
         }
+        // 损坏就抛错：不能当成「没有收藏夹」再写一份空的覆盖掉服务器上的列表。
         return try JSONDecoder().decode([ShelfCollection].self, from: data)
     }
 
     func create(_ name: String, bookKey: String? = nil) async throws -> [ShelfCollection] {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 80 else { throw CollectionError.invalidName }
-        var collections = try await load()
-        guard !collections.contains(where: { $0.name == trimmed }) else { throw CollectionError.duplicateName }
-        collections.append(ShelfCollection(id: UUID().uuidString.lowercased(), name: trimmed, bookKeys: bookKey.map { [$0] } ?? []))
-        try await save(collections)
-        return collections
+        return try await ShelfCollectionWriteGate.shared.run(key: gateKey) { [self] in
+            let collections = try await load()
+            guard !collections.contains(where: { $0.name == trimmed }) else {
+                throw CollectionError.duplicateName
+            }
+            let new = ShelfCollection(
+                id: UUID().uuidString.lowercased(),
+                name: trimmed,
+                bookKeys: bookKey.map { [$0] } ?? []
+            )
+            return try await save(collections + [new], edit: .create(collectionID: new.id))
+        }
     }
 
     func toggle(_ bookKey: String, in id: String) async throws -> [ShelfCollection] {
-        var collections = try await load()
-        guard let index = collections.firstIndex(where: { $0.id == id }) else { throw CollectionError.missing }
-        if collections[index].bookKeys.contains(bookKey) {
-            collections[index].bookKeys.removeAll { $0 == bookKey }
-        } else {
-            collections[index].bookKeys.append(bookKey)
+        try await ShelfCollectionWriteGate.shared.run(key: gateKey) { [self] in
+            var collections = try await load()
+            guard let index = collections.firstIndex(where: { $0.id == id }) else {
+                throw CollectionError.missing
+            }
+            let adding: Bool
+            if collections[index].bookKeys.contains(bookKey) {
+                collections[index].bookKeys.removeAll { $0 == bookKey }
+                adding = false
+            } else {
+                collections[index].bookKeys.append(bookKey)
+                adding = true
+            }
+            let edit: ShelfCollectionEdit = adding
+                ? .add(bookKey: bookKey, collectionID: id)
+                : .remove(bookKey: bookKey, collectionID: id)
+            return try await save(collections, edit: edit)
         }
-        try await save(collections)
-        return collections
     }
 
-    private func save(_ collections: [ShelfCollection]) async throws {
-        let data = try JSONEncoder().encode(collections)
+    /// 写整份文件：写前重读远端最新，按意图合并后再原子写回。
+    /// 旧实现直接写本机快照，两台设备同时改 / 本机连点会静默丢成员。
+    private func save(_ collections: [ShelfCollection], edit: ShelfCollectionEdit) async throws -> [ShelfCollection] {
+        let latest = try await load()
+        let merged = ShelfCollectionMerge.apply(local: collections, remote: latest, edit: edit)
+        let data = try JSONEncoder().encode(merged)
         if let client {
             try await client.createDirectory(directory)
-            try await client.write(data, to: directory + "/collections-v1.json")
+            // 原子写：截断的 collections-v1.json 会让收藏夹整份无法加载。
+            try await client.writeAtomically(data, to: filePath)
         } else {
             UserDefaults.standard.set(data, forKey: defaultsKey)
         }
+        return merged
     }
 
     private enum CollectionError: LocalizedError {

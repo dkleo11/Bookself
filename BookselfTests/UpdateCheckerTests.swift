@@ -134,6 +134,46 @@ final class UpdateCheckerTests: XCTestCase {
                                                    channel: .ios, bundleID: "com.leo.bookself"))
     }
 
+    // MARK: - 软件源里的版本顺序
+
+    /// `versions[]` 顺序不可信时取真正最新的那条：旧版排在前面不能被当成新版
+    /// （否则会提示用户「升级」到更旧的版本，或漏掉真正的新版）。
+    func testFeedPicksNewestByVersionNotByOrder() throws {
+        let json = """
+        { "apps": [ { "bundleIdentifier": "com.leo.bookself", "versions": [
+            { "version": "1.0.9", "buildVersion": 9, "localizedDescription": "旧" },
+            { "version": "1.0.10", "buildVersion": 10, "localizedDescription": "新" }
+        ] } ] }
+        """
+        let latest = try UpdateFeed.latest(in: Data(json.utf8), channel: .ios, bundleID: "com.leo.bookself")
+        XCTAssertEqual(latest.version, "1.0.10", "1.0.10 比 1.0.9 新，与其在数组里的位置无关")
+        XCTAssertEqual(latest.build, "10")
+        XCTAssertEqual(latest.notes, "新", "说明文字必须跟着被选中的那条版本走")
+    }
+
+    /// 同版本号重新打包时按构建号挑。
+    func testFeedPicksNewestBuildOnSameVersion() throws {
+        let json = """
+        { "apps": [ { "bundleIdentifier": "com.leo.bookself", "versions": [
+            { "version": "1.2", "buildVersion": 7 },
+            { "version": "1.2", "buildVersion": 21 }
+        ] } ] }
+        """
+        let latest = try UpdateFeed.latest(in: Data(json.utf8), channel: .ios, bundleID: "com.leo.bookself")
+        XCTAssertEqual(latest.build, "21")
+    }
+
+    func testFeedNewestKeepsFirstWhenAllUnparseable() throws {
+        let json = """
+        { "apps": [ { "bundleIdentifier": "com.leo.bookself", "versions": [
+            { "version": "beta", "buildVersion": "?" },
+            { "version": "nightly", "buildVersion": "?" }
+        ] } ] }
+        """
+        let latest = try UpdateFeed.latest(in: Data(json.utf8), channel: .ios, bundleID: "com.leo.bookself")
+        XCTAssertEqual(latest.version, "beta", "都解析不了时保持确定：取第一条")
+    }
+
     // MARK: - 检查器（注入网络，不碰真实 UserDefaults）
 
     @MainActor

@@ -115,16 +115,88 @@ enum CoverStore {
     }
 }
 
+// MARK: - 服务器 PDF 打开/下载策略
+
+/// 详情页「打开服务器 PDF」的自动下载规则，以及下载完成后的封面写回。
+/// 抽成纯逻辑便于单测；UI 只负责把当前状态传进来。
+enum ServerPDFOpenPolicy {
+    /// 只有「PDF + 服务器可用 + 这本书本次没失败过」才自动整本下载。
+    /// 失败一次后再次打开只提示（用户可手动点「下载到本机」重试），避免无限重试。
+    static func autoDownloadsOnOpen(format: BookFormat,
+                                    isConfigured: Bool,
+                                    previouslyFailed: Bool) -> Bool {
+        format == .pdf && isConfigured && !previouslyFailed
+    }
+
+    /// 下载后用本地文件抽到封面才写回 `coverName`；提取失败保持 nil，
+    /// 列表继续显示 PDF 占位。与现有封面相同时返回 nil，避免无意义的整库 save。
+    static func coverNameToWriteBack(extracted: String?, existing: String?) -> String? {
+        guard let extracted = extracted?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !extracted.isEmpty,
+              extracted != existing else { return nil }
+        return extracted
+    }
+}
+
 // MARK: - EPUB
 
 /// EPUB 封面解析。本地文件与 SMB 远端共用同一套逻辑：
 /// 调用方只提供「zip 条目名列表 + 按名读取字节的闭包」。
 enum EPUBCoverExtractor {
+    /// zip 条目名 → OPF 里写的路径。同一个包在不同工具里生成的条目名写法不一致
+    /// （`%20` 与空格、`./`、大小写），正文解析 `EPUBPackage.data(forPath:in:)` 已有
+    /// 逐级兜底，封面这里必须同样处理：否则 OPF 能解析、条目却「不存在」，封面静默
+    /// 抽不出来（用户只看到生成封面，没有任何报错）。
+    struct EntryLookup {
+        private let exact: [String: String]
+        private let normalized: [String: String]
+        private let lowercased: [String: String]
+
+        init(names: [String]) {
+            var exact: [String: String] = [:]
+            var normalized: [String: String] = [:]
+            var lowercased: [String: String] = [:]
+            for name in names {
+                if exact[name] == nil { exact[name] = name }
+                let key = EntryLookup.normalize(name)
+                if normalized[key] == nil { normalized[key] = name }
+                let folded = key.lowercased()
+                if lowercased[folded] == nil { lowercased[folded] = name }
+            }
+            self.exact = exact
+            self.normalized = normalized
+            self.lowercased = lowercased
+        }
+
+        /// 精确 → 归一化（解 `%xx`、折叠 `\`、去 `./` 与重复 `/`）→ 大小写不敏感。
+        func entry(for path: String) -> String? {
+            if let hit = exact[path] { return hit }
+            let key = EntryLookup.normalize(path)
+            if let hit = normalized[key] { return hit }
+            return lowercased[key.lowercased()]
+        }
+
+        nonisolated static func normalize(_ raw: String) -> String {
+            var path = raw.replacingOccurrences(of: "\\", with: "/")
+            // 有的工具直接把 zip 条目名写成百分号编码的样子，两边都解码再比。
+            path = path.removingPercentEncoding ?? path
+            var parts: [String] = []
+            for part in path.split(separator: "/") {
+                if part == "." { continue }
+                if part == ".." { if !parts.isEmpty { parts.removeLast() }; continue }
+                parts.append(String(part))
+            }
+            return parts.joined(separator: "/")
+        }
+    }
+
     /// 返回封面图片的原始字节。
     nonisolated static func coverData(names: [String],
                                       read: (String) async -> Data?) async -> Data? {
+        let lookup = EntryLookup(names: names)
+
         guard let opfPath = await packagePath(names: names, read: read),
-              let opfData = await read(opfPath),
+              let opfData = await entryData(opfPath, lookup: lookup, read: read),
               let opfText = String(data: opfData, encoding: .utf8) else {
             return await fallbackCoverData(names: names, read: read)
         }
@@ -134,26 +206,36 @@ enum EPUBCoverExtractor {
 
         // 1) epub2：<meta name="cover" content="item-id">
         if let coverID = manifest.metaCoverID, let item = manifest.items.first(where: { $0.id == coverID }),
-           let data = await read(resolve(item.href, base: baseDir)) {
+           let data = await entryData(resolve(item.href, base: baseDir), lookup: lookup, read: read) {
             return data
         }
         // 2) epub3：properties 里声明了 cover-image
         if let item = manifest.items.first(where: { $0.properties.contains("cover-image") }),
-           let data = await read(resolve(item.href, base: baseDir)) {
+           let data = await entryData(resolve(item.href, base: baseDir), lookup: lookup, read: read) {
             return data
         }
         // 3) id / href 里带 cover 的图片
         for item in manifest.items where item.mediaType.hasPrefix("image/") {
             let key = (item.id + " " + item.href).lowercased()
             guard key.contains("cover") else { continue }
-            if let data = await read(resolve(item.href, base: baseDir)) { return data }
+            if let data = await entryData(resolve(item.href, base: baseDir), lookup: lookup, read: read) {
+                return data
+            }
         }
         // 4) 清单里第一张图片
         if let item = manifest.items.first(where: { $0.mediaType.hasPrefix("image/") }),
-           let data = await read(resolve(item.href, base: baseDir)) {
+           let data = await entryData(resolve(item.href, base: baseDir), lookup: lookup, read: read) {
             return data
         }
         return await fallbackCoverData(names: names, read: read)
+    }
+
+    /// 用归一化索引把「OPF 里写的路径」映射成 zip 里真实的条目名，再读字节。
+    private nonisolated static func entryData(_ path: String,
+                                              lookup: EntryLookup,
+                                              read: (String) async -> Data?) async -> Data? {
+        guard let entry = lookup.entry(for: path) else { return nil }
+        return await read(entry)
     }
 
     /// OPF 解析全失败时：直接在 zip 里找名字带 cover 的图片。
@@ -348,9 +430,21 @@ final class ZipReader {
         }
     }
 
+    /// 单个 ZIP 条目的解压上限。章节文本通常 < 2MB、图片单张 < 20MB，64MB 足够；
+    /// 中央目录里的 `uncompressedSize` 最大可声明到近 4GB，直接 `Data(count:)`
+    /// 会被系统因内存压力杀掉（导入/开书闪退，下次打开继续闪退）。
+    /// 远端 `RemoteZipReader` 复用同一个常量，保证「本地能开、远端封面也能抽」。
+    static let maxInflatedEntryBytes = 64 << 20
+
     /// 供远端 ZIP（RemoteZipReader）复用同一套解压实现。
-    static func inflate(_ data: Data, expected: Int) -> Data? {
-        guard expected > 0, data.count > 0 else { return nil }
+    static func inflate(
+        _ data: Data, expected: Int, maxEntryBytes: Int = ZipReader.maxInflatedEntryBytes
+    ) -> Data? {
+        guard expected > 0, expected <= maxEntryBytes, data.count > 0 else { return nil }
+        // zip bomb：1KB 压缩后声明 1GB 的条目直接拒绝；留 4096:1 的宽容度，
+        // 不会误伤正常的高压缩 HTML。
+        let ratioCap = max(data.count * 4096, 1 << 20)
+        guard expected <= ratioCap else { return nil }
         var destination = Data(count: expected)
         let written = destination.withUnsafeMutableBytes { dstBuffer -> Int in
             data.withUnsafeBytes { srcBuffer -> Int in

@@ -204,6 +204,49 @@ final class ReaderFontLibraryTests: XCTestCase {
 
     // MARK: - 删除 / 回退
 
+    func testGenericImportAcceptsAnyCoreTextLoadableExtension() throws {
+        // 设置页 / 自订主题的真实入口是 `importFont(from:)`（无固定槽位）。
+        // 用旧白名单之外的容器后缀 .otc，证明准入判断不看扩展名、只看字体本身。
+        let source = try writeScratch(
+            try renamedFontData(psName: "BSFontTest-Regular", family: "BSFontTestA"),
+            name: "bsfont.otc")
+        let face = try library.importFont(from: source)
+        let optionId = ReaderFontCatalog.importedFontId(familyName: "BSFontTestA")
+        defer { _ = library.removeImported(optionId: optionId) }
+
+        XCTAssertEqual(face.optionId, optionId, "通用导入必须按文件里的真实 family 生成槽位")
+        XCTAssertEqual(face.info.familyName, "BSFontTestA")
+        XCTAssertTrue(face.fileName.hasSuffix(".otc"), "落盘要保留原容器后缀：\(face.fileName)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: face.url.path))
+
+        let ready = try XCTUnwrap(
+            ReaderFontLibrary.registeredFont(postScriptName: "BSFontTest-Regular",
+                                             families: ["BSFontTestA"], size: 20),
+            "非白名单后缀也必须真正注册进 CoreText"
+        )
+        XCTAssertEqual(ready.fontName, "BSFontTest-Regular")
+
+        // 启动重扫路径（新进程）仍归到同一个导入槽位，菜单里能再次选到。
+        library.registerInstalledFonts()
+        XCTAssertEqual(library.installedFonts(optionId: optionId).count, 1)
+        XCTAssertTrue(library.importedFontOptions().contains { $0.id == optionId })
+        XCTAssertFalse(library.resolve(familyKey: optionId, bold: false, size: 20).isFallback)
+    }
+
+    func testGenericImportRejectsWebOnlyFontFormats() throws {
+        // WOFF 是网页字体封装，SFNT 名字表解析必拒；必须映射成「不支持的格式」
+        // 而不是落盘后才在 CoreText 注册阶段失败。
+        var data = Data("wOFF".utf8)
+        data.append(Data(repeating: 0, count: 256))
+        let source = try writeScratch(data, name: "web.woff")
+        XCTAssertThrowsError(try library.importFont(from: source)) { error in
+            guard case ReaderFontLibrary.ImportError.unsupportedFileType = error else {
+                return XCTFail("期望 unsupportedFileType，实际 \(error)")
+            }
+        }
+        XCTAssertTrue(library.importedFontOptions().isEmpty, "被拒的文件不能留下安装记录")
+    }
+
     func testRemovalUnregistersAndFallsBackToSystem() throws {
         let source = try writeScratch(
             try renamedFontData(psName: "BSFontTest-Regular", family: "BSFontTestA"),

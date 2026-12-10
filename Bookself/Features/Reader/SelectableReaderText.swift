@@ -19,6 +19,79 @@ import Translation
 struct ReaderPageLink: Equatable {
     let range: NSRange
     let url: URL
+    /// 图标型 noteref：这 1 个字符在渲染时换成小图标（点击仍是这个 Range）。
+    var isIcon: Bool = false
+    /// 图标图片字节（EPUB 条目或 data URI 解出来的真实位图）。nil / 解码失败时回退箭头。
+    var iconData: Data? = nil
+}
+
+/// 页内图片（含图注）：`offset` 是页文本里 U+FFFC 占位符的位置。
+struct ReaderPageImage: Equatable {
+    let offset: Int
+    let data: Data
+    let alt: String
+    let caption: String
+}
+
+/// 图标型 noteref 的绘制单元：优先书中真实位图（与 Android 的 ImageSpan 同口径），
+/// 取不到 / 解码失败时回退 SF Symbol 箭头。
+///
+/// 尺寸约定：高度不超字体行框（`ascender - descender`），宽度不超 1 个字（`pointSize`），
+/// 等比缩放、垂直居中在行框里 → 分页器按纯文本算的行高与渲染时实际行高一致，不会挤行。
+enum ReaderFootnoteIcon {
+    enum Kind: Equatable { case bitmap, symbol }
+
+    struct Sprite {
+        let image: UIImage
+        /// attachment 的 bounds（相对基线，负值在基线下方）。
+        let bounds: CGRect
+        let kind: Kind
+    }
+
+    static func sprite(for data: Data?, font: UIFont) -> Sprite {
+        if let data, let bitmap = bitmapSprite(data: data, font: font) { return bitmap }
+        return symbolSprite(font: font)
+    }
+
+    /// 回退：沿用原有小箭头的外观与位置（这一步不会改变行高）。
+    static func symbolSprite(font: UIFont) -> Sprite {
+        let symbol = UIImage(
+            systemName: "arrow.up.right",
+            withConfiguration: UIImage.SymbolConfiguration(
+                pointSize: max(9, font.pointSize * 0.72), weight: .semibold
+            )
+        )?.withTintColor(.systemBlue, renderingMode: .alwaysOriginal) ?? UIImage()
+        return Sprite(
+            image: symbol,
+            bounds: CGRect(
+                x: 0, y: (font.capHeight - font.pointSize) / 2,
+                width: font.pointSize, height: font.pointSize
+            ),
+            kind: .symbol
+        )
+    }
+
+    /// 真实位图：按书里图标的宽高比缩放，装进「1 个字宽 × 一行高」的框里。
+    /// 解不出来（字节坏了 / 不是图片）返回 nil，由调用方回退箭头。
+    static func bitmapSprite(data: Data, font: UIFont) -> Sprite? {
+        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else {
+            return nil
+        }
+        let boxWidth = max(font.pointSize, 1)
+        let boxHeight = max(font.ascender - font.descender, 1)
+        let scale = min(boxWidth / image.size.width, boxHeight / image.size.height)
+        let size = CGSize(
+            width: max(1, min(image.size.width * scale, boxWidth)),
+            height: max(1, min(image.size.height * scale, boxHeight))
+        )
+        // 底线对齐：图标底边落在 descender 线上，顶端不越过 ascender（行框高度不变）。
+        let y = font.descender + (boxHeight - size.height) / 2
+        return Sprite(
+            image: image,
+            bounds: CGRect(origin: CGPoint(x: 0, y: y), size: size),
+            kind: .bitmap
+        )
+    }
 }
 
 struct SelectableReaderText: View {
@@ -43,7 +116,7 @@ struct SelectableReaderText: View {
     /// 把它钉死给 TextKit，避免 UIView 挂载瞬间 `bounds.width` 尚未落定时按
     /// 另一个宽度排版，两端对齐按行分摊多余宽度造成落定后字距轻微跳动。
     var contentWidth: CGFloat = .infinity
-    /// 自订主题字体：system / songti / pingfang / yuanti。
+    /// 阅读字体：系统目录 id，或 `imported:` 前缀的本机导入字体 id。
     var fontFamily: String = "system"
     /// 自订主题文字对齐：left / justified。
     var textAlignment: String = "left"
@@ -53,13 +126,147 @@ struct SelectableReaderText: View {
     var onInteractionActiveChange: (Bool) -> Void = { _ in }
     /// 页内可点击的内部链接（目录章节、脚注等）。
     var links: [ReaderPageLink] = []
+    /// 页内图片（含图注）；分页与渲染共用同一套尺寸。
+    var images: [ReaderPageImage] = []
     /// 轻点链接时回调；父视图据此跳页并维护「返回」栈。
     var onOpenLink: (URL) -> Void = { _ in }
-    /// 进入带锚点的目标页后，滚到该字符偏移（相对当前页文本）。
-    var scrollTargetOffset: Int? = nil
-    /// 这一页是不是「一整章」（未分页 / 双页）：允许页内竖向滚动，
-    /// 否则章末正文既翻不到也滚不到。已分页的页必须为 false。
-    var allowsScrolling: Bool = false
+    /// 笔记笔形图标的主色（跟随阅读主题 accent；填充圆底 + 白色笔杆，深浅色都可读）。
+    var notePenTint: Color = BooksTheme.accent
+
+    /// 正文 + 图片/图标附件 + 链接属性的组装。抽成静态纯函数，渲染口径可以被单测锁住
+    /// （图标是书中真实位图还是回退箭头、占位符是否仍是 1 个码元、回退后是否还可点）。
+    static func makeBodyString(
+        text: String,
+        links: [ReaderPageLink],
+        images: [ReaderPageImage],
+        font: UIFont,
+        color: UIColor,
+        kerning: CGFloat,
+        paragraphStyle: NSParagraphStyle,
+        attachmentWidth: CGFloat,
+        attachmentMaxHeight: CGFloat
+    ) -> NSMutableAttributedString {
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+            .kern: kerning,
+            .paragraphStyle: paragraphStyle,
+        ]
+
+        let string = NSMutableAttributedString(string: text)
+        // 图片占位符 U+FFFC → NSTextAttachment。尺寸走 BookPaginator 的同一口径，
+        // 分页器预留的高度与这里实际绘制的高度一致；图注并进同一个 attachment，
+        // 不会出现图片在本页、图注被挤到下一页。
+        if !images.isEmpty {
+            let nsText = string.string as NSString
+            for image in images.sorted(by: { $0.offset > $1.offset }) {
+                guard image.offset >= 0, image.offset < nsText.length,
+                      nsText.character(at: image.offset) == 0xFFFC else { continue }
+                let attachmentString = NSAttributedString(
+                    attachment: BookPaginator.imageAttachment(
+                        data: image.data,
+                        caption: image.caption,
+                        maxWidth: attachmentWidth,
+                        maxHeight: attachmentMaxHeight
+                    )
+                )
+                string.replaceCharacters(in: NSRange(location: image.offset, length: 1),
+                                         with: attachmentString)
+            }
+        }
+
+        // 图标型 noteref 的 1 个可点字符：正文里要留 1 个 UTF-16 占位（与 Android 的
+        // offset 口径一致），直接画会变成豆腐块/空白。换成书中真实图标的附件；取不到
+        // 图片时回退 SF Symbol 箭头。两者宽度都按 ≤1 个字算，分页宽度不变；链接属性
+        // 随后覆盖这 1 个字符，点击范围与文字型标记一致。
+        for link in links where link.isIcon && link.range.length == 1 {
+            guard link.range.location >= 0, link.range.location < string.length else { continue }
+            let sprite = ReaderFootnoteIcon.sprite(for: link.iconData, font: font)
+            let attachment = NSTextAttachment()
+            attachment.image = sprite.image
+            attachment.bounds = sprite.bounds
+            string.replaceCharacters(in: NSRange(location: link.range.location, length: 1),
+                                     with: NSAttributedString(attachment: attachment))
+        }
+
+        let fullRange = NSRange(location: 0, length: string.length)
+        string.addAttributes(attributes, range: fullRange)
+
+        // 内部链接：目录章节、脚注。轻点由 UITextView 的 delegate 接管，
+        // 不会和父视图的「1/6 翻页 / 中间切工具栏」手势打架。
+        for link in links {
+            let range = NSIntersectionRange(link.range, fullRange)
+            guard range.length > 0 else { continue }
+            string.addAttribute(.link, value: link.url, range: range)
+        }
+        return string
+    }
+
+    /// 一条笔记笔形图标的绘制锚点：图标画在 `rect`（UITextView 坐标系），
+    /// 不向正文写入任何字符——locator 的页内偏移与绘制前完全一致。
+    struct ReaderNotePenAnchor: Equatable {
+        let noteID: UUID
+        let locator: String
+        let rect: CGRect
+    }
+
+    /// 本页每条「从本页开始」的笔记首字字形框 → 笔形图标矩形。
+    ///
+    /// 纯绘制层计算：只读取 TextKit 排版结果，不修改 attributed string。
+    /// 跨页笔记的续段（本页只是后半截）不在页首重复画笔。
+    static func notePenAnchors(
+        notes: [BookNote],
+        pageIndex: Int,
+        chapterKey: String,
+        chapterStartOffset: Int,
+        in textView: UITextView
+    ) -> [ReaderNotePenAnchor] {
+        let pageText = textView.text ?? ""
+        let length = (pageText as NSString).length
+        guard length > 0, textView.attributedText?.length == length else { return [] }
+
+        let manager = textView.layoutManager
+        let container = textView.textContainer
+        if manager.numberOfGlyphs == 0 {
+            manager.ensureLayout(for: container)
+        }
+        guard manager.numberOfGlyphs > 0 else { return [] }
+
+        let inset = textView.textContainerInset
+        var anchors: [ReaderNotePenAnchor] = []
+        for note in notes {
+            guard ReaderPageLogic.noteStartsOnPage(
+                locator: ReaderLocator.parse(note.locator),
+                pageIndex: pageIndex,
+                chapterKey: chapterKey,
+                chapterStartOffset: chapterStartOffset
+            ) else { continue }
+            guard let range = ReaderLocator.localRange(
+                locator: note.locator,
+                pageIndex: pageIndex,
+                chapterKey: chapterKey,
+                chapterStartOffset: chapterStartOffset,
+                pageLength: length
+            ), range.location >= 0, range.location < length else { continue }
+
+            let glyphRange = manager.glyphRange(
+                forCharacterRange: NSRange(location: range.location, length: 1),
+                actualCharacterRange: nil
+            )
+            guard glyphRange.length > 0 else { continue }
+            let glyphRect = manager
+                .boundingRect(forGlyphRange: glyphRange, in: container)
+                .offsetBy(dx: inset.left, dy: inset.top)
+            let font = (textView.attributedText?.attribute(.font, at: range.location, effectiveRange: nil) as? UIFont)
+                ?? UIFont.systemFont(ofSize: 17)
+            let iconRect = ReaderPageLogic.notePenIconRect(
+                glyphRect: glyphRect, pointSize: font.pointSize
+            )
+            anchors.append(ReaderNotePenAnchor(noteID: note.id, locator: note.locator, rect: iconRect))
+        }
+        return anchors
+    }
+
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -77,6 +284,29 @@ struct SelectableReaderText: View {
     @State private var handle = ReaderTextHandle()
 
     var body: some View {
+        // 阅读页永远只显示「一页」：正文必须裁在版心内，页内不允许上下滚动。
+        textSurface.clipped()
+            .overlay(alignment: .topLeading) { menuOverlay }
+        .overlay(alignment: .bottom) { toastOverlay }
+        .onAppear { loadAnnotations() }
+        .onChange(of: pageIndex) { _, _ in
+            dismissSelection()
+        }
+        .onChange(of: bookKey) { _, _ in
+            loadAnnotations()
+            dismissSelection()
+        }
+        .onDisappear {
+            toastTask?.cancel()
+            // 视图被移除时如果还停在「选区活跃」，父视图的翻页拖拽会一直锁着。
+            onInteractionActiveChange(false)
+        }
+        .sheet(item: $pendingSheet, onDismiss: { dismissSelection() }) { payload in
+            sheetContent(payload)
+        }
+    }
+
+    private var textSurface: some View {
         SelectableReaderTextView(
             text: text,
             pageIndex: pageIndex,
@@ -104,34 +334,16 @@ struct SelectableReaderText: View {
             onSelectionChange: handleSelectionChange,
             onOutsideTap: dismissSelection,
             onHighlightTap: handleHighlightTap,
+            onNoteIconTap: handleNoteIconTap,
+            notePenColor: resolvedNotePenColor,
             links: links,
-            onOpenLink: onOpenLink,
-            scrollTargetOffset: scrollTargetOffset,
-            allowsScrolling: allowsScrolling
+            images: images,
+            onOpenLink: onOpenLink
         )
         // 高度必须「钉死」成版心高度：maxHeight 只是上限，若内容自然高度略小，
         // 页脚就会浮到正文中间；略大则最后一行被裁成半截。固定高度后两者都不会发生。
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .frame(height: contentHeight.isFinite ? contentHeight : nil, alignment: .topLeading)
-        .clipped()
-        .overlay(alignment: .topLeading) { menuOverlay }
-        .overlay(alignment: .bottom) { toastOverlay }
-        .onAppear { loadAnnotations() }
-        .onChange(of: pageIndex) { _, _ in
-            dismissSelection()
-        }
-        .onChange(of: bookKey) { _, _ in
-            loadAnnotations()
-            dismissSelection()
-        }
-        .onDisappear {
-            toastTask?.cancel()
-            // 视图被移除时如果还停在「选区活跃」，父视图的翻页拖拽会一直锁着。
-            onInteractionActiveChange(false)
-        }
-        .sheet(item: $pendingSheet, onDismiss: { dismissSelection() }) { payload in
-            sheetContent(payload)
-        }
     }
 
     // MARK: 渲染
@@ -139,6 +351,13 @@ struct SelectableReaderText: View {
     /// 显式解析成具体颜色，避免动态色在属性字符串里被缓存成上一次的外观。
     private var resolvedTextColor: UIColor {
         UIColor(textColor).resolvedColor(
+            with: UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
+        )
+    }
+
+    /// 笔形图标主色：同样先解析成具体 UIColor（深色主题下不会拿到旧外观）。
+    private var resolvedNotePenColor: UIColor {
+        UIColor(notePenTint).resolvedColor(
             with: UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
         )
     }
@@ -168,6 +387,9 @@ struct SelectableReaderText: View {
         }
         for note in notes {
             parts.append("n|\(note.locator)")
+        }
+        for image in images {
+            parts.append("i|\(image.offset)|\(image.data.count)")
         }
         return parts.joined(separator: "\u{1F}")
     }
@@ -208,6 +430,18 @@ struct SelectableReaderText: View {
         withAnimation(.easeOut(duration: 0.14)) {
             highlightMenu = ReaderTextHighlightMenu(highlight: highlight, anchor: anchor)
         }
+    }
+
+    /// 轻点笔记首字的笔形图标：打开这条笔记的查看/编辑面板（复用「加入笔记」sheet）。
+    /// 图标只是绘制层，点击判定按图标矩形走（不碰正文偏移、也不改选区）。
+    private func handleNoteIconTap(_ note: BookNote, anchor: ReaderTextSelection) {
+        showColorPicker = false
+        menuVisible = false
+        highlightMenu = nil
+        selection = nil
+        onInteractionActiveChange(true)
+        UISelectionFeedbackGenerator().selectionChanged()
+        pendingSheet = ReaderTextSheet(kind: .editNote, selection: anchor, note: note)
     }
 
     // MARK: 菜单
@@ -516,6 +750,18 @@ struct SelectableReaderText: View {
         showToast("已保存笔记")
     }
 
+    /// 编辑既有笔记：按 id 原地更新，locator 与 quote 保持原样。
+    /// 跨页笔记的 quote 在本页只是截断的续段，重算 locator 会改变长度/片段，
+    /// 因此这里绝不重写 locator——标注在另一端仍落在同一句。
+    private func updateNote(_ text: String, id: UUID) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        notes[index].text = trimmed
+        notes[index].updatedAt = Date()
+        saveNotes()
+        showToast("已保存笔记")
+    }
+
     // MARK: Sheet
 
     @ViewBuilder
@@ -527,6 +773,16 @@ struct SelectableReaderText: View {
                 existing: existingNoteIndex(for: payload.selection).map { notes[$0].text } ?? ""
             ) { note in
                 saveNote(note, for: payload.selection)
+            }
+        case .editNote:
+            if let note = payload.note {
+                ReaderTextNoteSheet(
+                    quote: note.quote ?? payload.selection.text,
+                    existing: note.text,
+                    title: "笔记"
+                ) { text in
+                    updateNote(text, id: note.id)
+                }
             }
         case .search:
             ReaderTextSearchSheet(
@@ -747,8 +1003,61 @@ private final class ReaderTextHandle {
 }
 
 /// 只读、可选中的正文视图；系统编辑菜单被彻底关掉，菜单由 SwiftUI 画。
-private final class SelectableBodyTextView: UITextView {
+///
+/// 笔记笔形图标画在 draw 层（`super.draw` 之后覆盖）：不插入字符、不占用
+/// UTF-16 偏移，locator 与分页口径保持逐字节一致。点击命中按图标矩形判定。
+final class SelectableBodyTextView: UITextView {
+    typealias NotePenAnchor = SelectableReaderText.ReaderNotePenAnchor
+
+    var notePenAnchors: [NotePenAnchor] = []
+    var notePenColor: UIColor = .systemOrange
+
+    func updateNotePenAnchors(_ anchors: [NotePenAnchor]) {
+        guard anchors != notePenAnchors else { return }
+        notePenAnchors = anchors
+        setNeedsDisplay()
+    }
+
+    /// 命中判定：按图标矩形（外加 4pt 触控余量），不读字符、不改选区。
+    func notePenAnchor(at point: CGPoint) -> NotePenAnchor? {
+        notePenAnchors.first { $0.rect.insetBy(dx: -4, dy: -4).contains(point) }
+    }
+
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool { false }
+
+    override func draw(_ rect: CGRect) {
+        super.draw(rect)
+        guard !notePenAnchors.isEmpty else { return }
+        for anchor in notePenAnchors {
+            drawNotePen(in: anchor.rect)
+        }
+    }
+
+    /// 圆底 accent + 白色笔杆/笔尖：浅色、深色主题下都与正文有对比。
+    private func drawNotePen(in rect: CGRect) {
+        let side = min(rect.width, rect.height)
+        guard side > 2 else { return }
+        let circle = CGRect(x: rect.midX - side / 2, y: rect.midY - side / 2, width: side, height: side)
+
+        notePenColor.setFill()
+        UIBezierPath(ovalIn: circle).fill()
+
+        UIColor.white.setStroke()
+        let body = UIBezierPath()
+        body.move(to: CGPoint(x: circle.minX + side * 0.30, y: circle.minY + side * 0.72))
+        body.addLine(to: CGPoint(x: circle.minX + side * 0.74, y: circle.minY + side * 0.26))
+        body.lineWidth = max(1, side * 0.13)
+        body.lineCapStyle = .round
+        body.stroke()
+
+        let tip = UIBezierPath()
+        tip.move(to: CGPoint(x: circle.minX + side * 0.17, y: circle.minY + side * 0.84))
+        tip.addLine(to: CGPoint(x: circle.minX + side * 0.31, y: circle.minY + side * 0.70))
+        tip.addLine(to: CGPoint(x: circle.minX + side * 0.39, y: circle.minY + side * 0.79))
+        tip.close()
+        UIColor.white.setFill()
+        tip.fill()
+    }
 }
 
 private struct SelectableReaderTextView: UIViewRepresentable {
@@ -779,10 +1088,13 @@ private struct SelectableReaderTextView: UIViewRepresentable {
     let onSelectionChange: (ReaderTextSelection?) -> Void
     let onOutsideTap: () -> Void
     let onHighlightTap: (BookHighlight, ReaderTextSelection) -> Void
+    /// 轻点笔记首字笔形图标：打开该笔记的查看/编辑面板。
+    let onNoteIconTap: (BookNote, ReaderTextSelection) -> Void
+    /// 笔形图标主色（accent）。
+    let notePenColor: UIColor
     let links: [ReaderPageLink]
+    let images: [ReaderPageImage]
     let onOpenLink: (URL) -> Void
-    let scrollTargetOffset: Int?
-    let allowsScrolling: Bool
 
     func makeUIView(context: Context) -> SelectableBodyTextView {
         let view = SelectableBodyTextView(frame: .zero)
@@ -790,6 +1102,9 @@ private struct SelectableReaderTextView: UIViewRepresentable {
         view.isEditable = false
         view.isSelectable = true
         view.backgroundColor = .clear
+        // 可滚动页靠 UIKit 自身裁剪：外层 SwiftUI 的 clipped() 只对分页页使用，
+        // 否则章末文字会在滚出来之前被宿主层切掉。
+        view.clipsToBounds = true
         view.textContainerInset = .zero
         view.textContainer.lineFragmentPadding = 0
         view.textContainer.widthTracksTextView = true
@@ -800,11 +1115,10 @@ private struct SelectableReaderTextView: UIViewRepresentable {
         view.contentInsetAdjustmentBehavior = .never
         view.textContainer.lineBreakMode = .byWordWrapping
         view.showsVerticalScrollIndicator = false
-        // 分页正文必须钉死在版心内：分页与渲染同参时不该有溢出，若允许 UITextView
-        // 竖向滚动，用户就能上下拖出裁掉的末行（还会让版心像滚动阅读器一样漂移）。
-        // 反过来「一章一页」的页（iPad 双页 / 分页失败回退）必须能滚，否则章末
-        // 正文既翻不到也滚不到，等于静默丢字。
-        view.isScrollEnabled = allowsScrolling || !contentHeight.isFinite
+        // 阅读页永远是分好页的一页：正文必须钉死在版心内、禁止页内上下滚动。
+        // 分页与渲染同参时不该有溢出；万一有，也只允许横向翻页（宁可裁在页边，
+        // 也不让用户拖出「一整章一页」的滚动阅读模式）。
+        view.isScrollEnabled = false
         view.alwaysBounceVertical = false
         view.linkTextAttributes = [
             .foregroundColor: UIColor.systemBlue,
@@ -818,6 +1132,7 @@ private struct SelectableReaderTextView: UIViewRepresentable {
         handle.textView = view
         context.coordinator.textView = view
         context.coordinator.installHighlightTap(on: view)
+        context.coordinator.installNotePenTap(on: view)
         return view
     }
 
@@ -825,9 +1140,8 @@ private struct SelectableReaderTextView: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.parent = self
 
-        // 尺寸/单双页切换可能改变 contentHeight：分页模式始终保持「不可竖向滚动」，
-        // 「一章一页」的页才允许内部滚动。
-        view.isScrollEnabled = allowsScrolling || !contentHeight.isFinite
+        // 尺寸/单双页切换可能改变 contentHeight：正文始终禁止竖向滚动。
+        view.isScrollEnabled = false
 
         if coordinator.appliedSignature != signature {
             coordinator.appliedSignature = signature
@@ -839,10 +1153,6 @@ private struct SelectableReaderTextView: UIViewRepresentable {
             // 另一个宽度排版，两端对齐按行分摊空余导致落定后字距跳动。
             pinTextContainerWidth(view)
             let savedRange = view.selectedRange
-            // 「一章一页」的页可能已经滚到章中间：加减高亮/笔记会重建属性串，
-            // 而赋值 attributedText 会把滚动位置清零——不保住它，用户标一句话
-            // 就会被弹回章首。
-            let savedOffset = view.contentOffset
             coordinator.suppressSelectionEvents = true
             view.attributedText = makeAttributedString()
             coordinator.suppressSelectionEvents = false
@@ -861,13 +1171,6 @@ private struct SelectableReaderTextView: UIViewRepresentable {
                 coordinator.suppressSelectionEvents = true
                 view.selectedRange = NSRange(location: 0, length: 0)
                 coordinator.suppressSelectionEvents = false
-                coordinator.appliedScrollOffset = nil
-                // 上一页的滚动偏移（锚点跳转/旧版可滚动模式留下）绝不能带到新页，
-                // 否则新页顶部会被裁掉一截，看起来像分页丢字。
-                view.setContentOffset(.zero, animated: false)
-            } else if view.isScrollEnabled, savedOffset != .zero {
-                let maxY = max(0, view.contentSize.height - view.bounds.height)
-                view.setContentOffset(CGPoint(x: 0, y: min(savedOffset.y, maxY)), animated: false)
             }
         }
 
@@ -881,22 +1184,19 @@ private struct SelectableReaderTextView: UIViewRepresentable {
 
         Logger(subsystem: "com.leo.bookself", category: "pag").info("VIEW bounds=\(Int(view.bounds.width))x\(Int(view.bounds.height)) cs=\(Int(view.contentSize.height)) textLen=\((view.text as NSString?)?.length ?? -1) page=\(pageIndex)")
 
-        // 进入带锚点的目标页：只在纵向阅读（可滚动、整段内容）时把锚点滚到可见位置。
-        // 分页模式整页都在视口内，再滚会把页顶推出去，反而像丢字。
-        if view.isScrollEnabled, let offset = scrollTargetOffset, offset >= 0, view.textStorage.length > 0 {
-            if coordinator.appliedScrollOffset != offset {
-                coordinator.appliedScrollOffset = offset
-                let location = min(offset, view.textStorage.length - 1)
-                view.scrollRangeToVisible(NSRange(location: location, length: 1))
-            }
-        }
-
-        // 分页正文必须从版心顶部开始：任何残留偏移都清零（锚点滚动在分页模式下已跳过）。
-        if !view.isScrollEnabled, view.contentOffset != .zero {
-            view.setContentOffset(.zero, animated: false)
-        }
-
         coordinator.updateMenuOverlay(visible: menuVisible, rect: menuRect)
+
+        // 笔记笔形图标：按当前 TextKit 排版算绘制矩形（只画，不碰正文）。
+        // 每次 update 都重算：字号 / 页宽 / 主题变化时图标位置跟着首字走。
+        view.notePenColor = notePenColor
+        let anchors = SelectableReaderText.notePenAnchors(
+            notes: notes,
+            pageIndex: pageIndex,
+            chapterKey: chapterKey,
+            chapterStartOffset: chapterStartOffset,
+            in: view
+        )
+        view.updateNotePenAnchors(anchors)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: SelectableBodyTextView, context: Context) -> CGSize? {
@@ -947,8 +1247,6 @@ private struct SelectableReaderTextView: UIViewRepresentable {
 
     // MARK: Attributed string
 
-
-
     private func makeAttributedString() -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = lineSpacing
@@ -960,24 +1258,29 @@ private struct SelectableReaderTextView: UIViewRepresentable {
             bold: isBold, fontFamily: fontFamily, justified: paragraph.alignment == .justified
         ))
         Logger(subsystem: "com.leo.bookself", category: "pag").info("FONTVIEW size=\(fontSize) point=\(font.pointSize) family=\(font.familyName) name=\(font.fontName) ls=\(lineSpacing) kern=\(kerning + tracking) width=\(handle.textView?.bounds.width ?? -1)")
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color,
-            .kern: kerning + tracking,
-            .paragraphStyle: paragraph
-        ]
 
-        let string = NSMutableAttributedString(string: text)
-        let fullRange = NSRange(location: 0, length: string.length)
-        string.addAttributes(attributes, range: fullRange)
+        // 图片 attachment 的尺寸口径（与分页器一致：正文可用高度减去页底两行余量）。
+        let attachmentWidth: CGFloat = {
+            if contentWidth.isFinite, contentWidth > 1 { return contentWidth }
+            if let width = handle.textView?.bounds.width, width > 1 { return width }
+            return 320
+        }()
+        let attachmentMaxHeight: CGFloat = {
+            guard contentHeight.isFinite, contentHeight > 1 else { return 420 }
+            return max(60, contentHeight - ceil((font.lineHeight + lineSpacing) * 2))
+        }()
 
-        // 内部链接：目录章节、脚注。轻点由 UITextView 的 delegate 接管，
-        // 不会和父视图的「1/6 翻页 / 中间切工具栏」手势打架。
-        for link in links {
-            let range = NSIntersectionRange(link.range, fullRange)
-            guard range.length > 0 else { continue }
-            string.addAttribute(.link, value: link.url, range: range)
-        }
+        let string = SelectableReaderText.makeBodyString(
+            text: text,
+            links: links,
+            images: images,
+            font: font,
+            color: color,
+            kerning: kerning + tracking,
+            paragraphStyle: paragraph,
+            attachmentWidth: attachmentWidth,
+            attachmentMaxHeight: attachmentMaxHeight
+        )
 
         for highlight in highlights {
             guard let range = pageRange(for: highlight.locator, length: string.length) else { continue }
@@ -1013,12 +1316,12 @@ private struct SelectableReaderTextView: UIViewRepresentable {
 
         var appliedSignature = "\u{0}never"
         var appliedPageIndex = Int.min
-        var appliedScrollOffset: Int? = nil
         var suppressSelectionEvents = false
         var lastClearToken = 0
 
         private var dismissTap: UITapGestureRecognizer?
         private var highlightTap: UITapGestureRecognizer?
+        private var notePenTap: UITapGestureRecognizer?
         private var menuRectInWindow: CGRect = .zero
 
         init(_ parent: SelectableReaderTextView) {
@@ -1079,15 +1382,44 @@ private struct SelectableReaderTextView: UIViewRepresentable {
             highlightTap = tap
         }
 
+        /// 轻点笔记首字笔形图标：与 highlightTap 同一套并行手势，只在图标矩形内参与识别。
+        func installNotePenTap(on view: UITextView) {
+            guard notePenTap == nil else { return }
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleNotePenTap(_:)))
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesEnded = false
+            tap.delegate = self
+            view.addGestureRecognizer(tap)
+            notePenTap = tap
+        }
+
         @objc private func handleHighlightTap(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended else { return }
             guard let textView, let stored = textView.text, !stored.isEmpty else { return }
             // 正在拖选 / 已有选区时完全不碰 UIKit 的选区状态。
             guard textView.selectedRange.length == 0 else { return }
             let point = recognizer.location(in: textView)
+            // 笔形图标压在高亮文字上：这一下属于「打开笔记」，不再弹高亮菜单。
+            guard textView.notePenAnchor(at: point) == nil else { return }
             guard let hit = highlightRange(at: point),
                   let info = selectionInfo(for: hit.range) else { return }
             parent.onHighlightTap(hit.highlight, info)
+        }
+
+        /// 笔形图标命中 → 打开该笔记的查看/编辑面板（面板由 SwiftUI 侧 present）。
+        @objc private func handleNotePenTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended else { return }
+            guard let textView, let stored = textView.text, !stored.isEmpty else { return }
+            guard textView.selectedRange.length == 0 else { return }
+            let point = recognizer.location(in: textView)
+            guard let anchor = textView.notePenAnchor(at: point),
+                  let note = parent.notes.first(where: { $0.id == anchor.noteID }) else { return }
+            let length = (stored as NSString).length
+            guard let range = parent.pageRange(for: note.locator, length: length),
+                  range.location >= 0, range.location < length,
+                  range.length > 0,
+                  let info = selectionInfo(for: range) else { return }
+            parent.onNoteIconTap(note, info)
         }
 
         /// 点按位置对应的高亮项：按字符位置判断是否落在 pageRange 内。
@@ -1224,12 +1556,22 @@ private struct SelectableReaderTextView: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if gestureRecognizer === notePenTap {
+                // 只有落在笔形图标矩形里的点按才让这个识别器参与：普通轻点 / 选字 /
+                // 翻页区完全不经过它，图标之外的行为保持原样。
+                guard let textView, !textView.text.isEmpty,
+                      textView.selectedRange.length == 0 else { return false }
+                return textView.notePenAnchor(at: touch.location(in: textView)) != nil
+            }
+
             if gestureRecognizer === highlightTap {
                 // 只有真的落在高亮文字上的点按才让这个识别器参与：
                 // 普通文字的轻点完全不经过它，选区 / 拉杆 / 复制 / 共享保持原样。
                 guard let textView, let stored = textView.text, !stored.isEmpty,
                       textView.selectedRange.length == 0 else { return false }
-                return highlightRange(at: touch.location(in: textView)) != nil
+                let point = touch.location(in: textView)
+                if textView.notePenAnchor(at: point) != nil { return false }
+                return highlightRange(at: point) != nil
             }
 
             guard let dismissTap, gestureRecognizer === dismissTap, let view = gestureRecognizer.view else {
@@ -1251,6 +1593,7 @@ private struct SelectableReaderTextView: UIViewRepresentable {
                                shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             // 只放开新增的轻点识别器，其余手势关系保持系统默认。
             gestureRecognizer === highlightTap || otherGestureRecognizer === highlightTap
+                || gestureRecognizer === notePenTap || otherGestureRecognizer === notePenTap
         }
 
         func tearDown() {
@@ -1259,6 +1602,10 @@ private struct SelectableReaderTextView: UIViewRepresentable {
                 highlightTap.view?.removeGestureRecognizer(highlightTap)
             }
             highlightTap = nil
+            if let notePenTap {
+                notePenTap.view?.removeGestureRecognizer(notePenTap)
+            }
+            notePenTap = nil
         }
     }
 }
@@ -1285,24 +1632,29 @@ private enum ReaderTextMeasurer {
 // MARK: - Sheet 载荷
 
 private struct ReaderTextSheet: Identifiable {
-    enum Kind { case note, search, translate }
+    enum Kind { case note, editNote, search, translate }
     let id = UUID()
     let kind: Kind
     let selection: ReaderTextSelection
+    /// 编辑已有笔记时带上原笔记：按 id 更新，跨页笔记不重算 locator。
+    var note: BookNote? = nil
 }
 
 // MARK: - 加入笔记
 
 private struct ReaderTextNoteSheet: View {
     let quote: String
+    /// 面板标题：新建「加入笔记」，从笔形图标进入的是查看/编辑「笔记」。
+    let title: String
     let onSave: (String) -> Void
 
     @State private var text: String
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
 
-    init(quote: String, existing: String, onSave: @escaping (String) -> Void) {
+    init(quote: String, existing: String, title: String = "加入笔记", onSave: @escaping (String) -> Void) {
         self.quote = quote
+        self.title = title
         self.onSave = onSave
         _text = State(initialValue: existing)
     }
@@ -1354,7 +1706,7 @@ private struct ReaderTextNoteSheet: View {
                 }
                 .padding(20)
             }
-            .navigationTitle("加入笔记")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

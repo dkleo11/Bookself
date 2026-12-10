@@ -47,10 +47,29 @@ struct Book: Identifiable, Codable, Hashable {
         return remotePath == nil ? .local : .server
     }
 
-    /// 本机导入文件的稳定 id：同一文件（同名 + 同字节数）重复导入得到同一个 id，
-    /// 所以重导 = 更新原条目，不会新增；不同来源、不同文件永远不同 id。
+    /// 本机导入文件的稳定 id：同一文件重复导入得到同一个 id，所以重导 = 更新原条目，
+    /// 不会新增。同名同字节数的不同书也必须区分开——只按「文件名 + 字节数」派生的 id
+    /// 会把两本不同来源的 `book.epub` 合并成一本（第二次导入覆盖第一本的文件与元数据）。
+    /// `contentFingerprint` 是首尾各一段字节的摘要（见 `ImportService.contentFingerprint`），
+    /// 加上它以后 id 才带内容维度；同一文件多次读到的抽样字节一致，重导仍然幂等。
+    static func localFileID(fileName: String, byteCount: Int64, contentFingerprint: String) -> UUID {
+        // 指纹读不出来（文件被 iCloud 收走 / 权限问题）时退回旧公式：这样同一份文件
+        // 「当时读不到、之后读得到」也不会多出一条新书，旧安装导入过的书仍能复用。
+        guard !contentFingerprint.isEmpty else {
+            return localFileID(fileName: fileName, byteCount: byteCount)
+        }
+        let digest = SHA256.hash(data: Data("local|\(fileName)|\(byteCount)|\(contentFingerprint)".utf8))
+        return uuid(fromDigestPrefix: digest)
+    }
+
+    /// 旧公式（没有内容维度）。只用于「指纹缺失」兜底与识别旧安装导入过的书，
+    /// 新导入一律带指纹，否则同名同字节数的两本不同书会撞成同一本。
     static func localFileID(fileName: String, byteCount: Int64) -> UUID {
         let digest = SHA256.hash(data: Data("local|\(fileName)|\(byteCount)".utf8))
+        return uuid(fromDigestPrefix: digest)
+    }
+
+    private static func uuid(fromDigestPrefix digest: SHA256Digest) -> UUID {
         let bytes = Array(digest.prefix(16))
         return UUID(uuid: (
             bytes[0], bytes[1], bytes[2], bytes[3],

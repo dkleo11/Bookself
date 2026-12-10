@@ -117,7 +117,11 @@ enum UpdateFeedError: LocalizedError {
 }
 
 enum UpdateFeed {
-    /// AltStore 约定 `versions[0]` 是最新版，发布流程总把新版本放在最前面。
+    /// 从 `versions[]` 里取真正最新的那条（不只是第一条）。
+    ///
+    /// AltStore 约定 `versions[0]` 是最新，发布流程也确实把新版本放在最前面；但软件源
+    /// 可能被手工编辑、由第三方托管或由旧脚本生成，顺序不一定对。只取第一条会把旧版
+    /// 当新版（提示用户“升级”到更旧的版本），或干脆漏掉真正的新版。
     static func latest(in data: Data, channel: UpdateChannel, bundleID: String) throws -> UpdateFeedVersion {
         guard let root = try? JSONSerialization.jsonObject(with: data),
               let object = root as? [String: Any],
@@ -125,16 +129,36 @@ enum UpdateFeed {
             throw UpdateFeedError.unreadable
         }
         for app in apps where matches(app, channel: channel, bundleID: bundleID) {
-            guard let versions = app["versions"] as? [[String: Any]],
-                  let first = versions.first else { continue }
-            return UpdateFeedVersion(
-                version: scalarText(first["version"]),
-                build: scalarText(first["buildVersion"]),
-                notes: (first["localizedDescription"] as? String)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            )
+            guard let versions = app["versions"] as? [[String: Any]], !versions.isEmpty else { continue }
+            let parsed = versions.map { raw in
+                UpdateFeedVersion(
+                    version: scalarText(raw["version"]),
+                    build: scalarText(raw["buildVersion"]),
+                    notes: (raw["localizedDescription"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                )
+            }
+            return newest(of: parsed)
         }
         throw UpdateFeedError.channelMissing(bundleID)
+    }
+
+    /// 按「版本号 → 构建号」挑最新，与 `UpdateLogic.isNewer` 同一口径（含两个版本号
+    /// 都无法解析时退回构建号）。完全相等时保留靠前的一条，结果确定。
+    static func newest(of versions: [UpdateFeedVersion]) -> UpdateFeedVersion {
+        guard let first = versions.first else {
+            return UpdateFeedVersion(version: "", build: "", notes: "")
+        }
+        var best = first
+        for candidate in versions.dropFirst() {
+            if UpdateLogic.isNewer(
+                remoteVersion: candidate.version, remoteBuild: candidate.build,
+                localVersion: best.version, localBuild: best.build
+            ) {
+                best = candidate
+            }
+        }
+        return best
     }
 
     /// 渠道分开匹配：Android 只认同 `androidPackageName`（或显式 platform=android 的条目），

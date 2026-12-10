@@ -3,12 +3,21 @@ import CoreText
 
 @main
 struct BookselfApp: App {
-    @StateObject private var library = LibraryStore()
+    @StateObject private var library: LibraryStore
     /// 整个 App 界面的深浅色。与阅读页自己的 `bookself.reader.appearance` 分开存储，
     /// 互不影响：这里只改 App 界面，阅读页书页配色仍由 ReaderView 自己控制。
     @AppStorage("bookself.appearanceMode") private var appearanceMode = "system"
 
     init() {
+        // 排序方式必须在首帧前就进内存：`LibraryStore` 的默认值是「最近阅读」，
+        // 只靠 `LibraryView.onAppear` 回读会让首帧网格和「排序方式」选择器先显示
+        // 旧顺序再跳一次（用户上次选的是书名排序时尤其明显）。
+        // 读取口径与书库页的 `@AppStorage` 共用 `LibrarySortPreference` 的 key。
+        let store = LibraryStore()
+        if let stored = LibrarySortPreference.stored(), store.sortOrder != stored {
+            store.sortOrder = stored
+        }
+        _library = StateObject(wrappedValue: store)
         // 随包的 OFL 楷体（霞鹜文楷）不写进 Info.plist 的 UIAppFonts，
         // 启动时用 CoreText 动态注册。分页测量、正文渲染、预览共用同一款字。
         BundledFonts.registerAll()

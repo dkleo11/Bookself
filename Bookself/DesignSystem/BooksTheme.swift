@@ -82,6 +82,7 @@ final class CoverImageCache {
 }
 
 /// 书封：有真封面（EPUB 内嵌 / PDF 首页）就用真封面，否则退回按书名生成的渐变封面。
+/// 没下载/没提取封面的 PDF 在渐变封面上叠「PDF」占位标识，一眼能看出这是 PDF 且未下载。
 struct BookCover: View {
     let book: Book
 
@@ -97,18 +98,40 @@ struct BookCover: View {
                 .clipShape(RoundedRectangle(cornerRadius: BooksTheme.Metric.coverCornerRadius, style: .continuous))
                 .shadow(color: .black.opacity(0.18), radius: 8, x: 0, y: 4)
         } else {
-            GeneratedCover(title: book.title, author: book.author)
+            // coverName 还在但封面文件被清掉时等同于没有封面：PDF 也应显示占位。
+            GeneratedCover(
+                title: book.title,
+                author: book.author,
+                format: book.format,
+                coverName: CoverStore.existingCoverName(for: book)
+            )
         }
     }
 }
 
 // MARK: - Cover placeholder
 
-/// A drawn cover used until real cover images are extracted from EPUBs.
+/// A drawn cover used until real cover images are extracted from EPUBs / PDFs.
 /// Deterministic gradient per title so a book always looks the same.
+/// 未下载（或封面提取失败）的 PDF 额外叠一个 PDF 图标与「PDF」角标。
 struct GeneratedCover: View {
     let title: String
     let author: String
+    /// 书籍格式与当前封面名（由 `BookCover` 传入）。旧的预览调用不传时仍是纯渐变。
+    var format: BookFormat = .epub
+    var coverName: String? = nil
+
+    /// 未下载的服务器 PDF 占位判定（单元测试锁定这一条）：
+    /// 必须同时满足「格式是 PDF」且「没有可用封面名」；EPUB 永不显示。
+    static func showsPDFBadge(format: BookFormat, coverName: String?) -> Bool {
+        guard format == .pdf else { return false }
+        let trimmed = coverName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed?.isEmpty != false
+    }
+
+    private var showsPDFBadge: Bool {
+        Self.showsPDFBadge(format: format, coverName: coverName)
+    }
 
     static func palette(for title: String) -> (Color, Color) {
         let seed = title.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0x7fff_ffff }
@@ -131,13 +154,80 @@ struct GeneratedCover: View {
             ZStack {
                 LinearGradient(colors: [colors.0, colors.1],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                VStack(spacing: w * 0.06) {
-                    Spacer(minLength: w * 0.14)
+
+                if showsPDFBadge {
+                    pdfPlaceholder(width: w, height: geo.size.height)
+                } else {
+                    normalContent(width: w)
+                }
+
+                HStack {
+                    LinearGradient(colors: [.black.opacity(0.22), .clear],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(width: w * 0.06)
+                    Spacer()
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: BooksTheme.Metric.coverCornerRadius, style: .continuous))
+        .shadow(color: .black.opacity(0.18), radius: 8, x: 0, y: 4)
+    }
+
+    // MARK: Normal (EPUB / 有封面的旧样式)
+
+    private func normalContent(width w: CGFloat) -> some View {
+        VStack(spacing: w * 0.06) {
+            Spacer(minLength: w * 0.14)
+            Text(title)
+                .font(.system(size: max(11, w * 0.115), weight: .semibold, design: .serif))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(5)
+                .minimumScaleFactor(0.6)
+                .padding(.horizontal, w * 0.10)
+            Rectangle()
+                .fill(.white.opacity(0.35))
+                .frame(width: w * 0.28, height: 1)
+            Text(author)
+                .font(.system(size: max(8, w * 0.072), weight: .regular))
+                .foregroundStyle(.white.opacity(0.85))
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, w * 0.08)
+            Spacer(minLength: w * 0.12)
+        }
+    }
+
+    // MARK: PDF 未下载 / 未提取封面占位
+
+    /// 渐变上叠中央 PDF 图标 + 书名/作者 + 右上角「PDF」角标。
+    /// 小缩略图（列表行约 52×78pt）只显示图标与角标，避免文字溢出。
+    /// 白字配半透明黑色衬底，浅色与深色封面都不会糊；不写任何真实封面文件。
+    private func pdfPlaceholder(width w: CGFloat, height h: CGFloat) -> some View {
+        let compact = h < 110
+        return ZStack(alignment: .topTrailing) {
+            if compact {
+                Image(systemName: "doc.text.fill")
+                    .font(.system(size: max(16, min(w, h) * 0.34), weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(max(4, w * 0.06))
+                    .background(.black.opacity(0.22),
+                                in: RoundedRectangle(cornerRadius: w * 0.08, style: .continuous))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: w * 0.055) {
+                    Spacer(minLength: w * 0.10)
+                    Image(systemName: "doc.text.fill")
+                        .font(.system(size: max(22, w * 0.24), weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(w * 0.075)
+                        .background(.black.opacity(0.22),
+                                    in: RoundedRectangle(cornerRadius: w * 0.06, style: .continuous))
                     Text(title)
                         .font(.system(size: max(11, w * 0.115), weight: .semibold, design: .serif))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
-                        .lineLimit(5)
+                        .lineLimit(4)
                         .minimumScaleFactor(0.6)
                         .padding(.horizontal, w * 0.10)
                     Rectangle()
@@ -151,15 +241,17 @@ struct GeneratedCover: View {
                         .padding(.horizontal, w * 0.08)
                     Spacer(minLength: w * 0.12)
                 }
-                HStack {
-                    LinearGradient(colors: [.black.opacity(0.22), .clear],
-                                   startPoint: .leading, endPoint: .trailing)
-                        .frame(width: w * 0.06)
-                    Spacer()
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+
+            Text("PDF")
+                .font(.system(size: max(9, w * 0.075), weight: .bold))
+                .tracking(0.6)
+                .foregroundStyle(.white)
+                .padding(.horizontal, w * 0.07)
+                .padding(.vertical, w * 0.028)
+                .background(.black.opacity(0.35), in: Capsule())
+                .padding(w * 0.05)
         }
-        .clipShape(RoundedRectangle(cornerRadius: BooksTheme.Metric.coverCornerRadius, style: .continuous))
-        .shadow(color: .black.opacity(0.18), radius: 8, x: 0, y: 4)
     }
 }

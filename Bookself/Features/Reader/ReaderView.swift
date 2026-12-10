@@ -8,6 +8,124 @@ struct ReaderJumpBackAnchor {
     let locator: String?
 }
 
+/// 注释面板状态：正文 + 可选跳转目标（`targetPage < 0` / nil = 目标不在正文页序里）。
+struct ReaderFootnotePopup: Equatable {
+    let text: String
+    let targetPage: Int?
+    let anchor: Int?
+}
+
+/// 目录面板「标注」区的一行：高亮 / 笔记 / 书签共用同一套信息层级。
+/// `title` 是高亮原文、笔记正文或书签页；`subtitle` 是「章节 · 第 N 页」。
+private struct ReaderAnnotationItem: Identifiable {
+    enum Kind { case highlight, note, bookmark }
+
+    let id: String
+    let kind: Kind
+    let title: String
+    let subtitle: String?
+    /// 当前排版里的目标页（0 基）；nil = 解析不到，行保留但不可跳转。
+    let pageIndex: Int?
+    let colorHex: String?
+}
+
+/// 高亮色点用的十六进制颜色解析（目录「标注」区不依赖正文渲染层的私有实现）。
+private func readerAnnotationColor(hex: String) -> Color {
+    var value = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+    if value.hasPrefix("#") { value.removeFirst() }
+    guard value.count == 6 || value.count == 8, let raw = UInt64(value, radix: 16) else {
+        return BooksTheme.accent
+    }
+    let r: Double
+    let g: Double
+    let b: Double
+    if value.count == 8 {
+        r = Double((raw >> 24) & 0xFF) / 255
+        g = Double((raw >> 16) & 0xFF) / 255
+        b = Double((raw >> 8) & 0xFF) / 255
+    } else {
+        r = Double((raw >> 16) & 0xFF) / 255
+        g = Double((raw >> 8) & 0xFF) / 255
+        b = Double(raw & 0xFF) / 255
+    }
+    return Color(red: r, green: g, blue: b)
+}
+
+/// 目录面板顶部的四个分段：章节 / 高亮 / 笔记 / 书签。
+/// 顺序固定（章节排第一、作为默认分段）；数量只影响角标，不决定分段是否可点。
+enum ReaderContentsTab: String, CaseIterable, Identifiable {
+    case chapters, highlights, notes, bookmarks
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .chapters: return "章节"
+        case .highlights: return "高亮"
+        case .notes: return "笔记"
+        case .bookmarks: return "书签"
+        }
+    }
+
+    /// 每个分段自己的空态标题：某一类为空只影响这一页，不会让整个面板消失。
+    func emptyTitle(bookFormat: BookFormat) -> String {
+        switch self {
+        case .chapters:
+            return bookFormat == .pdf ? "该 PDF 无章节" : "暂无章节"
+        case .highlights: return "暂无高亮"
+        case .notes: return "暂无笔记"
+        case .bookmarks: return "暂无书签"
+        }
+    }
+
+    /// 空态补充说明：告诉用户这一类内容从哪里产生。
+    func emptyDetail(bookFormat: BookFormat) -> String {
+        switch self {
+        case .chapters:
+            return bookFormat == .pdf
+                ? "PDF 没有章节结构，可用页脚进度条跳页。"
+                : "EPUB 解析未产生章节，可用页脚进度条跳页。"
+        case .highlights: return "在正文中选中文字并添加高亮后，会列在这里。"
+        case .notes: return "在正文中添加笔记后，会列在这里。"
+        case .bookmarks: return "添加书签后，会列在这里。"
+        }
+    }
+
+    /// VoiceOver 读法：标题 + 数量（0 项也明确读出，不静默隐藏）。
+    func accessibilityLabel(count: Int) -> String {
+        count > 0 ? "\(title)，\(count) 项" : "\(title)，暂无内容"
+    }
+}
+
+/// 目录分段状态：默认「章节」；数量为 0 的分段仍然可选中并显示该分类空态。
+/// 纯值类型，分段切换 / 角标 / 空态规则都由这里单一决定，便于回归测试。
+struct ReaderContentsTabState: Equatable {
+    private(set) var selected: ReaderContentsTab
+
+    /// 各分段数量快照（角标数据源）。
+    var counts: [ReaderContentsTab: Int]
+
+    init(selected: ReaderContentsTab = .chapters,
+         counts: [ReaderContentsTab: Int] = [:]) {
+        self.selected = selected
+        self.counts = counts
+    }
+
+    func count(for tab: ReaderContentsTab) -> Int {
+        max(counts[tab] ?? 0, 0)
+    }
+
+    func isSelected(_ tab: ReaderContentsTab) -> Bool { selected == tab }
+
+    /// 空分类不置灰：按钮永远可点，点进去由该分类自己的空态提示。
+    /// 不能因为某一类为空就让其它分类也切不过去。
+    func isSelectable(_ tab: ReaderContentsTab) -> Bool { true }
+
+    var selectedIsEmpty: Bool { count(for: selected) == 0 }
+
+    mutating func select(_ tab: ReaderContentsTab) { selected = tab }
+}
+
 /// Reader screen modelled on Apple Books (Leo's device screenshots):
 /// - iPhone: single page, 48pt margins, running-head in the chrome, page label at bottom.
 /// - iPad landscape: two-page spread with running heads, per-page numbers and a gutter progress bar.
@@ -67,6 +185,20 @@ struct ReaderView: View {
     @State private var bookmarks: [BookBookmark] = []
     @State private var toast: String?
     @State private var toastTask: Task<Void, Never>?
+    /// 目录面板：目录来自真实解析出的章节（标题优先取 EPUB nav/NCX）。
+    @State private var showContents = false
+    /// 目录面板当前选中的分段（章节 / 高亮 / 笔记 / 书签），打开时重置为「章节」。
+    @State private var contentsTabs = ReaderContentsTabState()
+    /// 脚注 / 尾注弹窗（点击正文里的 noteref 时设置，不跳页）。
+    /// 同文件 / aside / 图标型 → 弹面板；面板里再给「跳到注释」，跨文档尾注不会走到这里。
+    @State private var footnotePopup: ReaderFootnotePopup?
+    /// 最近一次点中正文内链的时刻：外层的整页轻点手势（1/6 翻页 / 中间切工具栏）
+    /// 与 UITextView 的链接轻点是并行的，同一次点击两者都会触发；链接动作发生后
+    /// 这么短时间内的页面轻点一律放弃，避免「点脚注号弹出注释的同时又翻了一页」。
+    @State private var lastLinkAction: Date?
+    /// 打开时记录里已有的标注 id：删除后靠基线差集把删除同步回记录。
+    @State private var annotationBaselineHighlights: Set<UUID> = []
+    @State private var annotationBaselineNotes: Set<UUID> = []
 
     // MARK: 真实正文 + 记录路由
     /// 解析出的真实页内容（nil = 还在排版）。示例文本只在解析失败/没有文件时回退。
@@ -74,8 +206,10 @@ struct ReaderView: View {
     @State private var isPreparingBook = true
     /// 带链接/锚点的章节数据（分页原料）。
     @State private var parsedBook: ParsedBook?
-    /// 真实分页结果（nil 时退回「一章一页」的旧行为）。
+    /// 真实分页结果（nil = 还没算出第一份可用分页；正文不显示，只显示「正在排版…」）。
     @State private var paginated: BookPaginator.Result?
+    /// 正在按新的排版参数重排：保留上一份可横向翻的页，并叠「正在排版…」提示。
+    @State private var isPaginating = true
     /// 还有一次「按记录恢复位置」没落定：分页完成（口径变成「页」而不是「章」）后才算。
     @State private var awaitingPageRestore = false
     /// 记录里的进度比例：页码越界 / 记录只写了进度时用它换算恢复位置。
@@ -88,8 +222,6 @@ struct ReaderView: View {
     @State private var userMovedPage = false
     /// 已算过的分页签名：翻页时 `singleBody` 会重建，避免每翻一页都重排整本。
     @State private var lastPaginationKey = ""
-    /// 进入带锚点的目标页后要滚动到的页内偏移。
-    @State private var scrollTarget: (page: Int, offset: Int)?
     /// 点内部链接跳转前的来路页号，供「返回」用。
     @State private var jumpBackStack: [Int] = []
     /// 10 秒滚动窗口内的用户主动翻页事件：累计 > 10 页时提供「回跳」。
@@ -116,13 +248,23 @@ struct ReaderView: View {
         let horizontalInset: CGFloat
         let topInset: CGFloat
         let bottomInset: CGFloat
+        /// 正文自然行高（不含行距）：页脚间隙按它缩放。
+        let lineHeight: CGFloat
+        let safeArea: ReaderPageLayout.SafeArea
 
-        static func phone(size: CGSize, pageMargin: CGFloat) -> ReaderPageMetrics {
+        /// 版心只从 `ReaderPageLayout` 取数：页眉 52、页脚按钮带 12+44 都是那边算出来的；
+        /// 正文与页脚之间的间隙按正文自然行高缩放（字号越大留白越大，不再用死值）。
+        /// `safeArea` 只在容器把内容铺到屏幕边缘（没有缩进安全区）时补上真实 inset，
+        /// 避免「第一行钻进灵动岛 / 页码压在 Home 指示器」；正常呈现时是 0，不会重复预留。
+        static func phone(size: CGSize, pageMargin: CGFloat, lineHeight: CGFloat,
+                          safeArea: ReaderPageLayout.SafeArea = .none) -> ReaderPageMetrics {
             ReaderPageMetrics(
                 pageSize: size,
                 horizontalInset: 48 + size.width * pageMargin,
-                topInset: 52,
-                bottomInset: ReaderFooterLayout.buttonBottomInset + ReaderFooterLayout.buttonSize + 24
+                topInset: ReaderPageLayout.topInset + safeArea.extraTop,
+                bottomInset: ReaderPageLayout.footerReserve(lineHeight: lineHeight) + safeArea.extraBottom,
+                lineHeight: lineHeight,
+                safeArea: safeArea
             )
         }
 
@@ -130,6 +272,11 @@ struct ReaderView: View {
         var textHeight: CGFloat { max(pageSize.height - topInset - bottomInset, 1) }
         var textRect: CGRect {
             CGRect(x: horizontalInset, y: topInset, width: textWidth, height: textHeight)
+        }
+        /// 坐标盒子：正文 / 页眉带 / 页脚带 / 进度条 / 页码 / 命中区都从它取。
+        var box: ReaderPageLayout.Box {
+            ReaderPageLayout.Box(pageSize: pageSize, horizontalInset: horizontalInset,
+                                 lineHeight: lineHeight, safeArea: safeArea)
         }
     }
     /// 选区/标注变化前后的指纹：只在真的变了才推记录，避免每次收起菜单都写一次服务器。
@@ -143,6 +290,25 @@ struct ReaderView: View {
     private var characterSpacing: CGFloat { Self.clamped(characterSpacingStored, 0...10) }
     private var kerning: CGFloat { Self.clamped(kerningStored, 0...5) }
     private var pageMargin: CGFloat { Self.clamped(pageMarginStored, 0...0.10) }
+
+    /// 分页 / 渲染 / 页脚间距共用的排版参数：字体、字号、行距、字距、对齐只有这一份，
+    /// 任何一处单独改都会让分页边界和屏幕上的行数对不上。
+    private var readerStyle: BookPaginator.Style {
+        BookPaginator.Style(
+            fontSize: fontSize,
+            lineSpacing: fontSize * (lineMultiplier - 1),
+            tracking: characterSpacing,
+            kerning: kerning,
+            bold: theme.isBold || customBold,
+            fontFamily: customFontRaw,
+            justified: customAlignmentRaw == "justified" && allowJustifyRaw != 0
+        )
+    }
+
+    /// 正文自然行高（不含行距）：页脚间隙按它缩放，字号 14 / 20 / 32 三档的间距按比例变化。
+    private var readerTextLineHeight: CGFloat {
+        BookPaginator.font(readerStyle).lineHeight
+    }
 
     /// @AppStorage 里的排版参数可能来自旧版本或手改的 plist：NaN / 越界值会让
     /// 正文行高、页边完全失控（面板上的滑块也会卡在范围外）。读取时统一夹到
@@ -206,13 +372,13 @@ struct ReaderView: View {
         )
     }
 
-    /// 正文页：本机书读 `Documents/Books`，服务器书读 BookCache；都拿不到时才由
-    /// `loadContent()` 回退示例文本（并在页首标《示例内容》）。
+    /// 正文页：分页结果（真实分页或保守估算）是唯一可显示的「页」。
+    /// 还没算出分页时返回空串占位，界面由「正在排版…」分支接管——绝不把整章当一页。
     private var pages: [String] {
-        if let paginated, !paginated.pages.isEmpty {
+        if let paginated {
             return paginated.pages.map(\.text)
         }
-        return loadedPages ?? [""]
+        return [""]
     }
 
     /// 有真实内容才允许写进度：整页「尚未下载」时不能把 progress 写成 100%。
@@ -316,12 +482,6 @@ struct ReaderView: View {
         return nil
     }
 
-    /// 真正分好页了吗：nil / 空结果时页面退回「一章一页」，这种页必须能页内滚动。
-    private var hasPagination: Bool {
-        if let paginated, !paginated.pages.isEmpty { return true }
-        return false
-    }
-
     private var isCurrentPageBookmarked: Bool {
         bookmarks.contains { bookmarkPageIndex($0) == pageIndex }
     }
@@ -329,7 +489,15 @@ struct ReaderView: View {
     var body: some View {
         GeometryReader { geo in
             let spread = sizeClass == .regular && geo.size.width > geo.size.height
-            let metrics = ReaderPageMetrics.phone(size: geo.size, pageMargin: pageMargin)
+            // 版心 / 页眉 / 页脚共用同一份坐标：`geo.size` 是否已缩进安全区由内容在
+            // 窗口里的起点判断（见 `ReaderPageLayout.SafeArea`），两种情况都不会重复或漏预留。
+            let safeArea = ReaderPageLayout.SafeArea(
+                top: geo.safeAreaInsets.top,
+                bottom: geo.safeAreaInsets.bottom,
+                contentOriginInWindow: geo.frame(in: .global).minY
+            )
+            let metrics = ReaderPageMetrics.phone(size: geo.size, pageMargin: pageMargin,
+                                                  lineHeight: readerTextLineHeight, safeArea: safeArea)
             ZStack {
                 theme.background(colorScheme).ignoresSafeArea()
 
@@ -347,7 +515,7 @@ struct ReaderView: View {
                 } else if let contentUnavailableMessage {
                     contentUnavailableView(contentUnavailableMessage)
                 } else {
-                    pageDeck(size: geo.size, spread: spread)
+                    pageDeck(size: geo.size, spread: spread, metrics: metrics)
                     .contentShape(Rectangle())
                     .simultaneousGesture(
                         SpatialTapGesture().onEnded { value in
@@ -372,8 +540,22 @@ struct ReaderView: View {
                             .transition(.opacity)
                     }
 
-                    footer(spread: spread, availableWidth: geo.size.width)
+                    footer(spread: spread, box: metrics.box)
                         .zIndex(2)
+
+                    // 重排（改字号 / 旋转 / 首次分页）期间保留上一份已经分好的页：
+                    // 页面照常可以横向翻，只叠一条不可点的提示，绝不显示能上下滚的整章页。
+                    if isPaginating, paginated != nil {
+                        Text("正在排版…")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.regularMaterial, in: Capsule())
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                            .zIndex(4)
+                    }
 
                     readerMenus
                         .zIndex(3)
@@ -391,10 +573,17 @@ struct ReaderView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(.regularMaterial, in: Capsule())
-                        .padding(.top, 52)
-                        .frame(maxHeight: .infinity, alignment: .top)
+                        // 浮层只落在页脚按钮带里（`floatingRect`），绝不压正文：
+                        // 原来固定 `padding(.top, 52)`，正好盖住正文第一行。
+                        .padding(.bottom, ReaderPageLayout.footerButtonBottomInset)
+                        .frame(maxHeight: .infinity, alignment: .bottom)
                         .transition(.opacity)
                         .zIndex(6)
+                }
+
+                if let footnotePopup {
+                    footnotePopupView(footnotePopup)
+                        .zIndex(7)
                 }
             }
             .task(id: paginationKey(metrics: metrics, spread: spread)) {
@@ -417,19 +606,18 @@ struct ReaderView: View {
             }
             prepareBook()
             // 用户选的字体需要导入本机文件、而文件已被删除/从未导入：明确提示回退，
-            // 不静默伪装。导入入口在「自订主题 → 字体」。
-            if ReaderFontCatalog.option(id: customFontRaw)?.supportsImport == true {
+            // 不静默伪装。导入入口在「自订主题 → 字体」或「设置 → 阅读字体」。
+            if ReaderFontCatalog.option(id: customFontRaw)?.supportsImport == true
+                || ReaderFontCatalog.isImportedFontId(customFontRaw) {
                 let resolution = ReaderFontLibrary.shared.resolve(
                     familyKey: customFontRaw, bold: customBold, size: fontSize
                 )
                 if let reason = resolution.fallbackReason {
-                    showToast(reason + " · 可在自订主题中导入")
+                    showToast(reason + " · 可在设置 → 阅读字体中导入")
                 }
             }
         }
         .onChange(of: pageIndex) { _, newValue in
-            // 正常翻页（不是链接跳转）时清掉残留的锚点滚动目标。
-            if scrollTarget?.page != newValue { scrollTarget = nil }
             // 只有用户动作引起的改页才写进度。恢复落页 / 旋转重排 / 排版完成后补落页
             // 都可能是用旧排版口径算出来的页号，写进记录会把进度改成错的（最典型是
             // 越界时夹到最后一页 → 100%，整本书被标成已读完）。
@@ -463,6 +651,9 @@ struct ReaderView: View {
             toastTask?.cancel()
             ScreenBrightness.endSession()
         }
+        .sheet(isPresented: $showContents) {
+            contentsSheet
+        }
     }
 
     /// 服务器书没有离线副本时的整页提示：明确说清去哪儿下载，不显示示例正文冒充。
@@ -493,6 +684,447 @@ struct ReaderView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    // MARK: 目录 / 注释
+
+    /// 目录面板：顶部四个并列分段（章节 / 高亮 / 笔记 / 书签）切换下方列表。
+    /// 章节来自真实解析结果；三类标注与 Android 同一数据源口径，行内点击跳回位置。
+    /// 分段切换统一把列表重置到顶部（`.id(tabs.selected)`），不保留各自滚动位置。
+    private var contentsSheet: some View {
+        let highlights = annotationItems(of: .highlight)
+        let notes = annotationItems(of: .note)
+        let bookmarks = annotationItems(of: .bookmark)
+        let chapters: [ParsedChapter] = parsedBook?.chapters ?? []
+        let tabs = contentsTabSnapshot(
+            chapterCount: chapters.count,
+            highlightCount: highlights.count,
+            noteCount: notes.count,
+            bookmarkCount: bookmarks.count
+        )
+        return NavigationStack {
+            VStack(spacing: 0) {
+                contentsTabBar(tabs)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 10)
+                Divider()
+                    .opacity(0.4)
+                List {
+                    contentsTabContent(
+                        tabs.selected,
+                        chapters: chapters,
+                        highlights: highlights,
+                        notes: notes,
+                        bookmarks: bookmarks
+                    )
+                }
+                .listStyle(.plain)
+                // 分段切换统一回到列表顶部（不保留各类别滚动位置），行为一致、可预期。
+                .id(tabs.selected)
+            }
+            .navigationTitle("目录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { showContents = false }
+                }
+            }
+        }
+    }
+
+    /// 把当前 @State 的选中项和本轮渲染的数量拼成一个只读快照，供分段栏与列表共用。
+    private func contentsTabSnapshot(chapterCount: Int, highlightCount: Int,
+                                     noteCount: Int, bookmarkCount: Int) -> ReaderContentsTabState {
+        ReaderContentsTabState(
+            selected: contentsTabs.selected,
+            counts: [
+                .chapters: chapterCount,
+                .highlights: highlightCount,
+                .notes: noteCount,
+                .bookmarks: bookmarkCount,
+            ]
+        )
+    }
+
+    /// 顶部四分段：等宽并列，选中项 accent 胶囊 + 白字，未选中项次级色；
+    /// 数量角标（含 0）常显，空分类不置灰、仍可点开看该分类空态。
+    private func contentsTabBar(_ tabs: ReaderContentsTabState) -> some View {
+        HStack(spacing: 4) {
+            ForEach(ReaderContentsTab.allCases) { tab in
+                let selected = tabs.isSelected(tab)
+                Button {
+                    guard !selected, tabs.isSelectable(tab) else { return }
+                    if reduceMotion {
+                        contentsTabs.select(tab)
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            contentsTabs.select(tab)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(tab.title)
+                            .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Text("\(tabs.count(for: tab))")
+                            .font(.system(size: 11, weight: .semibold))
+                            .monospacedDigit()
+                            .opacity(selected ? 0.95 : 0.75)
+                    }
+                    .foregroundStyle(selected ? Color.white : Color.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background {
+                        if selected {
+                            Capsule().fill(BooksTheme.accent)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tab.accessibilityLabel(count: tabs.count(for: tab)))
+                .accessibilityHint(selected ? "当前显示\(tab.title)" : "切换到\(tab.title)")
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+        }
+        .padding(4)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    /// 当前分段对应的列表内容：只显示该类别；空分类显示自己的空态。
+    @ViewBuilder
+    private func contentsTabContent(_ tab: ReaderContentsTab,
+                                    chapters: [ParsedChapter],
+                                    highlights: [ReaderAnnotationItem],
+                                    notes: [ReaderAnnotationItem],
+                                    bookmarks: [ReaderAnnotationItem]) -> some View {
+        switch tab {
+        case .chapters:
+            if chapters.isEmpty {
+                contentsEmptyRow(tab)
+            } else {
+                Section {
+                    ForEach(chapters.indices, id: \.self) { index in
+                        contentsChapterRow(index, chapters[index])
+                    }
+                }
+            }
+        case .highlights:
+            contentsAnnotationSection(tab, items: highlights)
+        case .notes:
+            contentsAnnotationSection(tab, items: notes)
+        case .bookmarks:
+            contentsAnnotationSection(tab, items: bookmarks)
+        }
+    }
+
+    private func contentsChapterRow(_ index: Int, _ chapter: ParsedChapter) -> some View {
+        Button {
+            showContents = false
+            jumpToChapter(index)
+        } label: {
+            HStack(spacing: 10) {
+                Text(chapter.title)
+                    .font(.system(size: 15))
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+                if chapterIndex(forPage: pageIndex) == index {
+                    Text("当前位置")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func contentsAnnotationSection(_ tab: ReaderContentsTab,
+                                           items: [ReaderAnnotationItem]) -> some View {
+        if items.isEmpty {
+            contentsEmptyRow(tab)
+        } else {
+            Section {
+                ForEach(items) { annotationRow($0) }
+            }
+        }
+    }
+
+    /// 单个分段的空态（不影响其它分段）：标题按分类/格式区分，下面一句说明内容怎么产生。
+    private func contentsEmptyRow(_ tab: ReaderContentsTab) -> some View {
+        Section {
+            VStack(spacing: 6) {
+                Text(tab.emptyTitle(bookFormat: book.format))
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(tab.emptyDetail(bookFormat: book.format))
+                    .font(.system(size: 13))
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 26)
+            .accessibilityElement(children: .combine)
+            .listRowSeparator(.hidden)
+        }
+    }
+
+    private func annotationRow(_ item: ReaderAnnotationItem) -> some View {
+        Button {
+            guard let page = item.pageIndex else { return }
+            showContents = false
+            jumpToPageIndex(page)
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                annotationIcon(item)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title.isEmpty ? "（无内容）" : item.title)
+                        .font(.system(size: 14))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    if let subtitle = item.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                if item.pageIndex != nil {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 3)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(item.pageIndex == nil)
+    }
+
+    @ViewBuilder
+    private func annotationIcon(_ item: ReaderAnnotationItem) -> some View {
+        switch item.kind {
+        case .highlight:
+            Circle()
+                .fill(readerAnnotationColor(hex: item.colorHex ?? "#FFD54A"))
+                .frame(width: 9, height: 9)
+                .frame(width: 20, height: 20)
+        case .note:
+            Image(systemName: "note.text")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(BooksTheme.accent)
+                .frame(width: 20, height: 20)
+        case .bookmark:
+            Image(systemName: "bookmark.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(BooksTheme.accent)
+                .frame(width: 20, height: 20)
+        }
+    }
+
+    /// 当前记录里的全部标注（与 Android 的 buildSpannable / 目录面板同一数据源口径：
+    /// 高亮取原文、笔记取笔记正文、书签取页码/章节）。
+    private func annotationItems(of kind: ReaderAnnotationItem.Kind) -> [ReaderAnnotationItem] {
+        let annotations = LegacyRecordSeed.legacyAnnotations(bookID: book.id)
+        let total = max(pages.count, 1)
+        var items: [ReaderAnnotationItem] = []
+        switch kind {
+        case .highlight:
+            for highlight in annotations.highlights {
+                let page = pageIndex(forLocator: highlight.locator)
+                items.append(ReaderAnnotationItem(
+                    id: "h-\(highlight.id.uuidString)",
+                    kind: .highlight,
+                    title: Self.annotationSnippet(highlight.text),
+                    subtitle: locationLine(page: page, locator: highlight.locator),
+                    pageIndex: page,
+                    colorHex: highlight.colorHex
+                ))
+            }
+        case .note:
+            for note in annotations.notes {
+                let page = pageIndex(forLocator: note.locator)
+                items.append(ReaderAnnotationItem(
+                    id: "n-\(note.id.uuidString)",
+                    kind: .note,
+                    title: Self.annotationSnippet(note.text),
+                    subtitle: locationLine(page: page, locator: note.locator),
+                    pageIndex: page,
+                    colorHex: nil
+                ))
+            }
+        case .bookmark:
+            for bookmark in bookmarks {
+                let page = bookmarkPageIndex(bookmark)
+                let clamped = page.map { min(max($0, 0), total - 1) }
+                let pageLabel = clamped.map { "第 \($0 + 1) 页" }
+                let title = bookmark.label.isEmpty ? (pageLabel ?? "书签") : Self.annotationSnippet(bookmark.label)
+                items.append(ReaderAnnotationItem(
+                    id: "b-\(bookmark.id.uuidString)",
+                    kind: .bookmark,
+                    title: title,
+                    subtitle: locationLine(page: clamped, locator: bookmark.locator),
+                    pageIndex: clamped,
+                    colorHex: nil
+                ))
+            }
+        }
+        // 同一类里按页序排列（解析不到页的排最后），目录里更接近正文顺序。
+        return items.sorted {
+            ($0.pageIndex ?? Int.max) < ($1.pageIndex ?? Int.max)
+        }
+    }
+
+    /// 章节名 · 第 N 页：位置行的唯一写法（两端一致）。
+    private func locationLine(page: Int?, locator: String) -> String? {
+        var parts: [String] = []
+        if let chapter = chapterTitle(forLocator: locator, page: page), !chapter.isEmpty {
+            parts.append(chapter)
+        }
+        if let page {
+            parts.append("第 \(page + 1) 页")
+        }
+        return parts.isEmpty ? "位置不可用" : parts.joined(separator: " · ")
+    }
+
+    private func chapterTitle(forLocator locator: String, page: Int?) -> String? {
+        if case .chapter(let key, _, _, _) = ReaderLocator.parse(locator),
+           let index = chapterKeys.firstIndex(of: key),
+           let parsedBook, parsedBook.chapters.indices.contains(index) {
+            return parsedBook.chapters[index].title
+        }
+        if let page, let index = chapterIndex(forPage: page),
+           let parsedBook, parsedBook.chapters.indices.contains(index) {
+            return parsedBook.chapters[index].title
+        }
+        return nil
+    }
+
+    /// 标注 locator（新 `ep:` / 旧 `page:`）→ 当前排版的页下标。
+    /// 解析不到时返回 nil（该行仍列出，但不可跳转）。
+    private func pageIndex(forLocator locator: String) -> Int? {
+        switch ReaderLocator.parse(locator) {
+        case .chapter(let key, let offset, _, let quote):
+            guard let parsedBook,
+                  let chapterIndex = chapterKeys.firstIndex(of: key) else { return nil }
+            let text = parsedBook.chapters[chapterIndex].text
+            let resolved = ReaderLocator.resolveOffset(
+                chapterText: text, recordedOffset: offset, quote: quote
+            ) ?? offset
+            return ReaderLocator.pageIndex(chapterKey: key, offset: resolved, anchors: pageAnchors())
+        case .legacyPage(let page, _, _):
+            guard page >= 0, !pages.isEmpty else { return nil }
+            return min(max(page, 0), pages.count - 1)
+        default:
+            return nil
+        }
+    }
+
+    /// 标注摘要：折成单行并限长，列表里不会因为一段长笔记撑爆行高。
+    private static func annotationSnippet(_ text: String, limit: Int = 80) -> String {
+        let single = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard single.count > limit else { return single }
+        return String(single.prefix(limit)) + "…"
+    }
+
+    /// 当前页属于第几章（分页结果优先；「一章一页」时页号就是章下标）。
+    private func chapterIndex(forPage index: Int) -> Int? {
+        if let paginated, paginated.pages.indices.contains(index) {
+            return paginated.pages[index].chapterIndex
+        }
+        if let parsedBook, parsedBook.chapters.indices.contains(index) { return index }
+        return nil
+    }
+
+    private func pageForChapter(_ chapter: Int) -> Int {
+        if let paginated, paginated.chapterStartPage.indices.contains(chapter) {
+            return paginated.chapterStartPage[chapter]
+        }
+        return min(max(chapter, 0), max(pages.count - 1, 0))
+    }
+
+    private func jumpToChapter(_ chapter: Int) {
+        jumpToPageIndex(pageForChapter(chapter))
+    }
+
+    /// 目录 / 标注 / 书签共用的跳页：只改页号，不写「用户翻页」事件，跳前记来路供「返回」。
+    private func jumpToPageIndex(_ target: Int) {
+        guard !isTurning, !isSettling else { return }
+        let clamped = min(max(target, 0), max(pages.count - 1, 0))
+        guard clamped != pageIndex else { return }
+        turnEvents.removeAll()
+        jumpBackAnchor = nil
+        if jumpBackStack.last != pageIndex { jumpBackStack.append(pageIndex) }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            userPageChange = clamped
+            userMovedPage = true
+            pageIndex = clamped
+        }
+    }
+
+    /// 注释弹窗：同文件 / aside / 图标型 noteref 只显示正文，不跳页；
+    /// 面板里保留「跳到注释 / 关闭」（与 Android 的 FootnotePopup 一致）。
+    private func footnotePopupView(_ popup: ReaderFootnotePopup) -> some View {
+        ZStack {
+            Color.black.opacity(0.28)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { footnotePopup = nil }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("注释")
+                        .font(.system(size: 15, weight: .semibold))
+                    Spacer(minLength: 0)
+                    Button { footnotePopup = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 30, height: 30)
+                            .background(.quaternary, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                ScrollView {
+                    Text(popup.text)
+                        .font(.system(size: 15))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 320)
+                HStack(spacing: 12) {
+                    Spacer(minLength: 0)
+                    if let page = popup.targetPage,
+                       let url = Self.internalURL(page: page, anchor: popup.anchor) {
+                        Button("跳到注释") {
+                            footnotePopup = nil
+                            openInternalLink(url)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.tint)
+                    }
+                    Button("关闭") { footnotePopup = nil }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 14, weight: .semibold))
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: 420)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
+            .padding(.horizontal, 24)
+        }
+    }
+
     // MARK: Bookmarks
 
     private func startReadingSession() {
@@ -518,6 +1150,12 @@ struct ReaderView: View {
         guard isPreparingBook, loadedPages == nil else { return }
         Task { @MainActor in
             let route = RecordRouter.route(for: book)
+            if route.isBlocked {
+                showToast("这本书属于另一台服务器，本机已找不到它的配置；本次阅读记录不会写入任何服务器")
+            } else if route.origin == .server, !route.usedLocalFallback, !route.usesCurrentServer {
+                let name = route.serverName ?? "原服务器"
+                showToast("正在读取「\(name)」的阅读记录；保存会写回该服务器，不会动当前书库的服务器")
+            }
             var record: BookRecord?
             do {
                 // 服务器书读侧车时顺带合并本机待重试的进度：断网期间读到的页号
@@ -550,7 +1188,13 @@ struct ReaderView: View {
 
             let content = await loadContent()
             loadedPages = content.pages
-            parsedBook = content.parsed
+            // 解析器只给出纯文本（旧回退路径）时也合成一份「章节」：分页、估算切页、
+            // 页码/locator 都走同一条链路，页面永远不会退回「一整章一页」。
+            parsedBook = content.parsed ?? (
+                content.unavailableMessage == nil
+                    ? Self.syntheticBook(pages: content.pages, format: book.format)
+                    : nil
+            )
             contentUnavailableMessage = content.unavailableMessage
             isPreparingBook = false
             applyInitialPage()
@@ -575,6 +1219,18 @@ struct ReaderView: View {
         var toast: String? = nil
     }
 
+    /// 纯文本回退页 → 合成章节：每页一段、key 用 idx/<下标>（与 BookPaginator 的兜底一致）。
+    /// 只用于解析器拿不到结构化章节的旧文件，不影响 EPUB / PDF 的正常解析结果。
+    private static func syntheticBook(pages: [String], format: BookFormat) -> ParsedBook {
+        ParsedBook(
+            chapters: pages.enumerated().map { index, text in
+                ParsedChapter(title: "第 \(index + 1) 页", text: text,
+                              key: "idx/\(index)", links: [], anchors: [:])
+            },
+            format: format
+        )
+    }
+
     /// local → `Documents/Books/<fileName>`；server → BookCache 命中才读，
     /// 未缓存就整页提示下载（绝不拿示例文本冒充正文）。
     private func loadContent() async -> ReaderContent {
@@ -583,6 +1239,18 @@ struct ReaderView: View {
         }
         if let cachedPages = await ReaderPageCache.shared.pages(for: book.id) {
             return ReaderContent(pages: cachedPages)
+        }
+        // 多 profile：A 书的正文缓存 key 由当前激活服务器的身份决定；当前是 B 时
+        // 绝不能拿 B 的同路径缓存冒充 A 的正文。内存里已解析好的内容可以用，
+        // 需要重新读文件时必须先切回所属服务器。
+        if book.originResolved == .server {
+            let route = RecordRouter.route(for: book)
+            if route.isBlocked || (!route.usedLocalFallback && !route.usesCurrentServer) {
+                return ReaderContent(
+                    pages: [""],
+                    unavailableMessage: "《\(book.title)》属于另一台服务器，当前书库连接的不是它。为避免打开错误服务器的同路径文件，请先在设置里切换到它所属的服务器。"
+                )
+            }
         }
         guard let url = await BookFileLocator.fileURL(for: book) else {
             if book.originResolved == .server {
@@ -628,32 +1296,24 @@ struct ReaderView: View {
         let defaults = UserDefaults.standard
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        if !record.highlights.isEmpty, let data = try? encoder.encode(record.highlights) {
+        // 记录为空时也必须写空数组：否则本机残留的旧标注会「复活」，
+        // 并在下一次合并时被推回记录（删除永远同步不出去）。
+        if let data = try? encoder.encode(record.highlights) {
             defaults.set(data, forKey: LegacyRecordSeed.highlightsDefaultsKey(bookID: book.id))
         }
-        if !record.notes.isEmpty, let data = try? encoder.encode(record.notes) {
+        if let data = try? encoder.encode(record.notes) {
             defaults.set(data, forKey: LegacyRecordSeed.notesDefaultsKey(bookID: book.id))
         }
+        annotationBaselineHighlights = Set(record.highlights.map(\.id))
+        annotationBaselineNotes = Set(record.notes.map(\.id))
         lastAnnotationSignature = annotationSignature()
     }
 
-    /// 页内容解析完成后才落页号：解析期间 `pages` 只有占位 1 页，提前 clamp 会丢页号。
+    /// 页内容解析完成后才落页号：解析期间 `pages` 只有占位，提前 clamp 会丢页号。
+    /// 正文可用时一律等分页结果（分页成功或保守估算成功）再把记录里的位置落成页号；
+    /// 还没算出可用页时保持「正在排版…」，绝不把「章」当成「页」显示。
     private func applyInitialPage() {
-        if parsedBook != nil {
-            // 此刻 `pages` 是「章」不是「页」，页数要等分页结果；先只标记待落定。
-            awaitingPageRestore = true
-            return
-        }
-        let index: Int
-        if recordPageNumber != nil || recordProgress > 0 {
-            index = ReaderPageLogic.restorePosition(
-                pageNumber: recordPageNumber, progress: recordProgress, pageCount: pages.count
-            )
-        } else {
-            // 还没有记录：沿用旧 key（0 基）里的页号。
-            index = LegacyRecordSeed.legacyPageIndex(bookID: book.id) ?? 0
-        }
-        adoptRestoredPage(index, pageCount: pages.count)
+        awaitingPageRestore = parsedBook != nil && contentUnavailableMessage == nil
     }
 
     /// 落定「按记录恢复」的位置：只刷新旧 key 与书库卡片，**不写阅读记录**。
@@ -674,11 +1334,14 @@ struct ReaderView: View {
 
     // MARK: 分页 / 内部链接
 
+    /// 分页签名：任何会改变行布局的输入都必须让缓存失效（含单/双页各自的实际版心）。
     private func paginationKey(metrics: ReaderPageMetrics, spread: Bool) -> String {
-        [
+        let width = spread ? spreadColumnWidth(metrics) : metrics.textWidth
+        let height = spread ? spreadColumnHeight(metrics) : metrics.textHeight
+        return [
             book.id.uuidString,
             spread ? "spread" : "single",
-            "\(Int(metrics.textWidth.rounded()))x\(Int(metrics.textHeight.rounded()))",
+            "\(Int(width.rounded()))x\(Int(height.rounded()))",
             "\(fontSize)", "\(lineMultiplier)", "\(characterSpacing)", "\(kerning)",
             customBold ? "bold" : "regular",
             customFontRaw, "fontRev\(fontRevisionStored)", customAlignmentRaw, "\(allowJustifyRaw)", "\(pageMargin)",
@@ -687,49 +1350,37 @@ struct ReaderView: View {
         ].joined(separator: "|")
     }
 
-    /// 按实际排版把章节切成页；失败 / iPad 双页时退回「一章一页」。
+    /// 双页每栏正文宽度：与 `spreadBody` 里的 `columnWidth` 完全相同（少一项都会裁字）。
+    /// 公式只在 `ReaderPageLayout.spreadPageLayout` 维护一份，分页 / 渲染 / 测试同源。
+    private func spreadColumnWidth(_ metrics: ReaderPageMetrics) -> CGFloat {
+        ReaderPageLayout.spreadPageLayout(pageWidth: metrics.pageSize.width,
+                                          pageMargin: pageMargin).columnWidth
+    }
+
+    /// 双页每栏正文高度：栏顶书名页眉之外的全部空间（与 `spreadBody` 同一口径）。
+    private func spreadColumnHeight(_ metrics: ReaderPageMetrics) -> CGFloat {
+        metrics.box.spreadColumnTextHeight(runningHeadHeight: spreadRunningHeadHeight)
+    }
+
+    /// 按实际排版把章节切成页；TextKit 给不出可用结果时改用保守估算切页。
+    /// 单页与双页都走真实分页：页面内禁止上下滚动，一整章一页必然丢字。
     private func repaginate(metrics: ReaderPageMetrics, spread: Bool) async {
         guard let parsedBook, !parsedBook.chapters.isEmpty else { return }
         let key = paginationKey(metrics: metrics, spread: spread)
         // 同一套排版参数只算一次：翻页会重建 singleBody，不能每页重排整本。
-        if key == lastPaginationKey, paginated != nil || spread { return }
-        guard !spread else {
-            lastPaginationKey = key
-            if paginated != nil { paginated = nil }
-            if awaitingPageRestore {
-                awaitingPageRestore = false
-                // 双页 / 一整章一页时 pages 就是章节数组，页锚点直接由 parsedBook 建。
-                let index = pageFromRecordLocator() ?? ReaderPageLogic.restorePosition(
-                    pageNumber: recordPageNumber, progress: recordProgress, pageCount: pages.count
-                )
-                adoptRestoredPage(index, pageCount: pages.count)
-            }
-            return
-        }
+        if key == lastPaginationKey, paginated != nil { return }
 
-        // 与 singleBody 完全一致的版心：直接取 ReaderPageMetrics。
-        let width = metrics.textWidth
-        guard width > 40 else {
-            finishInitialPageWithoutPagination()
-            return
-        }
+        let width = spread ? spreadColumnWidth(metrics) : metrics.textWidth
+        let fullHeight = spread ? spreadColumnHeight(metrics) : metrics.textHeight
+        // 版心还没量准（窗口过渡 / 旋转 / 键盘中间帧）就先别排：保留上一份页或
+        // 「正在排版…」，绝不拿几十 pt 的高度排出「一行一页」。
+        guard width >= 80, fullHeight >= 120 else { return }
 
-        let style = BookPaginator.Style(
-            fontSize: fontSize,
-            lineSpacing: fontSize * (lineMultiplier - 1),
-            tracking: characterSpacing,
-            kerning: kerning,
-            bold: theme.isBold || customBold,
-            fontFamily: customFontRaw,
-            justified: customAlignmentRaw == "justified" && allowJustifyRaw != 0
-        )
-
-        // TextKit 可能把末行分配给已接近填满的容器，给完整行片段留出余量。
-        let height = metrics.textHeight - ceil(BookPaginator.font(style).lineHeight + style.lineSpacing)
-        guard height > 80 else {
-            finishInitialPageWithoutPagination()
-            return
-        }
+        let style = readerStyle
+        // TextKit 可能把末行分配给已接近填满的容器：页底留两行余量。
+        let lineHeight = ceil(BookPaginator.font(style).lineHeight + style.lineSpacing)
+        let height = fullHeight - lineHeight * 2
+        guard height > 80 else { return }
 
         // 旧位置：优先「章节 + 章内比例」，换字号/换设备后不跳到别的地方。
         let oldChapter: Int?
@@ -738,22 +1389,37 @@ struct ReaderView: View {
             oldChapter = old.pages[pageIndex].chapterIndex
             oldFraction = Double(old.pages[pageIndex].pageInChapter)
                 / Double(max(old.pages[pageIndex].pagesInChapter, 1))
-        } else if let loaded = loadedPages, loaded.indices.contains(pageIndex) {
-            oldChapter = pageIndex
-            oldFraction = 0
         } else {
             oldChapter = nil
             oldFraction = 0
         }
 
+        isPaginating = true
+        defer { isPaginating = false }
+
         let book = parsedBook
-        let result = await Task.detached(priority: .userInitiated) {
+        let measured = await Task.detached(priority: .userInitiated) {
             BookPaginator.paginate(book: book, width: width, height: height, style: style)
         }.value
         guard !Task.isCancelled else { return }
-        guard !result.pages.isEmpty else {
-            finishInitialPageWithoutPagination()
-            return
+
+        // 分页真正失败（TextKit 没有给出可用页）时用保守估算切页：按当前字体的行高 /
+        // 页高算出每页最大行数，再按字符宽度估算每行字数，切成整页。每页都能被正文框
+        // 完整装下，只允许横向翻页。
+        let result: BookPaginator.Result
+        if measured.pages.isEmpty {
+            result = await Task.detached(priority: .userInitiated) {
+                BookPaginator.estimatedPaginate(book: book, width: width, height: height, style: style)
+            }.value
+            guard !Task.isCancelled else { return }
+            guard !result.pages.isEmpty else {
+                paginated = result
+                lastPaginationKey = key
+                awaitingPageRestore = false
+                return
+            }
+        } else {
+            result = measured
         }
         Logger(subsystem: "com.leo.bookself", category: "pag").info("FONTPAG size=\(style.fontSize) point=\(BookPaginator.font(style).pointSize) ls=\(style.lineSpacing) kern=\(style.kerning + style.tracking) w=\(Int(width)) h=\(Int(height))")
 
@@ -799,23 +1465,20 @@ struct ReaderView: View {
         paginated = result
         lastPaginationKey = key
         awaitingPageRestore = false
-        scrollTarget = nil
         adoptRestoredPage(newIndex, pageCount: result.pages.count)
-    }
-
-    private func finishInitialPageWithoutPagination() {
-        guard awaitingPageRestore else { return }
-        awaitingPageRestore = false
-        let index = pageFromRecordLocator() ?? ReaderPageLogic.restorePosition(
-            pageNumber: recordPageNumber, progress: recordProgress, pageCount: pages.count
-        )
-        adoptRestoredPage(index, pageCount: pages.count)
     }
 
     /// 当前页要渲染成链接的 Range（页内坐标）。
     private func linksForPage(_ index: Int) -> [ReaderPageLink] {
         if let paginated, paginated.pages.indices.contains(index) {
             return paginated.pages[index].links.compactMap { link in
+                if let footnote = link.footnoteText {
+                    let page = link.targetPage >= 0 ? link.targetPage : nil
+                    guard let url = Self.noteURL(footnote, targetPage: page,
+                                                 anchor: link.anchorOffsetInPage) else { return nil }
+                    return ReaderPageLink(range: link.range, url: url, isIcon: link.isIcon,
+                                          iconData: link.iconData)
+                }
                 guard let url = Self.internalURL(page: link.targetPage, anchor: link.anchorOffsetInPage) else {
                     return nil
                 }
@@ -826,11 +1489,36 @@ struct ReaderView: View {
         guard let parsedBook, parsedBook.chapters.indices.contains(index) else { return [] }
         let chapter = parsedBook.chapters[index]
         return chapter.links.compactMap { link in
+            if let footnote = link.footnoteText {
+                let targetChapter = link.targetChapter.flatMap {
+                    parsedBook.chapters.indices.contains($0) ? $0 : nil
+                }
+                let anchorOffset = targetChapter.flatMap { chapter in
+                    link.anchor.flatMap { parsedBook.chapters[chapter].anchors[$0] }
+                }
+                guard let url = Self.noteURL(footnote, targetPage: targetChapter,
+                                             anchor: anchorOffset) else { return nil }
+                return ReaderPageLink(range: link.range, url: url, isIcon: link.hasIcon,
+                                      iconData: link.iconData)
+            }
             guard let targetChapter = link.targetChapter,
                   parsedBook.chapters.indices.contains(targetChapter) else { return nil }
             let anchorOffset = link.anchor.flatMap { parsedBook.chapters[targetChapter].anchors[$0] }
             guard let url = Self.internalURL(page: targetChapter, anchor: anchorOffset) else { return nil }
             return ReaderPageLink(range: link.range, url: url)
+        }
+    }
+
+    /// 当前页的图片（含图注）。分页结果优先；未分页时页 = 章，按章内偏移直接给。
+    private func imagesForPage(_ index: Int) -> [ReaderPageImage] {
+        if let paginated, paginated.pages.indices.contains(index) {
+            return paginated.pages[index].images.map {
+                ReaderPageImage(offset: $0.offsetInPage, data: $0.data, alt: $0.alt, caption: $0.caption)
+            }
+        }
+        guard let parsedBook, parsedBook.chapters.indices.contains(index) else { return [] }
+        return parsedBook.chapters[index].images.map {
+            ReaderPageImage(offset: $0.offset, data: $0.data, alt: $0.alt, caption: $0.caption)
         }
     }
 
@@ -844,23 +1532,46 @@ struct ReaderView: View {
         return components.url
     }
 
+    /// 注释链接：正文随 URL 带到阅读页（上限 1200 字）；面板里「跳到注释」用目标页/锚点。
+    private static func noteURL(_ text: String, targetPage: Int?, anchor: Int?) -> URL? {
+        var components = URLComponents()
+        components.scheme = "bookself"
+        components.host = "note"
+        var items = [URLQueryItem(name: "text", value: String(text.prefix(1200)))]
+        if let targetPage { items.append(URLQueryItem(name: "page", value: "\(targetPage)")) }
+        if let anchor { items.append(URLQueryItem(name: "anchor", value: "\(anchor)")) }
+        components.queryItems = items
+        return components.url
+    }
+
     private func openInternalLink(_ url: URL) {
         guard url.scheme == "bookself",
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let rawPage = components.queryItems?.first(where: { $0.name == "page" })?.value,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        // 记下链接动作时刻：并行的手势里，页面级轻点随后会收到同一次点击。
+        lastLinkAction = Date()
+        // 注释（脚注 / 尾注）：只弹窗显示正文，不改变页码；面板里的「跳到注释」另行跳页。
+        if components.host == "note" {
+            if let text = components.queryItems?.first(where: { $0.name == "text" })?.value,
+               !text.isEmpty {
+                let page = components.queryItems?.first(where: { $0.name == "page" })?.value
+                    .flatMap(Int.init)
+                let anchor = components.queryItems?.first(where: { $0.name == "anchor" })?.value
+                    .flatMap(Int.init)
+                footnotePopup = ReaderFootnotePopup(text: text, targetPage: page, anchor: anchor)
+            }
+            return
+        }
+        guard let rawPage = components.queryItems?.first(where: { $0.name == "page" })?.value,
               let target = Int(rawPage) else { return }
-        let anchor = components.queryItems?.first(where: { $0.name == "anchor" })?.value.flatMap(Int.init)
         let clamped = min(max(target, 0), max(pages.count - 1, 0))
         // 单次目录 / 内部链接跳转不计入「快速翻页」批次，也清掉旧批次锚点。
         turnEvents.removeAll()
         jumpBackAnchor = nil
 
         if clamped == pageIndex {
-            if let anchor { scrollTarget = (pageIndex, anchor) }
             return
         }
         if jumpBackStack.last != pageIndex { jumpBackStack.append(pageIndex) }
-        scrollTarget = anchor.map { (clamped, $0) }
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -872,7 +1583,6 @@ struct ReaderView: View {
 
     private func jumpBack() {
         guard let previous = jumpBackStack.popLast() else { return }
-        scrollTarget = nil
         turnEvents.removeAll()
         jumpBackAnchor = nil
         var transaction = Transaction()
@@ -945,9 +1655,21 @@ struct ReaderView: View {
     /// 直接 save 失败后视图已被销毁，没有人能补这次写入——进度就静默丢了。
     private func queueRecordUpdate(_ mutate: @escaping (inout BookRecord) -> Void) {
         let route = RecordRouter.route(for: book)
-        if route.origin == .server, !route.usedLocalFallback {
-            ReaderSyncCoordinator.shared.enqueueReaderSave(book: book, mutate: mutate)
+        if route.isBlocked {
+            showToast("这本书属于另一台服务器，当前配置无法写入；请在设置里切回原服务器后再标记")
             return
+        }
+        if route.origin == .server, !route.usedLocalFallback {
+            if route.usesCurrentServer {
+                ReaderSyncCoordinator.shared.enqueueReaderSave(book: book, mutate: mutate)
+                return
+            }
+            // 归属其它 profile 的服务器书：用该 profile 自己的连接直接写回，
+            // 绝不交给按当前身份分区的同步队列（否则会被当成“不属于当前服务器”丢掉）。
+            if let name = route.serverName {
+                NSLog("Bookself: 阅读记录写回所属服务器「\(name)」")
+            }
+            // fall through to the direct backend save below
         }
 
         let title = book.title
@@ -965,7 +1687,7 @@ struct ReaderView: View {
                 try await route.backend.save(record)
             } catch {
                 NSLog("Bookself: 阅读记录写入失败（\(title)）：\(error.localizedDescription)")
-                showToast("阅读记录未能写入本机")
+                showToast(route.origin == .server ? "阅读记录未能写入服务器" : "阅读记录未能写入本机")
             }
         }
     }
@@ -997,19 +1719,43 @@ struct ReaderView: View {
         guard signature != lastAnnotationSignature else { return }
         lastAnnotationSignature = signature
         let annotations = LegacyRecordSeed.legacyAnnotations(bookID: book.id)
-        guard !annotations.highlights.isEmpty || !annotations.notes.isEmpty else { return }
+        // 本地已经删空也要继续：删除本身就是要推回记录的变更（旧实现提前
+        // return，导致「移除最后一条标注」永远同步不出去）。
+        let localHighlights = annotations.highlights
+        let localNotes = annotations.notes
+        let baselineHighlights = annotationBaselineHighlights
+        let baselineNotes = annotationBaselineNotes
         queueRecordUpdate { record in
-            record.highlights = Self.mergedByID(record.highlights, annotations.highlights,
-                                                newer: { $0.createdAt >= $1.createdAt })
-            record.notes = Self.mergedByID(record.notes, annotations.notes,
-                                           newer: { $0.updatedAt >= $1.updatedAt })
+            // 打开时存在、现在本地没有的 id = 用户删除；只删这些，
+            // 另一台设备新增、本次从未加载的 id 仍保留。
+            // 同时落墓碑：合并时另一台设备手里的旧副本不会把删除复活。
+            let removedHighlights = baselineHighlights.subtracting(Set(localHighlights.map(\.id)))
+            let removedNotes = baselineNotes.subtracting(Set(localNotes.map(\.id)))
+            let now = Date()
+            for item in record.highlights where removedHighlights.contains(item.id) {
+                record.addDeletion(id: item.id, kind: .highlight, at: max(now, item.createdAt))
+            }
+            for item in record.notes where removedNotes.contains(item.id) {
+                record.addDeletion(id: item.id, kind: .note, at: max(now, item.updatedAt))
+            }
+            record.highlights = Self.mergedByID(
+                record.highlights, localHighlights, removing: removedHighlights,
+                newer: { $0.createdAt >= $1.createdAt }
+            )
+            record.notes = Self.mergedByID(
+                record.notes, localNotes, removing: removedNotes,
+                newer: { $0.updatedAt >= $1.updatedAt }
+            )
         }
+        annotationBaselineHighlights = Set(localHighlights.map(\.id))
+        annotationBaselineNotes = Set(localNotes.map(\.id))
     }
 
     private static func mergedByID<T: Identifiable & Equatable>(
-        _ base: [T], _ addition: [T], newer: (T, T) -> Bool
+        _ base: [T], _ addition: [T], removing removedIDs: Set<UUID> = [],
+        newer: (T, T) -> Bool
     ) -> [T] where T.ID == UUID {
-        var result = base
+        var result = base.filter { !removedIDs.contains($0.id) }
         for item in addition {
             if let index = result.firstIndex(where: { $0.id == item.id }) {
                 if newer(item, result[index]) { result[index] = item }
@@ -1025,8 +1771,9 @@ struct ReaderView: View {
     }
 
     private func toggleBookmark() {
+        var removedBookmark: BookBookmark?
         if let index = bookmarks.firstIndex(where: { bookmarkPageIndex($0) == pageIndex }) {
-            bookmarks.remove(at: index)
+            removedBookmark = bookmarks.remove(at: index)
             showToast("已移除书签")
         } else {
             let bookmark = BookBookmark(
@@ -1038,7 +1785,7 @@ struct ReaderView: View {
             showToast("已添加书签")
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        saveBookmarksToRecord()
+        saveBookmarksToRecord(removed: removedBookmark)
     }
 
     private func showToast(_ text: String) {
@@ -1055,10 +1802,14 @@ struct ReaderView: View {
 
     /// 书签走同一套 router：本机书 → `Documents/Records/<id>.json`，服务器书 → sidecar。
     /// 服务器书即使已「下载到本机」也仍然写服务器（多设备共享）。
-    private func saveBookmarksToRecord() {
+    private func saveBookmarksToRecord(removed: BookBookmark? = nil) {
         let snapshot = bookmarks
         queueRecordUpdate { record in
             record.bookmarks = snapshot
+            if let removed {
+                // 墓碑保证「并集合并」不会从另一台设备的旧副本里把已删书签捞回来。
+                record.addDeletion(id: removed.id, kind: .bookmark, at: max(Date(), removed.createdAt))
+            }
         }
     }
 
@@ -1132,7 +1883,9 @@ struct ReaderView: View {
                 },
                 onContents: {
                     closeReaderMenu()
-                    showToast("目录：等待真实 EPUB 章节")
+                    // 每次打开目录都从「章节」开始（分段切换只影响本次面板）。
+                    contentsTabs.select(.chapters)
+                    showContents = true
                 },
                 onSearch: {
                     closeReaderMenu()
@@ -1167,16 +1920,16 @@ struct ReaderView: View {
     /// identity from rest through the whole turn, so the UITextView inside it
     /// is never rebuilt mid-gesture.
     @ViewBuilder
-    private func pageDeck(size: CGSize, spread: Bool) -> some View {
+    private func pageDeck(size: CGSize, spread: Bool, metrics: ReaderPageMetrics) -> some View {
         ZStack {
             if isTurning {
-                pageLayer(index: turnToIndex, size: size, spread: spread)
+                pageLayer(index: turnToIndex, size: size, spread: spread, metrics: metrics)
                     .opacity(pageTurn == .fade ? Double(fadeProgress) : 1)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
 
-            pageCard(size: size, spread: spread)
+            pageCard(size: size, spread: spread, metrics: metrics)
         }
         .frame(width: size.width, height: size.height)
         .allowsHitTesting(!isSettling)
@@ -1188,7 +1941,7 @@ struct ReaderView: View {
     /// exposed, plus a shadow thrown to that side. Every value is a no-op at
     /// rest (radius 0, shadow 0, offset 0), which is what keeps the view
     /// identity stable across turn boundaries.
-    private func pageCard(size: CGSize, spread: Bool) -> some View {
+    private func pageCard(size: CGSize, spread: Bool, metrics: ReaderPageMetrics) -> some View {
         let radius = cardCornerRadius
         let leading: CGFloat = cardTranslation > 0 ? radius : 0
         let trailing: CGFloat = cardTranslation < 0 ? radius : 0
@@ -1200,7 +1953,7 @@ struct ReaderView: View {
             style: .continuous
         )
 
-        return pageLayer(index: deckCardIndex, size: size, spread: spread)
+        return pageLayer(index: deckCardIndex, size: size, spread: spread, metrics: metrics)
             // No `.clipShape` / `.clipped()` on the page: SelectableReaderText
             // draws its selection menu in a SwiftUI overlay that must be free
             // to extend past the text block (a page-level clip cuts it off).
@@ -1320,11 +2073,10 @@ struct ReaderView: View {
     // MARK: Pages
 
     @ViewBuilder
-    private func pageLayer(index: Int, size: CGSize, spread: Bool) -> some View {
-        let metrics = ReaderPageMetrics.phone(size: size, pageMargin: pageMargin)
+    private func pageLayer(index: Int, size: CGSize, spread: Bool, metrics: ReaderPageMetrics) -> some View {
         Group {
             if spread {
-                spreadBody(index: index, size: size)
+                spreadBody(index: index, size: size, metrics: metrics)
             } else {
                 singleBody(index: index, metrics: metrics)
             }
@@ -1336,84 +2088,54 @@ struct ReaderView: View {
     private func singleBody(index: Int, metrics: ReaderPageMetrics) -> some View {
         pageText(index: index,
                  contentHeight: metrics.textHeight,
-                 contentWidth: metrics.textWidth,
-                 allowsScrolling: ReaderPageLogic.needsInternalScrolling(spread: false, paginated: hasPagination))
+                 contentWidth: metrics.textWidth)
             .frame(width: metrics.textWidth, height: metrics.textHeight)
             .padding(.top, metrics.topInset)
             .frame(width: metrics.pageSize.width, height: metrics.pageSize.height, alignment: .top)
-
     }
 
-    private func spreadBody(index: Int, size: CGSize) -> some View {
+    private func spreadBody(index: Int, size: CGSize, metrics: ReaderPageMetrics) -> some View {
         // 双页永远以「偶数页」为左页。单页阅读留下的奇数页号（例如第 4 页）
         // 落在跨页里时，旧算法会把同一页画在左右两栏。
         let safeIndex = min(max(index, 0), max(pages.count - 1, 0))
         let left = safeIndex - safeIndex % 2
         let right = min(left + 1, pages.count - 1)
-        let gutter: CGFloat = 56
-        let outerInset = 28 + size.width * pageMargin
-        let columnWidth = max((size.width - 2 * outerInset - gutter) / 2, 1)
+        let gutter = ReaderPageLayout.spreadGutter
+        // 栏宽 / 外边距 / 栏高与分页用的是同一对函数：任何一项不同，「刚好 N 行」就会变 N+1 行。
+        let spreadLayout = ReaderPageLayout.spreadPageLayout(pageWidth: size.width,
+                                                             pageMargin: pageMargin)
+        let outerInset = spreadLayout.outerInset
+        let columnWidth = spreadLayout.columnWidth
+        let columnTextHeight = spreadColumnHeight(metrics)
 
         return VStack(spacing: 0) {
             HStack(alignment: .top, spacing: gutter) {
-                spreadPage(index: left, runningHead: book.title, width: columnWidth)
+                spreadPage(index: left, runningHead: book.title, width: columnWidth,
+                           textHeight: columnTextHeight)
                 if right == left {
                     // 总页数是奇数时最后一跨只有一页：右栏留白，绝不把同一页画两遍。
-                    Color.clear.frame(width: columnWidth)
+                    Color.clear.frame(width: columnWidth, height: columnTextHeight)
                 } else {
                     // 右栏页眉不能写死：原来固定显示「第一章」，读到任何一章的右页都是错的。
-                    spreadPage(index: right, runningHead: book.title, width: columnWidth)
+                    spreadPage(index: right, runningHead: book.title, width: columnWidth,
+                               textHeight: columnTextHeight)
                 }
             }
             .padding(.horizontal, outerInset)
-            .padding(.top, 44)
+            // 与页眉带（0…48）对齐：原来 44，标题顶部 4pt 被关闭/书签圆钮盖住。
+            .padding(.top, metrics.topInset)
 
-            HStack(spacing: 12) {
-                Spacer()
-                ZStack {
-                    progressBar
-                        .frame(width: 160, height: 3)
-                }
-                .frame(width: 160, height: 26)
-                .overlay(alignment: .top) {
-                    // 双页没有页码文本：拖动时浮出「第 N 章」提示，overlay 不占布局，
-                    // 不会压缩正文高度，也不会动进度条坐标。
-                    if let hint = spreadScrubHint {
-                        Text(hint)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .frame(maxWidth: 160)
-                            .clipped()
-                            .offset(y: -24)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .contentShape(Rectangle())
-                .gesture(scrubGesture(trackWidth: 160), including: chromeVisible ? .all : .none)
-                .allowsHitTesting(chromeVisible)
-                .accessibilityElement()
-                .accessibilityLabel("阅读进度")
-                .accessibilityValue(pageLabelText)
-                .accessibilityHidden(!chromeVisible)
-                .accessibilityAdjustableAction { direction in
-                    adjustPageForVoiceOver(direction)
-                }
-                Spacer()
-            }
-            .padding(.top, 18)
-            .padding(.bottom, 26)
-            .offset(y: ReaderFooterLayout.spreadInfoOffset)
-            .opacity(bottomInfoOpacity)
-            .animation(.easeOut(duration: 0.16), value: isTurning)
+            Spacer(minLength: 0)
         }
         .frame(width: size.width, height: size.height)
     }
 
-    private func spreadPage(index: Int, runningHead: String, width: CGFloat) -> some View {
+    /// 双页页眉行高（11pt 行高 + 20 间距），栏内正文高度靠它换算。
+    private var spreadRunningHeadHeight: CGFloat {
+        ceil(UIFont.systemFont(ofSize: 11).lineHeight) + 20
+    }
+
+    private func spreadPage(index: Int, runningHead: String, width: CGFloat, textHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(runningHead)
                 .font(.system(size: 11))
@@ -1421,19 +2143,17 @@ struct ReaderView: View {
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, 20)
-            // 正文高度必须精确到「这一栏剩余空间减去页脚留白」：UITextView 会按
-            // 整段文字的高度自己排下去，不约束就会画到下面的进度条上。
-            GeometryReader { proxy in
-                pageText(index: index,
-                         contentHeight: max(0, proxy.size.height - 70),
-                         contentWidth: width,
-                         allowsScrolling: ReaderPageLogic.needsInternalScrolling(spread: true, paginated: hasPagination))
-            }
+            // 正文高度必须精确到「这一栏剩余空间」：UITextView 会按整段文字的高度
+            // 自己排下去，不约束就会画到下面的进度条上；多扣反而白扔正文（原来多扣 70）。
+            pageText(index: index,
+                     contentHeight: max(0, textHeight),
+                     contentWidth: width)
+                .frame(width: width, height: max(0, textHeight), alignment: .topLeading)
         }
         .frame(width: width, alignment: .leading)
     }
 
-    private func pageText(index: Int, contentHeight: CGFloat = .infinity, contentWidth: CGFloat = .infinity, allowsScrolling: Bool = false) -> some View {
+    private func pageText(index: Int, contentHeight: CGFloat = .infinity, contentWidth: CGFloat = .infinity) -> some View {
         SelectableReaderText(
             text: pages.indices.contains(index) ? pages[index] : "",
             pageIndex: index,
@@ -1469,9 +2189,8 @@ struct ReaderView: View {
                 if !active { syncAnnotationsIfNeeded() }
             },
             links: linksForPage(index),
-            onOpenLink: { url in openInternalLink(url) },
-            scrollTargetOffset: scrollTarget?.page == index ? scrollTarget?.offset : nil,
-            allowsScrolling: allowsScrolling
+            images: imagesForPage(index),
+            onOpenLink: { url in openInternalLink(url) }
         )
     }
 
@@ -1481,9 +2200,11 @@ struct ReaderView: View {
         VStack {
             HStack(spacing: 12) {
                 readerCircle("xmark") { dismiss() }
+                    .accessibilityLabel("关闭阅读页")
                 if !jumpBackStack.isEmpty {
                     // 内部链接跳转后的来路入口（Readest 的 JumpReturn 同思路）。
                     readerCircle("arrow.uturn.backward") { jumpBack() }
+                        .accessibilityLabel("回到链接跳转前的位置")
                 }
                 Spacer()
                 VStack(spacing: 2) {
@@ -1497,6 +2218,7 @@ struct ReaderView: View {
                              tint: isCurrentPageBookmarked ? .red : .primary) {
                     toggleBookmark()
                 }
+                .accessibilityLabel(isCurrentPageBookmarked ? "移除本页书签" : "添加本页书签")
             }
             .padding(.horizontal, 18)
             .padding(.top, 4)
@@ -1505,20 +2227,73 @@ struct ReaderView: View {
         }
     }
 
-    private func footer(spread: Bool, availableWidth: CGFloat) -> some View {
-        let sideClearance = ReaderFooterLayout.sideInset + ReaderFooterLayout.buttonSize + 12
-        let trackWidth = min(210, max(1, availableWidth - 2 * sideClearance))
-        return ZStack {
-            if !spread {
-                singlePageFooter(trackWidth: trackWidth)
-                    .offset(y: ReaderFooterLayout.infoOffset)
+    /// 页脚：进度条 / 页码 / 底部按钮全部按 `box` 的绝对矩形落位。
+    ///
+    /// 旧实现是 `VStack(spacing: 6)` + `offset(y: 10)`（双页再 `offset(y: 20)`）：
+    /// 页码被整体下推越出 44pt 按钮带，双页进度条落到按钮带中心以下 20pt，
+    /// 而 30pt 拖动命中层以 3pt 轨道为轴上下各探出 13.5pt、能压到正文最后一行。
+    /// 现在轨道 / 页码 / 命中区 / 按钮带各由 `Box` 的矩形决定，和正文区 `textRect`
+    /// 同源计算，互相不重叠（`Box.violations` 与纯逻辑测试逐项断言）。
+    private func footer(spread: Bool, box: ReaderPageLayout.Box) -> some View {
+        ZStack(alignment: .topLeading) {
+            // 进度条视觉（3pt 轨道）。
+            progressBar
+                .frame(width: box.trackRect.width, height: box.trackRect.height)
+                .position(x: box.trackRect.midX, y: box.trackRect.midY)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
+            // 命中区是独立的 30pt 透明层：以轨道为中轴，但底部被夹在正文区之下
+            // (`scrubHitRect`)，不再像 overlay 那样向上探进最后一行字。
+            if chromeVisible {
+                Color.clear
+                    .frame(width: box.scrubHitRect.width, height: box.scrubHitRect.height)
+                    .contentShape(Rectangle())
+                    .position(x: box.scrubHitRect.midX, y: box.scrubHitRect.midY)
+                    .gesture(scrubGesture(trackWidth: box.trackRect.width))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("阅读进度")
+                    .accessibilityValue(footerPageLabelText(spread: spread))
+                    .accessibilityAdjustableAction { direction in
+                        adjustPageForVoiceOver(direction)
+                    }
             }
+
+            // 页码：竖屏与双页共用竖屏的同一个 `labelRect`（轨道正下方、按钮带内），
+            // 双页不再隐藏。双页文案取跨页左页，两页可见时显示 `147–148 / 340`；
+            // 竖屏分支仍然逐字使用 `pageLabelText`，视觉零回归。
+            Text(footerPageLabelText(spread: spread))
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .foregroundStyle(theme.text(colorScheme).opacity(0.45))
+                .frame(width: box.labelRect.width, height: box.labelRect.height)
+                .clipped()
+                .allowsHitTesting(false)
+                .position(x: box.labelRect.midX, y: box.labelRect.midY)
+                .accessibilityHidden(!chromeVisible)
+
+            // 双页拖动时在进度条上方浮出章节提示（不占布局）。
+            if spread, let hint = spreadScrubHint {
+                Text(hint)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .fixedSize()
+                    .position(x: box.trackRect.midX, y: max(box.trackRect.minY - 12, 0))
+                    .allowsHitTesting(false)
+            }
+
+            // 底部两个圆钮落在按钮带内（`footerBand`），点击区域与视觉一致。
             footerButtons
+                .frame(width: box.footerBand.width, height: box.footerBand.height)
+                .position(x: box.footerBand.midX, y: box.footerBand.midY)
         }
-        .frame(height: ReaderFooterLayout.buttonSize)
-        .padding(.horizontal, ReaderFooterLayout.sideInset)
-        .padding(.bottom, ReaderFooterLayout.buttonBottomInset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .frame(width: box.pageSize.width, height: box.pageSize.height, alignment: .topLeading)
     }
 
     private var footerButtons: some View {
@@ -1536,40 +2311,6 @@ struct ReaderView: View {
                 .accessibilityLabel("更多")
                 .transition(.opacity)
             }
-        }
-    }
-
-    private func singlePageFooter(trackWidth: CGFloat) -> some View {
-        VStack(spacing: 6) {
-            progressBar
-                .frame(width: trackWidth, height: 3)
-                .overlay {
-                    if chromeVisible {
-                        Color.clear
-                            .frame(width: trackWidth, height: 30)
-                            .contentShape(Rectangle())
-                            .gesture(scrubGesture(trackWidth: trackWidth))
-                            .accessibilityHidden(true)
-                    }
-                }
-                .allowsHitTesting(chromeVisible)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("阅读进度")
-                .accessibilityValue(pageLabelText)
-                .accessibilityHidden(!chromeVisible)
-                .accessibilityAdjustableAction { direction in
-                    adjustPageForVoiceOver(direction)
-                }
-            Text(pageLabelText)
-                .font(.system(size: 12))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .foregroundStyle(theme.text(colorScheme).opacity(0.45))
-                .frame(width: trackWidth)
-                .clipped()
-                .allowsHitTesting(false)
-                .accessibilityHidden(!chromeVisible)
         }
     }
 
@@ -1600,6 +2341,20 @@ struct ReaderView: View {
         scrubFraction ?? progressFraction
     }
 
+    /// 页脚页码文案：竖屏保持原来的 `pageLabelText`（逐像素不回归）；
+    /// 双页取跨页左页，两页可见时显示 `147–148 / 340`。拖动预览时按落点所在
+    /// 跨页取左页，口径与松手后 `spreadBody` 的「偶数下标为左页」一致。
+    private func footerPageLabelText(spread: Bool) -> String {
+        guard spread else { return pageLabelText }
+        let anchor: Int
+        if let fraction = scrubFraction {
+            anchor = ReaderPageLogic.scrubTargetIndex(fraction: fraction, pageCount: pages.count)
+        } else {
+            anchor = pageIndex
+        }
+        return ReaderPageLogic.spreadFooterLabel(pageIndex: anchor, pageCount: pages.count)
+    }
+
     /// 拖动预览时页脚先显示目标页号；松手才真正翻页。
     private var pageLabelText: String {
         if let fraction = scrubFraction {
@@ -1627,7 +2382,7 @@ struct ReaderView: View {
         )
     }
 
-    /// 双页页脚没有页码文本，拖动时在进度条上方浮出章节提示（不占布局）。
+    /// 双页拖动时在进度条上方浮出章节提示（页脚页码已显示预览跨页，不再重复页码）。
     private var spreadScrubHint: String? {
         guard let fraction = scrubFraction else { return nil }
         let target = ReaderPageLogic.scrubTargetIndex(fraction: fraction, pageCount: pages.count)
@@ -1676,6 +2431,9 @@ struct ReaderView: View {
 
     private func handleTap(_ location: CGPoint, size: CGSize) {
         guard !isTurning, !isSettling else { return }
+        // 刚刚发生过内链点击（脚注 / 章节跳转）：这次轻点是同一次触摸的并行手势，
+        // 不能再翻页或切工具栏，否则注释弹出的同时页码也被带走。
+        if ReaderLinkRouter.shouldSuppressPageTap(lastLinkAction: lastLinkAction) { return }
         // 选区菜单在场时，落在页面上的轻点先交给菜单的「外点收起」，
         // 不再顺带翻页/切换工具栏（否则点菜单边缘会把页翻走或让工具栏闪现）。
         guard !textInteractionActive else { return }
@@ -1738,7 +2496,6 @@ struct ReaderView: View {
         turnEvents.removeAll()
         let target = resolveAnchorPage(anchor)
         guard target != pageIndex else { return }
-        scrollTarget = nil
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -1810,6 +2567,8 @@ struct ReaderView: View {
 
     private func handleDragChanged(_ value: DragGesture.Value, size: CGSize, spread: Bool) {
         guard !isSettling else { return }
+        // 直接切页模式不跟手：不显示卡片位移，松手时一次落定。
+        if pageTurn == .direct { return }
         guard !textInteractionActive else {
             dragLockedOut = true
             return
@@ -1850,6 +2609,25 @@ struct ReaderView: View {
         let wasDragging = isDraggingPage
         isDraggingPage = false
         dragLockedOut = false
+
+        // 直接切页：不经过跟手卡片，按位移/轻扫速度一次判定、一次落定。
+        if pageTurn == .direct {
+            guard !textInteractionActive, !isSettling else { return }
+            let width = max(size.width, 1)
+            let dx = value.translation.width
+            let dy = value.translation.height
+            guard abs(dx) > abs(dy) * 1.2 else { return }
+            let forward = dx < 0
+            let travel = abs(dx)
+            let predicted = value.predictedEndTranslation.width
+            let predictedAgrees = (predicted < 0) == forward
+            let commit = travel >= width / 4
+                || (predictedAgrees && abs(predicted) >= width * 0.45 && travel > 8)
+            guard commit else { return }
+            turn(forward: forward, spread: spread, width: width)
+            return
+        }
+
         guard !textInteractionActive, wasDragging, !isSettling, isTurning else { return }
 
         let width = max(size.width, 1)
@@ -1941,6 +2719,11 @@ struct ReaderView: View {
     private func turn(forward: Bool, spread: Bool, width: CGFloat) {
         guard !isTurning, !isSettling else { return }
         guard beginTurn(forward: forward, spread: spread) else { return }
+        // 直接切页：不挂目标页、不跑动画，一帧内提交新页号。
+        if pageTurn == .direct {
+            finishTurn()
+            return
+        }
         isSettling = true
         pendingTurnCommit = true
         let duration = turnDuration
@@ -2115,7 +2898,7 @@ private enum ReaderRecordQueue {
 }
 
 enum PageTurnMode: String, CaseIterable, Identifiable {
-    case slide, fade
+    case slide, fade, direct
 
     var id: String { rawValue }
 
@@ -2123,6 +2906,7 @@ enum PageTurnMode: String, CaseIterable, Identifiable {
         switch self {
         case .slide: return "卡片滑动（轻扫）"
         case .fade: return "快速淡化（渐变）"
+        case .direct: return "直接切页（无动画）"
         }
     }
 
@@ -2130,6 +2914,7 @@ enum PageTurnMode: String, CaseIterable, Identifiable {
         switch self {
         case .slide: return "轻扫"
         case .fade: return "渐变"
+        case .direct: return "切页"
         }
     }
 
@@ -2137,6 +2922,7 @@ enum PageTurnMode: String, CaseIterable, Identifiable {
         switch self {
         case .slide: return "rectangle.on.rectangle"
         case .fade: return "circle.lefthalf.filled"
+        case .direct: return "arrow.left.and.right"
         }
     }
 }

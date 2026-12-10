@@ -9,8 +9,15 @@ enum AppTab: String, CaseIterable, Hashable {
 /// The project intentionally has no Book Store and no Audiobooks.
 struct RootView: View {
     @AppStorage("bookself.selectedTab") private var storedTab: String = AppTab.home.rawValue
-    @State private var selection: AppTab = .home
+    /// 上次停留的 Tab 在 `init` 里就读回来：以前写死 `.home`、等到 `onAppear` 才回填，
+    /// 首帧已经画了首页，用户会看到「先闪首页，再跳到上次的 Tab」。
+    @State private var selection: AppTab
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    init() {
+        let stored = UserDefaults.standard.string(forKey: "bookself.selectedTab")
+        _selection = State(initialValue: AppTab(rawValue: stored ?? "") ?? .home)
+    }
 
     var body: some View {
         TabView(selection: $selection) {
@@ -26,9 +33,6 @@ struct RootView: View {
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(AppTab.settings)
-        }
-        .onAppear {
-            selection = AppTab(rawValue: storedTab) ?? .home
         }
         .onChange(of: selection) { _, newValue in
             storedTab = newValue.rawValue

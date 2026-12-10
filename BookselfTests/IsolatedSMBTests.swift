@@ -114,3 +114,54 @@ final class IsolatedSMBTests: XCTestCase {
         try? await client.removeFile(ownPath)
     }
 }
+
+/// P1-1：`writeAtomically` 失败分支的决策表（纯逻辑，不需要 SMB fixture）。
+///
+/// 不变量：只有确认读到旧内容才允许删目标；读超时禁止继续写；删旧/二次改名失败必须写回。
+final class AtomicWritePolicyTests: XCTestCase {
+    private let previous = Data("{\"reading\":1}".utf8)
+
+    // previous nil：服务器明确 notFound（首次写），rename 失败不得删目标。
+    func testMissingPreviousIsNotTreatedAsRestorable() {
+        XCTAssertFalse(AtomicWritePolicy.shouldAbortBeforeWrite(.missing))
+        XCTAssertEqual(AtomicWritePolicy.fallback(for: .missing, moveFailed: false), .complete)
+        XCTAssertEqual(AtomicWritePolicy.fallback(for: .missing, moveFailed: true), .abortKeepingTarget)
+        XCTAssertEqual(AtomicWritePolicy.recovery(after: .deleteTarget, prior: .missing), .keepTarget)
+        XCTAssertEqual(AtomicWritePolicy.recovery(after: .retryMove, prior: .missing), .keepTarget)
+    }
+
+    // 读超时：无法确认旧内容 → 写之前就中止，且任何分支都不删目标。
+    func testReadTimeoutAbortsAndNeverDeletesTarget() {
+        XCTAssertTrue(AtomicWritePolicy.shouldAbortBeforeWrite(.failed))
+        XCTAssertEqual(AtomicWritePolicy.fallback(for: .failed, moveFailed: true), .abortKeepingTarget)
+        XCTAssertEqual(AtomicWritePolicy.recovery(after: .deleteTarget, prior: .failed), .keepTarget)
+        XCTAssertEqual(AtomicWritePolicy.recovery(after: .retryMove, prior: .failed), .keepTarget)
+    }
+
+    // move 成功：没有回滚动作。
+    func testSuccessfulMoveNeedsNoFallback() {
+        XCTAssertFalse(AtomicWritePolicy.shouldAbortBeforeWrite(.content(previous)))
+        XCTAssertEqual(AtomicWritePolicy.fallback(for: .content(previous), moveFailed: false), .complete)
+    }
+
+    // move 失败：确认过旧内容才允许「删旧再改名」。
+    func testFailedMoveWithConfirmedPreviousAllowsDeleteThenRetry() {
+        XCTAssertEqual(AtomicWritePolicy.fallback(for: .content(previous), moveFailed: true), .deleteTargetThenRetry)
+    }
+
+    // 删旧失败：必须能写回旧内容（服务器可能已删掉目标）。
+    func testDeleteTargetFailureRestoresPreviousContent() {
+        XCTAssertEqual(
+            AtomicWritePolicy.recovery(after: .deleteTarget, prior: .content(previous)),
+            .restore(previous)
+        )
+    }
+
+    // 删旧成功但二次 rename 失败：必须写回旧内容，否则主记录消失。
+    func testRetryMoveFailureRestoresPreviousContent() {
+        XCTAssertEqual(
+            AtomicWritePolicy.recovery(after: .retryMove, prior: .content(previous)),
+            .restore(previous)
+        )
+    }
+}

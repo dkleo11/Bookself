@@ -5,6 +5,8 @@ import SwiftUI
 /// Metrics come from docs/APPLE_BOOKS_UI.md (iPhone 402×874pt, iPad 1210×834pt).
 struct HomeView: View {
     @EnvironmentObject private var library: LibraryStore
+    /// 头部要显示当前激活服务器的名字，切换服务器后立刻刷新（与 Android 一致）。
+    @ObservedObject private var server = ServerSettingsStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var readingPlan = ReadingPlan.shared
@@ -13,6 +15,9 @@ struct HomeView: View {
 
     private var contentPadding: CGFloat { BooksTheme.Metric.padding(sizeClass) }
     private var isWide: Bool { sizeClass == .regular }
+
+    /// 首页分区只跟随当前激活服务器的 home.json（本机书单独一个分区）。
+    private var sections: HomeShelfSections { library.homeSections }
 
     /// 249×80 on iPhone, ~280×84 on iPad.
     private var continueCardSize: CGSize {
@@ -25,23 +30,30 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 32) {
                     header
 
-                    if library.accessibleBooks.isEmpty {
-                        HomeEmptyShelf(failureMessage: remoteFailureMessage)
+                    if sections.isEmpty {
+                        emptyShelf
                             .padding(.top, 72)
                     } else {
-                        if !library.continueReading.isEmpty {
+                        if !sections.continueReading.isEmpty {
                             section(title: "继续阅读") {
                                 continueShelf
                             }
                         }
-                        if !library.wantToRead.isEmpty {
+                        if !sections.wantToRead.isEmpty {
                             section(title: "待读") {
-                                coverShelf(library.wantToRead)
+                                coverShelf(sections.wantToRead)
                             }
                         }
-                        if !library.finished.isEmpty {
+                        if !sections.finished.isEmpty {
                             section(title: "已读完") {
-                                coverShelf(library.finished)
+                                coverShelf(sections.finished)
+                            }
+                        }
+                        // 本机导入的书单独一个分区：不随激活服务器变化，
+                        // 也不混进服务器三分区（与 Android 首页一致）。
+                        if !sections.local.isEmpty {
+                            section(title: "本机") {
+                                coverShelf(sections.local)
                             }
                         }
                     }
@@ -72,22 +84,29 @@ struct HomeView: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 16) {
-            Text("首页")
-                .font(BooksTheme.largeTitle)
-            Spacer(minLength: 8)
-            Button {
-                showReadingPlanDetail = true
-            } label: {
-                HomeGoalRing(minutes: readingPlan.todayMinutes,
-                             goal: readingPlan.dailyGoalMinutes)
-                    // 环本身 34pt；包一层 44pt 让点击区达到 HIG 最小尺寸。
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 16) {
+                Text("首页")
+                    .font(BooksTheme.largeTitle)
+                Spacer(minLength: 8)
+                Button {
+                    showReadingPlanDetail = true
+                } label: {
+                    HomeGoalRing(minutes: readingPlan.todayMinutes,
+                                 goal: readingPlan.dailyGoalMinutes)
+                        // 环本身 34pt；包一层 44pt 让点击区达到 HIG 最小尺寸。
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("阅读计划：今日已读 \(readingPlan.todayMinutes) 分钟，每日目标 \(readingPlan.dailyGoalMinutes) 分钟")
+                .accessibilityHint("显示今日阅读进度")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("阅读计划：今日已读 \(readingPlan.todayMinutes) 分钟，每日目标 \(readingPlan.dailyGoalMinutes) 分钟")
-            .accessibilityHint("显示今日阅读进度")
+            // 首页内容跟随当前激活服务器，明确显示这一台的名字（书库页的「来源」
+            // 只是列表筛选，不影响这里）。
+            Text(server.settings.isConfigured ? "服务器：\(server.settings.displayName)" : "本机图书")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
         }
         .padding(.horizontal, contentPadding)
     }
@@ -108,7 +127,7 @@ struct HomeView: View {
     private var continueShelf: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 16) {
-                ForEach(library.continueReading) { book in
+                ForEach(sections.continueReading) { book in
                     NavigationLink(value: book) {
                         HomeContinueCard(book: book, size: continueCardSize)
                     }
@@ -135,11 +154,45 @@ struct HomeView: View {
         }
     }
 
-    /// 书库为空 + 服务器载入失败时，空态必须说清原因（否则像是书被人清空了）。
-    private var remoteFailureMessage: String? {
-        guard library.accessibleBooks.isEmpty else { return nil }
+    // MARK: Empty / loading state
+
+    /// 只有服务器确实返回了空目录、且首页记录与本地回退都没有内容时，才显示
+    /// 「书库还没有图书」；加载中 / 离线 / 读记录时不能假装书被清空了。
+    private var emptyShelf: some View {
+        HomeEmptyShelf(
+            title: emptyTitle,
+            message: emptyMessage,
+            extraMessage: isFailure ? "到「设置」检查服务器与图书文件夹，然后重试。" : nil,
+            isFailure: isFailure,
+            // 失败空态必须能就地重试：只给一句「去设置里检查」，改完还得回书库找菜单。
+            onRetry: isFailure ? { Task { await library.refreshRemoteLibrary() } } : nil
+        )
+    }
+
+    private var isFailure: Bool {
+        if case .failed = library.remoteState { return true }
+        return false
+    }
+
+    private var emptyTitle: String {
+        if !library.homeIndexReady { return "正在载入首页记录…" }
+        if isFailure { return "无法载入服务器书库" }
+        if waitingForServerListing { return "正在载入服务器书库…" }
+        return "书库还没有图书"
+    }
+
+    private var emptyMessage: String? {
+        if !library.homeIndexReady { return "正在读取这台服务器的首页记录，请稍候。" }
         if case .failed(let message) = library.remoteState { return message }
-        return nil
+        if waitingForServerListing { return "正在从服务器读取图书列表，请稍候。" }
+        return "在「书库」中导入 EPUB 或 PDF，开始你的阅读。"
+    }
+
+    /// 服务器还没返回目录（首次刷新 / 正在刷新）时算「载入中」。
+    private var waitingForServerListing: Bool {
+        guard server.settings.isConfigured else { return false }
+        if case .loaded = library.remoteState { return false }
+        return true
     }
 }
 
@@ -152,36 +205,28 @@ private struct HomeContinueCard: View {
     let size: CGSize
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            HStack(spacing: 12) {
-                BookCover(book: book)
-                    .frame(width: 37, height: 56)
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+        HStack(spacing: 12) {
+            BookCover(book: book)
+                .frame(width: 37, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(book.title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.85)
-                        .multilineTextAlignment(.leading)
-                    Text(book.author.isEmpty ? "未知作者" : book.author)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text("图书 · \(book.progressText)")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .padding(.trailing, 18)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(book.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.85)
+                    .multilineTextAlignment(.leading)
+                Text(book.author.isEmpty ? "未知作者" : book.author)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text("图书 · \(book.progressText)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-
-            Image(systemName: "ellipsis")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.top, 2)
-                .padding(.trailing, 2)
+            .padding(.trailing, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -462,29 +507,42 @@ private struct HomeGoalRing: View {
 // MARK: - Empty state
 
 private struct HomeEmptyShelf: View {
-    var failureMessage: String? = nil
+    var title: String
+    var message: String? = nil
+    var extraMessage: String? = nil
+    var isFailure: Bool = false
+    /// 服务器载入失败时的就地重试入口（nil 时不显示按钮）。
+    var onRetry: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 12) {
-            Image(systemName: failureMessage == nil ? "books.vertical" : "exclamationmark.triangle")
+            Image(systemName: isFailure ? "exclamationmark.triangle" : "books.vertical")
                 .font(.system(size: 46, weight: .light))
                 .foregroundStyle(.tertiary)
-            Text(failureMessage == nil ? "书库还没有图书" : "无法载入服务器书库")
+            Text(title)
                 .font(BooksTheme.sectionTitle)
-            if let failureMessage {
-                Text(failureMessage)
+            if let message {
+                Text(message)
                     .font(.system(size: 15))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                Text("到「设置」检查服务器与图书文件夹，然后点「从服务器刷新书库」。")
+            }
+            if let extraMessage {
+                Text(extraMessage)
                     .font(.system(size: 13))
                     .foregroundStyle(.tertiary)
                     .multilineTextAlignment(.center)
-            } else {
-                Text("在「书库」中导入 EPUB 或 PDF，开始你的阅读。")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+            }
+            if let onRetry {
+                Button(action: onRetry) {
+                    Text("重新载入")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(BooksTheme.accent)
+                        .frame(minWidth: 120, minHeight: 44)
+                        .background(BooksTheme.accent.opacity(0.10), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity)

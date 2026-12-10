@@ -13,17 +13,32 @@ struct SearchView: View {
     /// 真实的搜索历史，跨启动保留；首次启动为空，交给下方空态文案说明。
     @State private var recents: [String] =
         UserDefaults.standard.stringArray(forKey: SearchView.recentsKey) ?? []
+    /// 搜索结果由防抖任务写入，不再在每次 body 求值时同步折叠 + 转拼音整个书库。
+    @State private var results: [Book] = []
+    /// 当前 `results` 对应的查询词：输入变了但防抖任务还没跑完时，不能把旧结果显示成新查询的结果。
+    @State private var resultsQuery = ""
+    @State private var isSearching = false
+    @State private var searchTask: Task<Void, Never>?
+    @State private var prewarmTask: Task<Void, Never>?
+    /// 每本书的折叠/拼音 key 只算一次：`applyingTransform(.toLatin)` 是大头，
+    /// 原来每敲一个字符、每次视图刷新都重算一遍，书多时输入明显卡顿。
+    @MainActor private static var searchKeyCache: [String: String] = [:]
 
     private var trimmed: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var results: [Book] {
-        let needle = Self.searchKey(trimmed)
-        guard !needle.isEmpty else { return [] }
-        return library.accessibleBooks
-            .filter { Self.searchKey($0.title + " " + $0.author).contains(needle) }
-            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    private static func cacheKey(for book: Book) -> String {
+        "\(book.id.uuidString)|\(book.title)|\(book.author)"
+    }
+
+    @MainActor private static func cachedSearchKey(for book: Book) -> String {
+        let key = cacheKey(for: book)
+        if let cached = searchKeyCache[key] { return cached }
+        let value = searchKey(book.title + " " + book.author)
+        if searchKeyCache.count > 5000 { searchKeyCache.removeAll(keepingCapacity: true) }
+        searchKeyCache[key] = value
+        return value
     }
 
     /// 折叠大小写、音调、全角/半角，并把中日韩字符转成拼音：
@@ -42,6 +57,58 @@ struct SearchView: View {
         return key.replacingOccurrences(of: " ", with: "")
     }
 
+    @MainActor private func scheduleSearch() {
+        searchTask?.cancel()
+        let needleText = trimmed
+        let needle = Self.searchKey(needleText)
+        guard !needle.isEmpty else {
+            results = []
+            resultsQuery = ""
+            isSearching = false
+            return
+        }
+        // 输入已经变了：先收起旧结果，避免「输入 x 却显示上一次查询的书」。
+        resultsQuery = ""
+        isSearching = true
+        searchTask = Task { @MainActor in
+            // 输入暂停 150ms 再算：连打时不再每个字符都扫一遍书库。
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            let books = library.accessibleBooks
+            // key 在 MainActor 上取（缓存只在这里读写），过滤只比较字符串。
+            var keyed: [(book: Book, key: String)] = []
+            keyed.reserveCapacity(books.count)
+            for book in books {
+                keyed.append((book, Self.cachedSearchKey(for: book)))
+            }
+            let filtered = keyed
+                .filter { $0.key.contains(needle) }
+                .map { $0.book }
+                .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            guard !Task.isCancelled else { return }
+            results = filtered
+            resultsQuery = needleText
+            isSearching = false
+        }
+    }
+
+    /// 在后台把全部书名的折叠/拼音 key 预热一次；首屏输入不再为整个书库做同步转换。
+    private func prewarmSearchKeys() {
+        let snapshot = library.accessibleBooks.map { book in
+            (key: Self.cacheKey(for: book), text: book.title + " " + book.author)
+        }
+        prewarmTask?.cancel()
+        prewarmTask = Task { @MainActor in
+            let entries = await Task.detached(priority: .utility) { () -> [(String, String)] in
+                snapshot.map { ($0.key, Self.searchKey($0.text)) }
+            }.value
+            guard !Task.isCancelled else { return }
+            for (key, value) in entries where Self.searchKeyCache[key] == nil {
+                Self.searchKeyCache[key] = value
+            }
+        }
+    }
+
     private var padding: CGFloat { BooksTheme.Metric.padding(horizontalSizeClass) }
 
     var body: some View {
@@ -56,6 +123,8 @@ struct SearchView: View {
 
                     if trimmed.isEmpty {
                         recentSection
+                    } else if resultsQuery != trimmed || isSearching {
+                        searchingRow
                     } else if results.isEmpty {
                         Text("没有找到与「\(trimmed)」匹配的图书")
                             .font(.system(size: 14))
@@ -72,6 +141,12 @@ struct SearchView: View {
             }
             .background(Color(uiColor: .systemBackground))
             .scrollDismissesKeyboard(.interactively)
+            .onChange(of: query) { _, _ in scheduleSearch() }
+            .onChange(of: library.accessibleBooks) { _, _ in
+                prewarmSearchKeys()
+                scheduleSearch()
+            }
+            .onAppear { prewarmSearchKeys() }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: Book.self) { book in
                 BookDetailView(book: book)
@@ -128,7 +203,7 @@ struct SearchView: View {
             .padding(.bottom, 8)
 
             if recents.isEmpty {
-                Text("搜索书名或作者，结果只来自本地书库。")
+                Text("搜索书名或作者，结果来自本机与当前服务器的书库。")
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
                     .padding(.top, 10)
@@ -160,8 +235,19 @@ struct SearchView: View {
 
     // MARK: Results
 
+    private var searchingRow: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+            Text("正在搜索…")
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var resultsSection: some View {
-        VStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             ForEach(results) { book in
                 NavigationLink(value: book) {
                     HStack(spacing: 12) {
@@ -185,6 +271,8 @@ struct SearchView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                // 点结果是最常见的搜索路径：和键盘「搜索」一样写入最近搜索。
+                .simultaneousGesture(TapGesture().onEnded { commitSearch() })
                 if book.id != results.last?.id {
                     Divider().padding(.leading, 64)
                 }

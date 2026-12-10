@@ -82,6 +82,9 @@ final class ReaderFontLibrary {
         case unknownOption
         case optionDoesNotSupportImport(String)
         case unreadable
+        case unsupportedFileType(String)
+        case fileTooLarge(Int)
+        case missingPostScriptName
         case wrongFamily(actual: String, expected: String)
         case cannotRegister(String)
         case cannotStore(String)
@@ -91,6 +94,13 @@ final class ReaderFontLibrary {
             case .unknownOption: return "未知字体选项"
             case .optionDoesNotSupportImport(let label): return "\(label)不支持导入"
             case .unreadable: return "读不到字体文件"
+            case .unsupportedFileType(let ext):
+                let shown = ext.isEmpty ? "未知扩展名" : ".\(ext)"
+                return "不支持的字体格式（\(shown)）。请选择系统能注册的字体文件（如 .ttf、.otf、.ttc、.otc）。"
+            case .fileTooLarge(let bytes):
+                return "字体文件过大（\(bytes / 1_048_576) MB），最大支持 64 MB"
+            case .missingPostScriptName:
+                return "字体文件没有 PostScript 名，系统无法按名字取用"
             case .wrongFamily(let actual, let expected):
                 return "这个文件是「\(actual)」，不是 \(expected)"
             case .cannotRegister(let reason): return "字体无法注册：\(reason)"
@@ -98,6 +108,13 @@ final class ReaderFontLibrary {
             }
         }
     }
+
+    /// 文件选择器用来列出常见字体后缀；真正的准入判断是 SFNT 名字表解析
+    /// （`FontNameTable.read`）加上 CoreText 注册核对——不写死只接受某几种扩展名。
+    /// Apple 文档明确列出 TTF / OTF；TTC / OTC 是 CoreText 也接受的集合容器。
+    /// WOFF / WOFF2 只有 WebKit 能直接吃，CoreText 的 name 表解析会拒绝。
+    static let supportedExtensions: [String] = ["ttf", "otf", "ttc", "otc"]
+    static let maxFontBytes = 64 * 1024 * 1024
 
     /// 字体目录变化（导入 / 删除）后自增，阅读器据此重排。
     static let revisionKey = "bookself.reader.fontRevision"
@@ -146,7 +163,96 @@ final class ReaderFontLibrary {
         !installedFonts(optionId: optionId).isEmpty
     }
 
+    /// 本机用户导入的字体（不含内置 / 系统字体族），供设置页与阅读主题菜单展示。
+    /// 「仓耳今楷04」这类有固定槽位的导入字体仍走静态目录，不在这里重复一遍。
+    func importedFontOptions() -> [ReaderFontOption] {
+        lock.lock()
+        defer { lock.unlock() }
+        refreshIfDirectoryChangedLocked()
+
+        let catalogImportIds = Set(ReaderFontCatalog.options.filter { $0.supportsImport }.map { $0.id })
+        let groups = Dictionary(grouping: installed, by: { $0.optionId })
+        var result: [ReaderFontOption] = []
+        for (optionId, faces) in groups {
+            guard !catalogImportIds.contains(optionId), let first = faces.first else { continue }
+            let family = first.info.familyName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = family.isEmpty ? first.info.displayName : family
+            result.append(
+                ReaderFontCatalog.importedOption(id: optionId, displayName: name, faceCount: faces.count)
+            )
+        }
+        return result.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+    }
+
+    /// 目录选项或本机导入字体选项。导入字体不在静态目录里，必须一起查。
+    func option(id raw: String) -> ReaderFontOption? {
+        if let option = ReaderFontCatalog.option(id: raw) { return option }
+        if let alias = ReaderFontCatalog.aliasTarget(id: raw),
+           let option = ReaderFontCatalog.option(id: alias) {
+            return option
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return importedFontOptions().first { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }
+    }
+
+    /// 这个 id 是否指向本机导入的字体（包括已删除但 UserDefaults 里仍记着的 id）。
+    func isImportedFontId(_ id: String) -> Bool {
+        ReaderFontCatalog.isImportedFontId(id)
+            || installedFonts().contains { $0.optionId == id }
+    }
+
     // MARK: - 导入 / 删除
+
+    /// 导入任意用户有权使用的字体文件（任何 CoreText 可注册的格式）。
+    /// 与「仓耳今楷04」专用槽位不同，这里不绑定任何固定字体名：
+    /// 字体名、族名、字重全部从文件自身的 name 表读取，id 由真实 family name 生成。
+    func importFont(from url: URL) throws -> InstalledFont {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        let ext = url.pathExtension.lowercased()
+        // 不按扩展名白名单拦人：Apple 没有公开的「这个文件能不能注册」查询
+        // （`CTFontManagerIsSupportedFont` 在 iOS 标记为不可用）。真正的准入
+        // 判断交给下面的 SFNT 名字表解析（TTF / OTF / TTC / OTC 都能过，
+        // WOFF 等网页字体在这里就会抛出 unsupportedFormat），落盘后再由
+        // CoreText 注册 + 实际取形核对，注册不了会回滚。
+        guard let data = try? Data(contentsOf: url) else { throw ImportError.unreadable }
+        guard data.count <= Self.maxFontBytes else { throw ImportError.fileTooLarge(data.count) }
+
+        let info: FontFaceInfo
+        do {
+            info = try FontNameTable.read(data)
+        } catch let error as FontFileError where error == .unsupportedFormat {
+            throw ImportError.unsupportedFileType(ext)
+        } catch {
+            throw ImportError.cannotRegister(error.localizedDescription)
+        }
+        guard !info.postScriptName.isEmpty else { throw ImportError.missingPostScriptName }
+
+        // 如果导入的正好是目录里已有固定槽位的字体（例如仓耳今楷04），
+        // 归到那个槽位，阅读主题菜单里不会出现两份同名条目；其他字体走通用槽位。
+        let names = [info.familyName, info.fullName] + info.familyAliases
+        let catalogTargets = ReaderFontCatalog.options.compactMap {
+            $0.supportsImport ? ImportTarget(option: $0) : nil
+        }
+        if let target = catalogTargets.first(where: { $0.matches(fontNames: names) }) {
+            return try storeAndRegister(
+                data: data,
+                info: info,
+                optionId: target.optionId,
+                sourceExtension: ext,
+                target: target
+            )
+        }
+
+        return try storeAndRegister(
+            data: data,
+            info: info,
+            optionId: ReaderFontCatalog.importedFontId(familyName: info.familyName),
+            sourceExtension: ext
+        )
+    }
 
     func importFont(from url: URL, optionId: String) throws -> InstalledFont {
         guard let option = ReaderFontCatalog.option(id: optionId) else {
@@ -185,12 +291,31 @@ final class ReaderFontLibrary {
             throw ImportError.wrongFamily(actual: info.displayName, expected: target.label)
         }
 
+        return try storeAndRegister(
+            data: data,
+            info: info,
+            optionId: target.optionId,
+            sourceExtension: url.pathExtension,
+            target: target
+        )
+    }
+
+    /// 落盘 → CoreText 注册 → 核对 → 重新扫描；导入的两种入口共用这一段。
+    /// 调用方不持锁，函数内部统一加锁。
+    private func storeAndRegister(
+        data: Data,
+        info: FontFaceInfo,
+        optionId: String,
+        sourceExtension: String,
+        target: ImportTarget? = nil
+    ) throws -> InstalledFont {
         let storedURL = directory.appendingPathComponent(
-            fileName(for: info, sourceExtension: url.pathExtension), isDirectory: false
+            fileName(for: info, sourceExtension: sourceExtension), isDirectory: false
         )
         lock.lock()
         defer { lock.unlock() }
-        if !extraTargets.contains(where: { $0.optionId == target.optionId && $0.tokens == target.tokens }) {
+        if let target,
+           !extraTargets.contains(where: { $0.optionId == target.optionId && $0.tokens == target.tokens }) {
             extraTargets.append(target)
         }
 
@@ -213,12 +338,12 @@ final class ReaderFontLibrary {
         }
 
         scanLocked(force: true)
-        guard let installedFace = installed.first(where: { $0.url == storedURL && $0.optionId == target.optionId }) else {
+        guard let installedFace = installed.first(where: { $0.url == storedURL && $0.optionId == optionId }) else {
             throw ImportError.cannotRegister("字体已写入但无法解析")
         }
         bumpRevisionLocked()
         Logger(subsystem: "com.leo.bookself", category: "fonts")
-            .info("import ok id=\(target.optionId) family=\(info.familyName, privacy: .public) ps=\(info.postScriptName, privacy: .public) file=\(storedURL.lastPathComponent, privacy: .public)")
+            .info("import ok id=\(optionId) family=\(info.familyName, privacy: .public) ps=\(info.postScriptName, privacy: .public) file=\(storedURL.lastPathComponent, privacy: .public)")
         return installedFace
     }
 
@@ -352,9 +477,14 @@ final class ReaderFontLibrary {
                               fallbackReason: nil)
         }
         let font = UIFont.systemFont(ofSize: pointSize, weight: bold ? .bold : .regular)
-        let reason = optionId.isEmpty
-            ? "未指定字体，已用系统字体显示"
-            : "字体「\(optionId)」未安装，已用系统字体显示"
+        let reason: String
+        if optionId.isEmpty {
+            reason = "未指定字体，已用系统字体显示"
+        } else if ReaderFontCatalog.isImportedFontId(optionId) {
+            reason = "导入的字体文件已不在本机，已用系统字体显示"
+        } else {
+            reason = "字体「\(optionId)」未安装，已用系统字体显示"
+        }
         return Resolution(requestedId: optionId, resolvedId: ReaderFontCatalog.systemId,
                           font: font, faceName: font.familyName, source: .systemDefault,
                           fallbackReason: reason)
@@ -413,11 +543,12 @@ final class ReaderFontLibrary {
             .replacingOccurrences(of: ":", with: "_")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let stem = sanitized.isEmpty ? UUID().uuidString : sanitized
-        // 保留原文件的容器格式：OTF / TTC 存成 .ttf 会让面板显示的文件名与真实格式不符。
-        let ext = ["ttf", "otf", "ttc"].contains(sourceExtension.lowercased())
-            ? sourceExtension.lowercased()
-            : "ttf"
-        return "\(stem).\(ext)"
+        // 保留原文件的容器后缀（OTF / TTC / OTC …），存成 .ttf 会让面板
+        // 显示的文件名与真实格式不符；未知后缀退回 ttf，内容仍由 CoreText 校验。
+        let rawExt = sourceExtension.lowercased()
+        let safeExt = rawExt.range(of: "^[a-z0-9]{1,5}$", options: .regularExpression) != nil
+            ? rawExt : "ttf"
+        return "\(stem).\(safeExt)"
     }
 
     /// 同一家族可能有多个合法字重：粗体优先取真粗体，否则取常规再合成粗体。
@@ -445,24 +576,34 @@ final class ReaderFontLibrary {
             options: [.skipsHiddenFiles]
         )) ?? []
 
+        let targets = ReaderFontCatalog.options.compactMap {
+            $0.supportsImport ? ImportTarget(option: $0) : nil
+        } + extraTargets
+
         for url in urls {
             let ext = url.pathExtension.lowercased()
-            guard ["ttf", "otf", "ttc"].contains(ext) else { continue }
+            guard !ext.isEmpty else { continue }
             guard let info = try? FontNameTable.read(Data(contentsOf: url)) else {
                 Logger(subsystem: "com.leo.bookself", category: "fonts")
                     .warning("skip unreadable font file \(url.lastPathComponent, privacy: .public)")
                 continue
             }
+            guard !info.postScriptName.isEmpty else {
+                Logger(subsystem: "com.leo.bookself", category: "fonts")
+                    .warning("skip font without PostScript name \(url.lastPathComponent, privacy: .public)")
+                continue
+            }
+
             let names = [info.familyName, info.fullName] + info.familyAliases
-            let targets = ReaderFontCatalog.options.compactMap {
-                $0.supportsImport ? ImportTarget(option: $0) : nil
-            } + extraTargets
-            guard let target = targets.first(where: { $0.matches(fontNames: names) }) else { continue }
+            // 固定槽位（仓耳今楷04 / 测试槽位）优先；其余任何 ttf / otf / ttc 都作为
+            // 用户自导入字体收下，id 由真实 family name 生成，重启后仍能对上。
+            let optionId = targets.first(where: { $0.matches(fontNames: names) })?.optionId
+                ?? ReaderFontCatalog.importedFontId(familyName: info.familyName)
 
             if register(url: url) || Self.registeredFont(postScriptName: info.postScriptName, size: 12) != nil {
-                installed.append(InstalledFont(optionId: target.optionId, info: info, url: url))
+                installed.append(InstalledFont(optionId: optionId, info: info, url: url))
                 Logger(subsystem: "com.leo.bookself", category: "fonts")
-                    .info("registered imported font id=\(target.optionId, privacy: .public) family=\(info.familyName, privacy: .public)")
+                    .info("registered imported font id=\(optionId, privacy: .public) family=\(info.familyName, privacy: .public)")
             } else {
                 Logger(subsystem: "com.leo.bookself", category: "fonts")
                     .error("cannot register imported font \(url.lastPathComponent, privacy: .public)")
