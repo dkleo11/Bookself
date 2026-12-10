@@ -13,6 +13,8 @@ struct RootView: View {
     /// 首帧已经画了首页，用户会看到「先闪首页，再跳到上次的 Tab」。
     @State private var selection: AppTab
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var library: LibraryStore
 
     init() {
         let stored = UserDefaults.standard.string(forKey: "bookself.selectedTab")
@@ -38,6 +40,12 @@ struct RootView: View {
             storedTab = newValue.rawValue
         }
         .tint(.primary)
+        // 前台被动同步：启动即注册并跑一次，之后每 ~3 分钟推 pending / 拉记录、
+        // 阅读计划与 home.json。阅读页退出 / 进后台的即时上传由协调器自己的队列完成。
+        .task { ReaderSyncCoordinator.shared.attach(library: library) }
+        .onChange(of: scenePhase) { _, phase in
+            ReaderSyncCoordinator.shared.setForegroundActive(phase == .active)
+        }
     }
 }
 

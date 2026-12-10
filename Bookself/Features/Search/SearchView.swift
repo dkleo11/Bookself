@@ -251,7 +251,7 @@ struct SearchView: View {
             ForEach(results) { book in
                 NavigationLink(value: book) {
                     HStack(spacing: 12) {
-                        BookCover(book: book)
+                        BookCover(book: book, maxPixel: 192)
                             .frame(width: 52, height: 78)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(book.title)

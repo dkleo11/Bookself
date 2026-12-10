@@ -1,0 +1,39 @@
+THEME_DUMP original/light rgba=(0.000,0.000,0.000)
+THEME_DUMP original/dark rgba=(1.000,1.000,1.000)
+THEME_DUMP quiet/light rgba=(0.000,0.000,0.000)
+THEME_DUMP quiet/dark rgba=(1.000,1.000,1.000)
+THEME_DUMP paper/light rgba=(0.000,0.000,0.000)
+THEME_DUMP paper/dark rgba=(1.000,1.000,1.000)
+THEME_DUMP bold/light rgba=(0.000,0.000,0.000)
+THEME_DUMP bold/dark rgba=(1.000,1.000,1.000)
+THEME_DUMP calm/light rgba=(0.200,0.200,0.170)
+THEME_DUMP calm/dark rgba=(0.870,0.860,0.790)
+THEME_DUMP focus/light rgba=(0.180,0.160,0.140)
+THEME_DUMP focus/dark rgba=(0.910,0.880,0.830)
+ANNOTATION_DUMP fg=rgba(0.000,0.000,0.000,1.00) bgPresent=true underline=Optional(1)
+STYLE_DUMP system-14 width=345.0 height=660.0 fg=rgba(0.000,0.000,0.000,1.00) link=false font=.SFUI-Regular
+STYLE_DUMP system-20 width=345.0 height=660.0 fg=rgba(0.000,0.000,0.000,1.00) link=false font=.SFUI-Regular
+STYLE_DUMP system-22 width=345.0 height=660.0 fg=rgba(0.000,0.000,0.000,1.00) link=false font=.SFUI-Regular
+STYLE_DUMP system-32 width=345.0 height=660.0 fg=rgba(0.000,0.000,0.000,1.00) link=false font=.SFUI-Regular
+STYLE_DUMP bold-22 width=345.0 height=660.0 fg=rgba(0.000,0.000,0.000,1.00) link=false font=.SFUI-Bold
+STYLE_DUMP kaiti-bold-22 width=345.0 height=660.0 fg=rgba(0.000,0.000,0.000,1.00) link=false font=LXGWWenKai-Regular
+STYLE_DUMP justified-20 width=345.0 height=660.0 fg=rgba(0.000,0.000,0.000,1.00) link=false font=.SFUI-Regular
+STYLE_DUMP ipad-column-20 width=560.0 height=700.0 fg=rgba(0.000,0.000,0.000,1.00) link=false font=.SFUI-Regular
+STYLE_DUMP small-iphone-20 width=320.0 height=560.0 fg=rgba(0.000,0.000,0.000,1.00) link=false font=.SFUI-Regular
+CH5_LINKS count=12
+CH5_LINK range={525, 3} target=Optional(9) anchor=Optional("id2") footnote=false icon=false text="[1]"
+CH5_LINK range={1467, 3} target=Optional(9) anchor=Optional("id3") footnote=false icon=false text="[2]"
+CH5_LINK range={2404, 3} target=Optional(9) anchor=Optional("id4") footnote=false icon=false text="[3]"
+CH5_LINK range={2956, 3} target=Optional(9) anchor=Optional("id5") footnote=false icon=false text="[4]"
+CH5_LINK range={3243, 3} target=Optional(9) anchor=Optional("id6") footnote=false icon=false text="[5]"
+CH5_LINK range={3401, 3} target=Optional(9) anchor=Optional("id7") footnote=false icon=false text="[6]"
+CH5_LINK range={3424, 3} target=Optional(9) anchor=Optional("id_2") footnote=false icon=false text="[1]"
+CH5_LINK range={4167, 3} target=Optional(9) anchor=Optional("id_3") footnote=false icon=false text="[2]"
+CH5_LINK range={4636, 3} target=Optional(9) anchor=Optional("id_4") footnote=false icon=false text="[3]"
+CH5_LINK range={4685, 3} target=Optional(9) anchor=Optional("id_5") footnote=false icon=false text="[4]"
+CH5_LINK range={4780, 3} target=Optional(9) anchor=Optional("id_6") footnote=false icon=false text="[5]"
+CH5_LINK range={4910, 3} target=Optional(9) anchor=Optional("id_7") footnote=false icon=false text="[6]"
+CH5_TEXT_HEAD="第五章　朋友们的营救\n\n￼\n\n科尔离开孟生家，带回来了两位朋友给我的一张签了名的名片，这一是希望能给我安慰，减轻我的恐惧"
+TITLE_DUMP pageLinks=[] titleLen=10
+TITLE_DUMP run 1 range={0, 10} fg=rgba(0.000,0.000,0.000,1.00) link=nil bg=nil underline=nil strike=nil font=.SFUI-Regular
+TITLE_DUMP runs=1

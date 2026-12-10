@@ -209,6 +209,175 @@ final class ReaderPageLogicTests: XCTestCase {
                                                          now: base.addingTimeInterval(21)))
     }
 
+    // MARK: - 回跳来路栈（链跳 / 拖动提交 / 快翻提交共存）
+
+    /// 链跳 10→235 之后再拖进度到 500：栈里应是 [10(链跳), 235(拖动)]，
+    /// 按钮指向较新的 235，而不是被链跳遮蔽。旧实现只显示链跳来路并清空拖动锚点，
+    /// 这一步之后 235 再也回不去。
+    func testLinkJumpThenScrubReturnsToScrubOriginFirst() {
+        var history = ReaderPageLogic.JumpBackHistory()
+        history.push(pageIndex: 10, locator: "ep:ch1@0", source: .link)   // 链跳到 235
+        history.push(pageIndex: 235, locator: "ep:ch3@112", source: .scrub) // 再拖到 500
+        XCTAssertEqual(history.count, 2)
+        XCTAssertEqual(history.mostRecent?.pageIndex, 235, "按钮必须指向最近一次来路")
+        XCTAssertEqual(history.mostRecent?.source, .scrub)
+
+        // 第一次点：回 235（拖动前），链跳来路仍在栈里。
+        XCTAssertEqual(history.pop()?.pageIndex, 235)
+        XCTAssertEqual(history.mostRecent?.pageIndex, 10)
+        XCTAssertEqual(history.mostRecent?.source, .link, "回一次不能把链跳来路一起清掉")
+
+        // 第二次点：回 10。
+        XCTAssertEqual(history.pop()?.pageIndex, 10)
+        XCTAssertTrue(history.isEmpty)
+        XCTAssertNil(history.pop())
+    }
+
+    /// 反向顺序（先拖后链跳）同样按「最近来路」优先，且两次点击都能回到来源。
+    func testScrubThenLinkJumpAlsoStepsBackTwice() {
+        var history = ReaderPageLogic.JumpBackHistory()
+        history.push(pageIndex: 40, locator: nil, source: .scrub)      // 拖到 300
+        history.push(pageIndex: 300, locator: nil, source: .link)      // 再链跳到 520
+        XCTAssertEqual(history.mostRecent?.pageIndex, 300)
+        XCTAssertEqual(history.count, 2)
+        XCTAssertEqual(history.pop()?.pageIndex, 300)
+        XCTAssertEqual(history.pop()?.pageIndex, 40)
+        XCTAssertTrue(history.isEmpty)
+    }
+
+    /// 三类来路交错入栈：连点三次逐条回退，顺序与入栈相反。
+    func testMixedSourcesStepBackOneAtATime() {
+        var history = ReaderPageLogic.JumpBackHistory()
+        history.push(pageIndex: 10, locator: nil, source: .link)
+        history.push(pageIndex: 235, locator: nil, source: .scrub)
+        history.push(pageIndex: 500, locator: nil, source: .rapidTurn)
+        XCTAssertEqual(history.entries.map(\.pageIndex), [10, 235, 500])
+        XCTAssertEqual(history.pop()?.source, .rapidTurn)
+        XCTAssertEqual(history.pop()?.source, .scrub)
+        XCTAssertEqual(history.pop()?.source, .link)
+        XCTAssertTrue(history.isEmpty)
+    }
+
+    /// 同一页重复入栈会被合并：连点两次不会在第二下原地不动。
+    func testDuplicateOriginPageIsIgnored() {
+        var history = ReaderPageLogic.JumpBackHistory()
+        history.push(pageIndex: 10, locator: nil, source: .link)
+        history.push(pageIndex: 10, locator: nil, source: .scrub)
+        XCTAssertEqual(history.count, 1, "同一来路页不重复入栈")
+        history.push(pageIndex: 11, locator: nil, source: .scrub)
+        XCTAssertEqual(history.count, 2)
+    }
+
+    /// 栈长有上限：连续跳转再多也只保留最近 limit 条，最旧的被丢弃。
+    func testHistoryKeepsOnlyRecentEntries() {
+        var history = ReaderPageLogic.JumpBackHistory()
+        for page in 0...(ReaderPageLogic.JumpBackHistory.limit + 5) {
+            history.push(pageIndex: page, locator: nil, source: .link)
+        }
+        XCTAssertEqual(history.count, ReaderPageLogic.JumpBackHistory.limit)
+        XCTAssertEqual(history.mostRecent?.pageIndex, ReaderPageLogic.JumpBackHistory.limit + 5)
+    }
+
+    /// 负页号（越界脏值）不入栈；清空后为空。
+    func testHistoryIgnoresNegativePageAndClears() {
+        var history = ReaderPageLogic.JumpBackHistory()
+        history.push(pageIndex: -1, locator: nil, source: .scrub)
+        XCTAssertTrue(history.isEmpty)
+        history.push(pageIndex: 7, locator: nil, source: .link)
+        history.clear()
+        XCTAssertTrue(history.isEmpty)
+        XCTAssertNil(history.mostRecent)
+    }
+
+    /// 每种来路都有自己的无障碍读法，页脚唯一一个钮靠它说明「回到哪里」。
+    func testJumpBackSourceAccessibilityLabels() {
+        XCTAssertEqual(ReaderPageLogic.JumpBackSource.link.accessibilityLabel, "回到链接跳转前的位置")
+        XCTAssertEqual(ReaderPageLogic.JumpBackSource.scrub.accessibilityLabel, "回到拖动进度前的位置")
+        XCTAssertEqual(ReaderPageLogic.JumpBackSource.rapidTurn.accessibilityLabel, "回到这一批翻页前的位置")
+        let labels = Set([ReaderPageLogic.JumpBackSource.link,
+                          ReaderPageLogic.JumpBackSource.scrub,
+                          ReaderPageLogic.JumpBackSource.rapidTurn].map(\.accessibilityLabel))
+        XCTAssertEqual(labels.count, 3, "三种来路不能共用一句读法")
+    }
+
+    /// 改字号重排后再点返回：栈里存的是 locator，不是死页号。
+    /// 同一段文字在旧排版（每页 600 字）里是第 1 页，字号变大（每页 400 字）后落到第 2 页；
+    /// 若按旧页号回跳会回到别的文字，因此必须优先按 locator 重解析。
+    func testJumpBackLocatorResolvesAfterFontSizeChange() {
+        let unit = "春江潮水连海平，海上明月共潮生。"
+        let chapterText = String(repeating: unit, count: 200)
+        let originOffset = 900
+        let length = (chapterText as NSString).length
+        XCTAssertGreaterThan(length, originOffset + 20)
+        let quote = (chapterText as NSString).substring(
+            with: NSRange(location: originOffset, length: 12)
+        )
+        let locator = ReaderLocator.encode(
+            chapterKey: "ch1", offset: originOffset, length: 0, quote: quote
+        )
+        // 入栈时旧排版是第 1 页；这个旧页号在重排后不再指向同一段文字。
+        let entry = ReaderPageLogic.JumpBackEntry(
+            pageIndex: 1, locator: locator, source: .link
+        )
+
+        func anchors(pageLength: Int) -> [ReaderLocator.PageAnchor] {
+            stride(from: 0, to: length, by: pageLength).map {
+                ReaderLocator.PageAnchor(
+                    chapterKey: "ch1",
+                    startOffset: $0,
+                    length: min(pageLength, length - $0)
+                )
+            }
+        }
+        let textFor: (String) -> String? = { key in key == "ch1" ? chapterText : nil }
+
+        // 新排版：每页 400 字 → offset 900 落在第 2 页（800..<1200）。
+        let afterFontChange = ReaderPageLogic.resolveJumpBackPage(
+            entry,
+            pageCount: anchors(pageLength: 400).count,
+            anchors: anchors(pageLength: 400),
+            chapterText: textFor
+        )
+        XCTAssertEqual(afterFontChange, 2, "改字号后必须按 locator 落回同一段文字")
+        XCTAssertNotEqual(afterFontChange, entry.pageIndex,
+                         "若按旧页号回跳会落到别的文字，测试必须能抓住")
+
+        // 未重排（每页 600 字）：offset 900 仍在第 1 页，与入栈页号一致。
+        let unchanged = ReaderPageLogic.resolveJumpBackPage(
+            entry,
+            pageCount: anchors(pageLength: 600).count,
+            anchors: anchors(pageLength: 600),
+            chapterText: textFor
+        )
+        XCTAssertEqual(unchanged, 1)
+
+        // locator 丢失 / 章节解析不出来时，退回栈里的旧页号（并夹在页数范围内）。
+        let noLocator = ReaderPageLogic.JumpBackEntry(
+            pageIndex: 9, locator: nil, source: .scrub
+        )
+        XCTAssertEqual(
+            ReaderPageLogic.resolveJumpBackPage(
+                noLocator, pageCount: 5, anchors: anchors(pageLength: 600),
+                chapterText: textFor
+            ),
+            4,
+            "旧页号越界时必须夹到最后一页，不能崩"
+        )
+        let unknownChapter = ReaderPageLogic.JumpBackEntry(
+            pageIndex: 0,
+            locator: ReaderLocator.encode(chapterKey: "missing", offset: 0, length: 0, quote: ""),
+            source: .rapidTurn
+        )
+        XCTAssertEqual(
+            ReaderPageLogic.resolveJumpBackPage(
+                unknownChapter, pageCount: anchors(pageLength: 600).count,
+                anchors: anchors(pageLength: 600), chapterText: textFor
+            ),
+            0,
+            "章节 key 对不上时回退旧页号"
+        )
+    }
+
     // MARK: - 进度条拖动
 
     func testProgressScrubRequiresHorizontalDragPastThreshold() {

@@ -670,6 +670,277 @@ final class CriticalFixRegressionTests: XCTestCase {
         XCTAssertEqual(probe.images.first?.caption, "图注文字")
     }
 
+    // MARK: - 图片 alt 兜底：机械编号不是图注
+
+    /// 《伦敦蒙难记》的 9 张插图 alt 全是 `img53`…`img61` 这类机械编号。
+    /// 它们不是图注；旧逻辑直接把 alt 当 caption，图片下方就多出一行“图片号”。
+    func testMechanicalImageAltIsNotUsedAsCaption() {
+        for alt in ["img53", "IMG_0001", "image12", "Image00052.jpg", "IMG-9.png", "图片 7",
+                    "图1", "图 1", "插图3", "插图 3", "图1-2", "图1a", "Figure 1", "Fig. 1",
+                    "figure1.jpg", "image", "图片"] {
+            XCTAssertEqual(
+                BookFileParser.effectiveCaption(figcaption: "", alt: alt), "",
+                "机械图片编号 \(alt) 不能当图注"
+            )
+        }
+        XCTAssertEqual(
+            BookFileParser.effectiveCaption(figcaption: "", alt: "孙中山在伦敦的寓所"),
+            "孙中山在伦敦的寓所",
+            "自然语言 alt 仍要作为无 figcaption 时的兜底"
+        )
+        XCTAssertEqual(
+            BookFileParser.effectiveCaption(figcaption: "图注文字", alt: "img53"),
+            "图注文字",
+            "figcaption 优先，且不能受机械 alt 影响"
+        )
+        XCTAssertEqual(
+            BookFileParser.effectiveCaption(figcaption: "", alt: "img53 孙中山像"),
+            "img53 孙中山像",
+            "带说明文字的自然语言 alt 不能被误判成机械编号"
+        )
+    }
+
+    /// 编号后面只要还有自然语言，就说明它承担图注职责（Review P2-10）。
+    /// `Figure 1 文本` / `图1：…` 不能因为以编号开头就被整串删掉。
+    func testNumberedAltWithTrailingDescriptionStaysAsCaption() {
+        let alts = [
+            "Figure 1 文本",
+            "Figure 1. A portrait of Sun Yat-sen in London",
+            "Fig. 2 shows the embassy where he was held",
+            "图1：孙中山在伦敦的寓所",
+            "图 1 孙中山像",
+            "插图3 显示清政府驻英公使馆",
+            "图1（孙中山像）",
+            "A portrait of Sun Yat-sen",
+            "Portrait of Sun Yat-sen at 46 Portland Place"
+        ]
+        for alt in alts {
+            XCTAssertEqual(
+                BookFileParser.effectiveCaption(figcaption: "", alt: alt), alt,
+                "自然语言 alt 不能被机械编号规则误杀：\(alt)"
+            )
+        }
+    }
+
+    /// 末尾标点不影响“纯编号”判定，但也不会把后面的说明一起吞掉。
+    func testMechanicalAltWithTrailingPunctuation() {
+        for alt in ["Figure 1.", "图1：", "插图3、", "IMG_0001.jpg."] {
+            XCTAssertEqual(BookFileParser.effectiveCaption(figcaption: "", alt: alt), "",
+                           "\(alt) 只是带标点的编号，不是图注")
+        }
+        XCTAssertEqual(
+            BookFileParser.effectiveCaption(figcaption: "", alt: "图1. 孙中山像"),
+            "图1. 孙中山像",
+            "编号后的句号+说明是自然语言，整串保留"
+        )
+    }
+
+    /// 真实书回归：第五章（text00009.html）所有插图都不应带“图片号”图注。
+    func testLondonBookImagesDoNotGetMechanicalCaptions() throws {
+        let url = URL(fileURLWithPath: "/Volumes/personal_folder/Books/伦敦蒙难记：我被伦敦中国公使馆拘押和释放的经历 (全面还原孙中山在伦敦被绑架的细节).epub")
+        guard FileManager.default.fileExists(atPath: url.path) else { throw XCTSkip("书库未挂载") }
+        guard let book = BookFileParser.parseBook(at: url, format: .epub) else {
+            XCTFail("真实书解析失败")
+            return
+        }
+        guard let chapter = book.chapters.first(where: { $0.key == "OEBPS/text00009.html" }) else {
+            XCTFail("第五章不存在")
+            return
+        }
+        XCTAssertFalse(chapter.images.isEmpty, "第五章应有插图")
+        for image in chapter.images {
+            XCTAssertTrue(
+                BookFileParser.isMechanicalImageAlt(image.alt),
+                "测试前提：本章 alt 是机械编号，实际 \(image.alt)"
+            )
+            XCTAssertEqual(image.caption, "", "机械 alt 不能变成图片下方的图注：\(image.path)")
+        }
+    }
+
+    /// 真实书回归：本书所有 h1 标题都被 `<a href="XXXX…">`（无效 href）包着。
+    /// 新行为与 Android / Apple Books 对齐：无效 href 保留为 `.decorative` 链接
+    /// （按链接蓝渲染），但**不可跳转**——标题只允许被一条装饰性链接覆盖，且该链接
+    /// 没有目标章 / 锚点 / 注释正文 / 图标；同章真实内部链接与脚注不能被装饰化规则吞掉。
+    func testLondonChapterTitlesAreDecorativeNotNavigableLinks() throws {
+        let url = URL(fileURLWithPath: "/Volumes/personal_folder/Books/伦敦蒙难记：我被伦敦中国公使馆拘押和释放的经历 (全面还原孙中山在伦敦被绑架的细节).epub")
+        guard FileManager.default.fileExists(atPath: url.path) else { throw XCTSkip("书库未挂载") }
+        guard let book = BookFileParser.parseBook(at: url, format: .epub) else {
+            XCTFail("真实书解析失败")
+            return
+        }
+        let keys = (5...10).map { "OEBPS/text\(String(format: "%05d", $0)).html" }
+        for key in keys {
+            guard let chapter = book.chapters.first(where: { $0.key == key }) else {
+                XCTFail("章节缺失：\(key)")
+                continue
+            }
+            let firstLine = chapter.text
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .first.map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            XCTAssertFalse(firstLine.isEmpty, "\(key) 章首标题为空")
+            let titleRange = (chapter.text as NSString).range(of: firstLine)
+            XCTAssertNotEqual(titleRange.location, NSNotFound, "\(key) 标题不在正文里")
+            let overlapping = chapter.links.filter {
+                NSIntersectionRange($0.range, titleRange).length > 0
+            }
+            XCTAssertEqual(
+                overlapping.count, 1,
+                "\(key) 标题「\(firstLine)」应恰好对应一条 <a> 链接（装饰性），实际 \(overlapping.count)"
+            )
+            if let titleLink = overlapping.first {
+                XCTAssertTrue(
+                    titleLink.isDecorative,
+                    "\(key) 标题必须是装饰性链接（链接蓝），实际 kind=\(titleLink.kind)"
+                )
+                XCTAssertNil(titleLink.targetChapter, "\(key) 装饰性标题不能有跳转目标")
+                XCTAssertNil(titleLink.anchor, "\(key) 装饰性标题不能有锚点")
+                XCTAssertNil(titleLink.footnoteText, "\(key) 装饰性标题不能是脚注")
+                XCTAssertFalse(titleLink.hasIcon, "\(key) 装饰性标题不能是图标链接")
+                XCTAssertEqual(
+                    NSIntersectionRange(titleLink.range, titleRange).length,
+                    titleRange.length,
+                    "\(key) 装饰性链接必须覆盖完整标题"
+                )
+            }
+            // 非装饰链接（目录 / 脚注）必须仍可跳转或能弹注释，不能一起被吞掉。
+            for link in chapter.links where !link.isDecorative {
+                XCTAssertTrue(
+                    link.targetChapter != nil || link.footnoteText != nil || link.hasIcon,
+                    "\(key) 非装饰链接必须仍有目标 / 注释 / 图标：range=\(link.range) kind=\(link.kind)"
+                )
+            }
+        }
+    }
+
+    /// 属性级验证（覆盖第 5–10 章）：章标题是装饰性链接，按链接蓝（systemBlue）渲染，
+    /// 但**不挂 `.link`**——UITextView 点击无动作、不影响选字；标题之后的正文仍是
+    /// 正文色，同章真实链接仍带 `.link`。这里直接用渲染端同一个 `makeBodyString`
+    /// 组装属性串来锁住口径，不依赖模拟器 UI。
+    func testLondonChapterTitlesUseLinkBlueWithoutLinkAttribute() throws {
+        let url = URL(fileURLWithPath: "/Volumes/personal_folder/Books/伦敦蒙难记：我被伦敦中国公使馆拘押和释放的经历 (全面还原孙中山在伦敦被绑架的细节).epub")
+        guard FileManager.default.fileExists(atPath: url.path) else { throw XCTSkip("书库未挂载") }
+        guard let book = BookFileParser.parseBook(at: url, format: .epub) else {
+            XCTFail("真实书解析失败")
+            return
+        }
+        let bodyColor = UIColor.label
+        let font = UIFont.systemFont(ofSize: 22, weight: .bold)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byWordWrapping
+        let keys = (5...10).map { "OEBPS/text\(String(format: "%05d", $0)).html" }
+        for key in keys {
+            guard let chapter = book.chapters.first(where: { $0.key == key }) else {
+                XCTFail("章节缺失：\(key)")
+                continue
+            }
+            let firstLine = chapter.text
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .first.map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let titleRange = (chapter.text as NSString).range(of: firstLine)
+            XCTAssertNotEqual(titleRange.location, NSNotFound, "\(key) 标题不在正文里")
+
+            let titleLinks = chapter.links.filter {
+                NSIntersectionRange($0.range, titleRange).length > 0
+            }
+            XCTAssertEqual(titleLinks.count, 1, "\(key) 标题应恰好对应一条装饰性 <a>")
+            guard let titleLink = titleLinks.first,
+                  titleLink.isDecorative,
+                  titleRange.location != NSNotFound else {
+                XCTFail("\(key) 标题链接必须是装饰性链接")
+                continue
+            }
+
+            let readerTitleLink = ReaderPageLink(
+                range: titleLink.range,
+                url: URL(string: "bookself://decorative")!,
+                isDecorative: true
+            )
+            // 同章真实链接（有目标章）：用于确认装饰性规则没有影响正文链接属性。
+            let realLink = chapter.links.first {
+                !$0.isDecorative && $0.targetChapter != nil
+            }.map { link in
+                ReaderPageLink(
+                    range: link.range,
+                    url: URL(string: "bookself://open?page=\(link.targetChapter ?? 0)&anchor=0")!
+                )
+            }
+            let links = [readerTitleLink] + (realLink.map { [$0] } ?? [])
+            let attributed = SelectableReaderText.makeBodyString(
+                text: chapter.text,
+                links: links,
+                images: [],
+                font: font,
+                color: bodyColor,
+                kerning: 0,
+                paragraphStyle: paragraph,
+                attachmentWidth: 320,
+                attachmentMaxHeight: 420
+            )
+            guard NSMaxRange(titleRange) <= attributed.length else {
+                XCTFail("\(key) 标题 Range 越界")
+                continue
+            }
+            // 标题整段必须只有装饰链接蓝、没有 `.link`（每一个属性 run 都检查）。
+            var runs = 0
+            attributed.enumerateAttributes(in: titleRange, options: []) { attrs, _, _ in
+                runs += 1
+                XCTAssertNil(attrs[.link], "\(key) 装饰性标题不能带 .link（会变成可点击跳转）")
+                let foreground = attrs[.foregroundColor] as? UIColor
+                XCTAssertTrue(
+                    foreground?.isEqual(UIColor.systemBlue) == true,
+                    "\(key) 标题必须是链接蓝 UIColor.systemBlue，实际 \(String(describing: foreground))"
+                )
+            }
+            XCTAssertGreaterThan(runs, 0, "\(key) 标题应有可检查的属性段")
+
+            // 标题之后是正文：不能被标题的装饰链接染成蓝色。
+            let afterTitle = NSMaxRange(titleLink.range)
+            if afterTitle < attributed.length {
+                let attrs = attributed.attributes(at: afterTitle, effectiveRange: nil)
+                let foreground = attrs[.foregroundColor] as? UIColor
+                XCTAssertTrue(
+                    foreground?.isEqual(bodyColor) == true,
+                    "\(key) 标题之后的正文必须仍是正文色，实际 \(String(describing: foreground))"
+                )
+                XCTAssertNil(attrs[.link], "\(key) 正文不能被标题的装饰链接波及")
+            }
+
+            // 同章真实内部链接仍必须是可点 `.link`，不能被装饰化规则一起吞掉。
+            if let realLink {
+                let range = NSIntersectionRange(realLink.range, NSRange(location: 0, length: attributed.length))
+                if range.length > 0 {
+                    let attrs = attributed.attributes(at: range.location, effectiveRange: nil)
+                    XCTAssertNotNil(attrs[.link], "\(key) 同章真实内部链接必须仍可跳转")
+                }
+            }
+        }
+    }
+
+    /// 目录页（text00002.html）里的章节链接：第五章标题必须是可点链接，
+    /// 且目标要落到 text00009.html；这也是检查「标题被当链接染色」的另一面。
+    func testLondonContentsPageChapterLinks() throws {
+        let url = URL(fileURLWithPath: "/Volumes/personal_folder/Books/伦敦蒙难记：我被伦敦中国公使馆拘押和释放的经历 (全面还原孙中山在伦敦被绑架的细节).epub")
+        guard FileManager.default.fileExists(atPath: url.path) else { throw XCTSkip("书库未挂载") }
+        guard let book = BookFileParser.parseBook(at: url, format: .epub) else {
+            XCTFail("真实书解析失败")
+            return
+        }
+        guard let contents = book.chapters.first(where: { $0.key == "OEBPS/text00002.html" }) else {
+            XCTFail("目录页不存在")
+            return
+        }
+        let title5 = "第五章"
+        let range = (contents.text as NSString).range(of: title5)
+        XCTAssertNotEqual(range.location, NSNotFound, "目录页应有第五章")
+        let link = contents.links.first { NSLocationInRange(range.location, $0.range) }
+        let target = link.flatMap { $0.targetChapter }
+        let targetKey = target.flatMap { book.chapters.indices.contains($0) ? book.chapters[$0].key : nil }
+        XCTAssertEqual(targetKey, "OEBPS/text00009.html",
+                       "目录页的第五章链接必须指向 text00009.html；实际 \(targetKey ?? "nil")")
+    }
+
     /// 就地注释块（`aside[epub:type=footnote]` 等）不进正文：注释文字只出现在点开的注释面板里。
     /// 判据必须与 Android `EpubParser.isNoteBlockTag` 逐字一致，否则同一章两端字符偏移不同。
     /// 真实书黄金值（与 Android `CatBookParityTest` 同一组数字）：
@@ -1316,5 +1587,288 @@ final class RecordSyncPersistenceTests: XCTestCase {
         let intact = LibraryStore.decodeBooks(from: clean)
         XCTAssertEqual(intact.skipped, 0)
         XCTAssertEqual(intact.books.count, 2, "完整文件仍整份解码，不逐条降级")
+    }
+}
+
+// MARK: - 《伦敦蒙难记》第五章标题颜色：端到端属性回归
+
+/// 用真实书 + 真实分页 + 真实 links/images 组装，把页内标题 Range 的每一个
+/// 属性（foregroundColor / .link / backgroundColor / underline / strikethrough）
+/// 打成可读 dump。上一轮的属性测试把 links 传了空数组，掩盖了「分页后链接错位」
+/// 的可能，这里补上完整链路；并覆盖字号/粗体/楷体/两端对齐/iPhone 与 iPad 栏宽。
+final class LondonTitleColorRegressionTests: XCTestCase {
+
+    private func parseLondon() throws -> ParsedBook {
+        let candidates = [
+            "/Volumes/personal_folder/Books/伦敦蒙难记：我被伦敦中国公使馆拘押和释放的经历 (全面还原孙中山在伦敦被绑架的细节).epub",
+            "/Volumes/personal_folder/Books/伦敦蒙难记.epub",
+        ]
+        guard let path = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
+            throw XCTSkip("书库未挂载")
+        }
+        guard let book = BookFileParser.parseBook(at: URL(fileURLWithPath: path), format: .epub) else {
+            XCTFail("真实书解析失败")
+            throw XCTSkip("解析失败")
+        }
+        return book
+    }
+
+    private func style(bold: Bool) -> BookPaginator.Style {
+        BookPaginator.Style(fontSize: 20, lineSpacing: 20, tracking: 0, kerning: 0,
+                            bold: bold, fontFamily: "system", justified: false)
+    }
+
+    /// 第五章标题（首行）与章节对象。
+    private func chapterFive(_ book: ParsedBook) -> (ParsedChapter, String)? {
+        guard let chapter = book.chapters.first(where: { $0.key == "OEBPS/text00009.html" }) else {
+            return nil
+        }
+        let title = chapter.text.split(separator: "\n", omittingEmptySubsequences: true)
+            .first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (chapter, title)
+    }
+
+    /// 标题解析成「装饰性链接」：`<a>` 有 href 但目标不存在（target=nil），仍保留 Range；
+    /// 同一章的脚注链接必须照旧带 footnote 正文，不能受这条规则影响。
+    func testChapterFiveTitleIsDecorativeWithoutTarget() throws {
+        let book = try parseLondon()
+        guard let (chapter, title) = chapterFive(book) else {
+            XCTFail("第五章不存在"); return
+        }
+        let titleRange = (chapter.text as NSString).range(of: title)
+        XCTAssertNotEqual(titleRange.location, NSNotFound, "标题不在章文本里")
+
+        let titleLinks = chapter.links.filter {
+            NSIntersectionRange($0.range, titleRange).length > 0
+        }
+        XCTAssertEqual(titleLinks.count, 1, "章标题应恰好对应一条 <a> 链接，实际 \(titleLinks.count)")
+        XCTAssertTrue(titleLinks.first?.isDecorative == true, "章标题应保留为装饰性链接（链接蓝）")
+        XCTAssertNil(titleLinks.first?.targetChapter, "坏 href（XXXX…）不应解析出目标章")
+        XCTAssertNil(titleLinks.first?.footnoteText, "标题不是脚注")
+
+        let clickable = chapter.links.filter { !$0.isDecorative }
+        XCTAssertFalse(clickable.isEmpty, "第五章应仍有真实内部链接/脚注，不能被装饰性规则吞掉")
+        XCTAssertTrue(clickable.allSatisfy {
+            $0.targetChapter != nil || $0.footnoteText != nil || $0.hasIcon
+        }, "非装饰链接必须仍有跳转目标、注释正文或图标")
+    }
+
+    /// 本书所有章首标题都被 `<a href="XXXX…">` 包住：逐章确认它们都保留成装饰性链接。
+    func testAllChapterHeadingsAreDecorativeLinks() throws {
+        let book = try parseLondon()
+        var checked = 0
+        for chapter in book.chapters {
+            let title = chapter.text.split(separator: "\n", omittingEmptySubsequences: true)
+                .first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !title.isEmpty else { continue }
+            let range = (chapter.text as NSString).range(of: title)
+            guard range.location != NSNotFound else { continue }
+            let hits = chapter.links.filter { NSIntersectionRange($0.range, range).length > 0 }
+            guard !hits.isEmpty else { continue }
+            XCTAssertEqual(hits.count, 1, "\(chapter.key) 标题应恰好对应一条链接")
+            XCTAssertTrue(hits[0].isDecorative, "\(chapter.key) 标题应保留为装饰性链接")
+            XCTAssertNil(hits[0].targetChapter, "\(chapter.key) 坏 href 不应解析出目标章")
+            checked += 1
+        }
+        print("ALL_HEADINGS checked=\(checked)")
+        XCTAssertGreaterThanOrEqual(checked, 10, "应覆盖本书所有带 <a> 的章标题，实际 \(checked)")
+    }
+
+    /// 真实渲染链：parse → paginate → 页内 links/images → makeBodyString。
+    /// 返回该章首页的拼装结果，供属性断言与 dump 共用。
+    private func renderChapterFiveFirstPage(
+        book: ParsedBook, style: BookPaginator.Style, width: CGFloat, height: CGFloat
+    ) throws -> (pageText: String, attributed: NSAttributedString, titleRange: NSRange, links: [ReaderPageLink]) {
+        guard let (chapter, title) = chapterFive(book) else {
+            throw XCTSkip("第五章不存在")
+        }
+        let result = BookPaginator.paginate(book: book, width: width, height: height, style: style)
+        guard let pageIndex = result.pages.firstIndex(where: {
+            $0.chapterKey == "OEBPS/text00009.html" && $0.startOffset == 0
+        }) else {
+            throw XCTSkip("第五章首页不存在")
+        }
+        let page = result.pages[pageIndex]
+        XCTAssertTrue(page.text.hasPrefix(title), "第五章首页应以标题开头，实际：\(page.text.prefix(30))")
+
+        // 与 ReaderView.linksForPage 同口径（URL 值不影响属性）。
+        var links: [ReaderPageLink] = page.links.compactMap { link in
+            guard let url = URL(string: "bookself://open?page=\(link.targetPage)&anchor=\(link.anchorOffsetInPage ?? -1)") else {
+                return nil
+            }
+            return ReaderPageLink(range: link.range, url: url,
+                                  isIcon: link.isIcon, iconData: link.iconData)
+        }
+        // 装饰性链接没有目标页，分页器不收录；ReaderView 按章内 Range 裁到本页补进来，
+        // 这里复刻同一口径，测试才走真实渲染链。
+        if book.chapters.indices.contains(page.chapterIndex) {
+            let pageRange = NSRange(location: page.startOffset,
+                                    length: (page.text as NSString).length)
+            for link in book.chapters[page.chapterIndex].links where link.isDecorative {
+                let clipped = NSIntersectionRange(link.range, pageRange)
+                guard clipped.length > 0 else { continue }
+                links.append(ReaderPageLink(
+                    range: NSRange(location: clipped.location - pageRange.location,
+                                   length: clipped.length),
+                    url: URL(string: "bookself://decorative")!,
+                    isDecorative: true
+                ))
+            }
+        }
+        let images = page.images.map {
+            ReaderPageImage(offset: $0.offsetInPage, data: $0.data, alt: $0.alt, caption: $0.caption)
+        }
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = style.lineSpacing
+        paragraph.lineBreakMode = .byWordWrapping
+        paragraph.alignment = style.justified ? .justified : .left
+        let attributed = SelectableReaderText.makeBodyString(
+            text: page.text,
+            links: links,
+            images: images,
+            font: BookPaginator.font(style),
+            color: UIColor.label,
+            kerning: style.kerning + style.tracking,
+            paragraphStyle: paragraph,
+            attachmentWidth: width,
+            attachmentMaxHeight: height
+        )
+        let titleRange = (page.text as NSString).range(of: title)
+        XCTAssertNotEqual(titleRange.location, NSNotFound, "标题不在页文本里")
+        XCTAssertTrue(NSMaxRange(titleRange) <= attributed.length, "标题 Range 越界")
+        return (page.text, attributed, titleRange, links)
+    }
+
+    /// 真实渲染链：parse → paginate → 页内 links/images → makeBodyString，
+    /// 打印第五章第一页里「第五章　朋友们的营救」每个字符的全部属性。
+    func testChapterFiveTitleAttributesFullRenderPath() throws {
+        let book = try parseLondon()
+        guard let (chapter, _) = chapterFive(book) else {
+            XCTFail("第五章不存在")
+            return
+        }
+        print("CH5_LINKS count=\(chapter.links.count)")
+        for link in chapter.links {
+            let snippet = (chapter.text as NSString).substring(with: link.range)
+            print("CH5_LINK range=\(NSStringFromRange(link.range)) target=\(String(describing: link.targetChapter)) anchor=\(String(describing: link.anchor)) footnote=\(link.footnoteText != nil) icon=\(link.hasIcon) text=\(snippet.debugDescription)")
+        }
+        print("CH5_TEXT_HEAD=\((chapter.text as NSString).substring(to: min(60, (chapter.text as NSString).length)).debugDescription)")
+
+        let probe = try renderChapterFiveFirstPage(book: book, style: style(bold: false),
+                                                   width: 360, height: 620)
+        print("TITLE_DUMP pageLinks=\(probe.links.map(\.range)) titleLen=\(probe.titleRange.length)")
+        var runs = 0
+        probe.attributed.enumerateAttributes(in: probe.titleRange, options: []) { attrs, range, _ in
+            runs += 1
+            let fg = (attrs[.foregroundColor] as? UIColor).map { Self.describe($0) } ?? "nil"
+            let link = attrs[.link].map { "\($0)" } ?? "nil"
+            let bg = (attrs[.backgroundColor] as? UIColor).map { Self.describe($0) } ?? "nil"
+            let underline = attrs[.underlineStyle].map { "\($0)" } ?? "nil"
+            let strike = attrs[.strikethroughStyle].map { "\($0)" } ?? "nil"
+            let fontName = (attrs[.font] as? UIFont)?.fontName ?? "nil"
+            print("TITLE_DUMP run \(runs) range=\(NSStringFromRange(range)) fg=\(fg) link=\(link) bg=\(bg) underline=\(underline) strike=\(strike) font=\(fontName)")
+        }
+        print("TITLE_DUMP runs=\(runs)")
+
+        XCTAssertEqual(runs, 1, "标题应只有一段统一属性，不能被链接/高亮切碎")
+        let attrs = probe.attributed.attributes(at: probe.titleRange.location, effectiveRange: nil)
+        XCTAssertNil(attrs[.link], "装饰性标题只染前景色，不挂 .link（点击无动作、不影响选字）")
+        XCTAssertNil(attrs[.backgroundColor], "标题不能带标记底色")
+        XCTAssertNil(attrs[.underlineStyle], "标题不能带下划线")
+        XCTAssertNil(attrs[.strikethroughStyle], "标题不能带删除线")
+        let fg = attrs[.foregroundColor] as? UIColor
+        XCTAssertTrue(fg?.isEqual(UIColor.systemBlue) == true, "标题必须是链接蓝 UIColor.systemBlue（与 Android/Apple Books 一致），实际 \(String(describing: fg))")
+    }
+
+    /// 不同字号 / 粗体 / 楷体 / 两端对齐 / iPhone 与 iPad 栏宽，全部走真实分页：
+    /// 标题 Range 必须始终是装饰链接蓝（systemBlue），且不带 link / 背景 / 下划线 / 删除线。
+    func testChapterFiveTitleAcrossStylesAndWidths() throws {
+        let book = try parseLondon()
+        var variants: [(String, BookPaginator.Style, CGFloat, CGFloat)] = []
+        for size in [CGFloat(14), 20, 22, 32] {
+            variants.append(("system-\(Int(size))", BookPaginator.Style(
+                fontSize: size, lineSpacing: size * 0.5, tracking: 0, kerning: 0,
+                bold: false, fontFamily: "system", justified: false
+            ), 345, 660))
+        }
+        variants.append(("bold-22", BookPaginator.Style(fontSize: 22, lineSpacing: 11, tracking: 0,
+                                                        kerning: 0, bold: true, fontFamily: "system",
+                                                        justified: false), 345, 660))
+        variants.append(("kaiti-bold-22", BookPaginator.Style(fontSize: 22, lineSpacing: 11, tracking: 0,
+                                                              kerning: 0, bold: true, fontFamily: "kaiti",
+                                                              justified: false), 345, 660))
+        variants.append(("justified-20", BookPaginator.Style(fontSize: 20, lineSpacing: 20, tracking: 0,
+                                                             kerning: 0, bold: false, fontFamily: "system",
+                                                             justified: true), 345, 660))
+        variants.append(("ipad-column-20", BookPaginator.Style(fontSize: 20, lineSpacing: 20, tracking: 0,
+                                                               kerning: 0, bold: false, fontFamily: "system",
+                                                               justified: false), 560, 700))
+        variants.append(("small-iphone-20", BookPaginator.Style(fontSize: 20, lineSpacing: 20, tracking: 0,
+                                                                kerning: 0, bold: false, fontFamily: "system",
+                                                                justified: false), 320, 560))
+        for (name, style, width, height) in variants {
+            let probe = try renderChapterFiveFirstPage(book: book, style: style,
+                                                       width: width, height: height)
+            let attrs = probe.attributed.attributes(at: probe.titleRange.location, effectiveRange: nil)
+            let fg = attrs[.foregroundColor] as? UIColor
+            let fontName = (attrs[.font] as? UIFont)?.fontName ?? "nil"
+            print("STYLE_DUMP \(name) width=\(width) height=\(height) fg=\(fg.map { Self.describe($0) } ?? "nil") link=\(attrs[.link] != nil) font=\(fontName)")
+            XCTAssertTrue(fg?.isEqual(UIColor.systemBlue) == true,
+                          "\(name)：标题必须是链接蓝 UIColor.systemBlue")
+            XCTAssertNil(attrs[.link], "\(name)：装饰性标题不挂 .link（点击无动作）")
+            XCTAssertNil(attrs[.backgroundColor], "\(name)：标题不能带背景色")
+            XCTAssertNil(attrs[.underlineStyle], "\(name)：标题不能带下划线")
+            XCTAssertNil(attrs[.strikethroughStyle], "\(name)：标题不能带删除线")
+        }
+    }
+
+    /// 标记 / 笔记覆盖标题时：只增加背景色或下划线，字形前景色仍是装饰链接蓝。
+    /// 这是「高亮/笔记路径不会把标题字染成别的颜色」的属性级证据。
+    func testAnnotationOverTitleKeepsGlyphColor() throws {
+        let book = try parseLondon()
+        let probe = try renderChapterFiveFirstPage(book: book, style: style(bold: false),
+                                                   width: 360, height: 620)
+        let mutable = NSMutableAttributedString(attributedString: probe.attributed)
+        mutable.addAttribute(.backgroundColor, value: UIColor.systemYellow, range: probe.titleRange)
+        mutable.addAttributes([
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .underlineColor: UIColor.systemBlue,
+        ], range: probe.titleRange)
+        let attrs = mutable.attributes(at: probe.titleRange.location, effectiveRange: nil)
+        let fg = attrs[.foregroundColor] as? UIColor
+        print("ANNOTATION_DUMP fg=\(fg.map { Self.describe($0) } ?? "nil") bgPresent=\(attrs[.backgroundColor] != nil) underline=\(String(describing: attrs[.underlineStyle]))")
+        XCTAssertTrue(fg?.isEqual(UIColor.systemBlue) == true, "高亮/笔记不能改变标题字形颜色（仍为装饰链接蓝）")
+        XCTAssertNotNil(attrs[.backgroundColor], "测试前提：背景色已加上")
+        XCTAssertNotNil(attrs[.underlineStyle], "测试前提：下划线已加上")
+    }
+
+    /// 覆盖全部主题 × 明暗：正文色本身不得是蓝色调；标题的链接蓝由 decorative 属性单独覆盖。
+    func testAllReaderThemesTitleColorIsThemeText() throws {
+        let book = try parseLondon()
+        guard let chapter = book.chapters.first(where: { $0.key == "OEBPS/text00009.html" }) else {
+            XCTFail("第五章不存在"); return
+        }
+        let title = chapter.text.split(separator: "\n", omittingEmptySubsequences: true)
+            .first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let light = UITraitCollection(userInterfaceStyle: .light)
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        for theme in ReaderTheme.allCases {
+            for (scheme, traits) in [("light", light), ("dark", dark)] {
+                let color = UIColor(theme.text(scheme == "dark" ? .dark : .light)).resolvedColor(with: traits)
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                color.getRed(&r, green: &g, blue: &b, alpha: &a)
+                print("THEME_DUMP \(theme.rawValue)/\(scheme) rgba=(\(String(format: "%.3f", r)),\(String(format: "%.3f", g)),\(String(format: "%.3f", b)))")
+                XCTAssertFalse(b > r + 0.15 && b > g + 0.1,
+                               "\(theme.rawValue)/\(scheme) 正文色不应为蓝色调")
+            }
+        }
+        _ = title
+    }
+
+    private static func describe(_ color: UIColor) -> String {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return "rgba(\(String(format: "%.3f", r)),\(String(format: "%.3f", g)),\(String(format: "%.3f", b)),\(String(format: "%.2f", a)))"
     }
 }

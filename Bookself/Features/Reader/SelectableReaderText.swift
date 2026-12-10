@@ -23,6 +23,9 @@ struct ReaderPageLink: Equatable {
     var isIcon: Bool = false
     /// 图标图片字节（EPUB 条目或 data URI 解出来的真实位图）。nil / 解码失败时回退箭头。
     var iconData: Data? = nil
+    /// 装饰性链接：`<a>` 有 href 但目标不可解析（无跳转目标）。渲染成链接蓝，
+    /// 但不挂 `.link` —— 点击无动作、不影响正文选字，也不会出现下划线。
+    var isDecorative: Bool = false
 }
 
 /// 页内图片（含图注）：`offset` 是页文本里 U+FFFC 占位符的位置。
@@ -132,6 +135,9 @@ struct SelectableReaderText: View {
     var onOpenLink: (URL) -> Void = { _ in }
     /// 笔记笔形图标的主色（跟随阅读主题 accent；填充圆底 + 白色笔杆，深浅色都可读）。
     var notePenTint: Color = BooksTheme.accent
+    /// 父视图用来打断进行中的 Pencil 划线（目录弹出 / 设置打开 / 进后台等）。
+    /// 数值变化即取消当前笔迹，不提交半截标注。
+    var pencilCancelToken: Int = 0
 
     /// 正文 + 图片/图标附件 + 链接属性的组装。抽成静态纯函数，渲染口径可以被单测锁住
     /// （图标是书中真实位图还是回退箭头、占位符是否仍是 1 个码元、回退后是否还可点）。
@@ -194,10 +200,16 @@ struct SelectableReaderText: View {
 
         // 内部链接：目录章节、脚注。轻点由 UITextView 的 delegate 接管，
         // 不会和父视图的「1/6 翻页 / 中间切工具栏」手势打架。
+        // 装饰性链接（`<a>` 的 href 指不到任何章）只加前景色，不加 `.link`：
+        // 对齐 Android ReaderLinkSpan / Apple Books 的链接蓝，但不产生点击与下划线。
         for link in links {
             let range = NSIntersectionRange(link.range, fullRange)
             guard range.length > 0 else { continue }
-            string.addAttribute(.link, value: link.url, range: range)
+            if link.isDecorative {
+                string.addAttribute(.foregroundColor, value: UIColor.systemBlue, range: range)
+            } else {
+                string.addAttribute(.link, value: link.url, range: range)
+            }
         }
         return string
     }
@@ -338,7 +350,10 @@ struct SelectableReaderText: View {
             notePenColor: resolvedNotePenColor,
             links: links,
             images: images,
-            onOpenLink: onOpenLink
+            onOpenLink: onOpenLink,
+            onPencilHighlight: { range in handlePencilHighlight(range) },
+            onPencilActivityChange: onInteractionActiveChange,
+            pencilCancelToken: pencilCancelToken
         )
         // 高度必须「钉死」成版心高度：maxHeight 只是上限，若内容自然高度略小，
         // 页脚就会浮到正文中间；略大则最后一行被裁成半截。固定高度后两者都不会发生。
@@ -559,17 +574,10 @@ struct SelectableReaderText: View {
         }
         .padding(.vertical, ReaderTextMenu.verticalPadding)
         .frame(width: ReaderTextMenu.width)
-        .background(
-            .regularMaterial,
-            in: RoundedRectangle(cornerRadius: ReaderTextMenu.cornerRadius, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ReaderTextMenu.cornerRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
-        )
-        .shadow(color: .black.opacity(0.25), radius: 22, x: 0, y: 10)
-        // 深色玻璃观感：菜单固定按深色渲染（材料 + primary/secondary 一起变白），
-        // 不受浅色页面影响；除材质外不再叠加任何玻璃特效。
+        .modifier(OfficialGlassPanel(cornerRadius: ReaderTextMenu.cornerRadius))
+        // 深色玻璃观感：菜单固定按深色渲染（系统玻璃/材料与 primary/secondary 一起变白），
+        // 不受浅色页面影响。iOS 26+ 由系统 Liquid Glass 渲染，旧系统用系统 `.regularMaterial`；
+        // 已移除自建白色描边与额外阴影。
         .environment(\.colorScheme, .dark)
     }
 
@@ -714,6 +722,36 @@ struct SelectableReaderText: View {
         showToast("已标示")
     }
 
+    /// Pencil 划线命中后的提交路径：与「选中文字 → 重点标示」完全同一条链路，
+    /// 只是 Range 来自 HitTester 而不是 UITextView 选择。
+    ///
+    /// 绝不向正文插入字符：只追加 BookHighlight（overlay 由现有 backgroundColor
+    /// 属性绘制），locator 仍是 `ep:` 章节偏移 + 长度 + 片段。
+    private func handlePencilHighlight(_ range: NSRange) {
+        let length = (text as NSString).length
+        guard range.location >= 0, range.length > 0,
+              range.location + range.length <= length else { return }
+        let quote = (text as NSString).substring(with: range)
+        guard !quote.isEmpty else { return }
+
+        let locator = locatorString(for: range, quote: quote)
+        if let index = highlights.firstIndex(where: { $0.locator == locator }) {
+            // 同一段文字的重复划线：只校正颜色，不产生第二条。
+            highlights[index].colorHex = "#FFD54A"
+        } else {
+            highlights.append(
+                BookHighlight(locator: locator, text: quote, colorHex: "#FFD54A")
+            )
+        }
+        saveHighlights()
+        UISelectionFeedbackGenerator().selectionChanged()
+
+        // 与菜单「重点标示」一致：收起选区/菜单并让 ReaderView 把本地标注
+        // 按 id 合并进 BookRecord（sidecar + ReaderSyncCoordinator）。
+        dismissSelection()
+        showToast("已标示")
+    }
+
     private func removeHighlight(_ highlight: BookHighlight) {
         let locator = highlight.locator
         guard highlights.contains(where: { $0.locator == locator }) else {
@@ -813,7 +851,7 @@ struct SelectableReaderText: View {
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(.regularMaterial, in: Capsule())
+                    .modifier(OfficialGlassCapsule())
                     .padding(.bottom, 6)
                     .transition(.opacity)
                     .allowsHitTesting(false)
@@ -873,14 +911,18 @@ struct SelectableReaderText: View {
     /// - 新格式：`ep:<章节 key>:<章内字符偏移>:<长度>:<选区原文>`（跨排版）。
     /// - 章节 key 缺失（示例文本）：退回 `page:<页号>:<起始>:<长度>`，与旧版兼容。
     private func locatorString(for selection: ReaderTextSelection) -> String {
+        locatorString(for: selection.range, quote: selection.text)
+    }
+
+    private func locatorString(for range: NSRange, quote: String) -> String {
         guard !chapterKey.isEmpty else {
-            return "page:\(pageIndex):\(selection.range.location):\(selection.range.length)"
+            return "page:\(pageIndex):\(range.location):\(range.length)"
         }
         return ReaderLocator.encode(
             chapterKey: chapterKey,
-            offset: chapterStartOffset + selection.range.location,
-            length: selection.range.length,
-            quote: selection.text
+            offset: chapterStartOffset + range.location,
+            length: range.length,
+            quote: quote
         )
     }
 
@@ -1012,6 +1054,24 @@ final class SelectableBodyTextView: UITextView {
     var notePenAnchors: [NotePenAnchor] = []
     var notePenColor: UIColor = .systemOrange
 
+    /// Pencil 实时预览矩形（视图坐标）。只画在正文下方，不重建 attributedText。
+    private(set) var pencilPreviewRects: [CGRect] = []
+    /// 预览用和正式高亮同一色系（#FFD54A），略透明显得更「荧光笔」。
+    var pencilPreviewColor = UIColor(red: 1.0, green: 0.835, blue: 0.29, alpha: 0.55)
+
+    func updatePencilPreview(_ rects: [CGRect]) {
+        guard rects != pencilPreviewRects else { return }
+        let oldRects = pencilPreviewRects
+        pencilPreviewRects = rects
+        // 按行矩形列表做 diff：只失效真正变化的行，未变化的行保持干净。
+        // 不能用 old∪new 包围盒——跨行笔画时它会把起点到终点的整页标脏。
+        let dirty = PencilPreviewInvalidation.dirtyRects(from: oldRects, to: rects)
+        guard !dirty.isEmpty else { return }
+        for rect in dirty {
+            setNeedsDisplay(rect.insetBy(dx: -2, dy: -2))
+        }
+    }
+
     func updateNotePenAnchors(_ anchors: [NotePenAnchor]) {
         guard anchors != notePenAnchors else { return }
         notePenAnchors = anchors
@@ -1026,6 +1086,14 @@ final class SelectableBodyTextView: UITextView {
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool { false }
 
     override func draw(_ rect: CGRect) {
+        // Pencil 预览先铺在正文下方：super.draw 的正文永远压在上面，
+        // 不遮挡文字，也不需要改 attributedText 或插入任何字符。
+        if !pencilPreviewRects.isEmpty {
+            pencilPreviewColor.setFill()
+            for previewRect in pencilPreviewRects where previewRect.intersects(rect) {
+                UIBezierPath(roundedRect: previewRect, cornerRadius: 2).fill()
+            }
+        }
         super.draw(rect)
         guard !notePenAnchors.isEmpty else { return }
         for anchor in notePenAnchors {
@@ -1095,6 +1163,12 @@ private struct SelectableReaderTextView: UIViewRepresentable {
     let links: [ReaderPageLink]
     let images: [ReaderPageImage]
     let onOpenLink: (URL) -> Void
+    /// Pencil 划线命中后的提交回调（页内 UTF-16 Range）。
+    let onPencilHighlight: (NSRange) -> Void
+    /// Pencil 笔迹进行中锁住父视图的翻页/切工具栏手势。
+    let onPencilActivityChange: (Bool) -> Void
+    /// 父视图打断信号：数值变化 → 取消当前笔迹（目录/设置/进后台等）。
+    let pencilCancelToken: Int
 
     func makeUIView(context: Context) -> SelectableBodyTextView {
         let view = SelectableBodyTextView(frame: .zero)
@@ -1133,6 +1207,7 @@ private struct SelectableReaderTextView: UIViewRepresentable {
         context.coordinator.textView = view
         context.coordinator.installHighlightTap(on: view)
         context.coordinator.installNotePenTap(on: view)
+        context.coordinator.installPencilHighlight(on: view)
         return view
     }
 
@@ -1143,9 +1218,12 @@ private struct SelectableReaderTextView: UIViewRepresentable {
         // 尺寸/单双页切换可能改变 contentHeight：正文始终禁止竖向滚动。
         view.isScrollEnabled = false
 
+        // 排版版本变了（翻页 / 字号 / 页宽 / 主题 / 标注变化）：先取消进行中的
+        // Pencil 笔迹，绝不把旧坐标画到新排版上。
         if coordinator.appliedSignature != signature {
-            coordinator.appliedSignature = signature
             let pageChanged = coordinator.appliedPageIndex != pageIndex
+            coordinator.cancelPencilStroke(pageChanged ? .pageChanged : .layoutChanged)
+            coordinator.appliedSignature = signature
             coordinator.appliedPageIndex = pageIndex
 
             // 赋值 attributedText 前先把文字容器宽度钉死成分页器用的版心宽度：
@@ -1173,6 +1251,13 @@ private struct SelectableReaderTextView: UIViewRepresentable {
                 coordinator.suppressSelectionEvents = false
             }
         }
+
+        // 目录/设置/工具栏弹出、进后台：父视图递增 token → 取消当前笔迹。
+        if coordinator.lastPencilCancelToken != pencilCancelToken {
+            coordinator.lastPencilCancelToken = pencilCancelToken
+            coordinator.cancelPencilStroke(.contentsOpened)
+        }
+        coordinator.updatePencilLayoutToken(signature)
 
         if coordinator.lastClearToken != clearSelectionToken {
             coordinator.lastClearToken = clearSelectionToken
@@ -1322,6 +1407,8 @@ private struct SelectableReaderTextView: UIViewRepresentable {
         private var dismissTap: UITapGestureRecognizer?
         private var highlightTap: UITapGestureRecognizer?
         private var notePenTap: UITapGestureRecognizer?
+        private var pencilRecognizer: PencilHighlightGestureRecognizer?
+        var lastPencilCancelToken = Int.min
         private var menuRectInWindow: CGRect = .zero
 
         init(_ parent: SelectableReaderTextView) {
@@ -1391,6 +1478,43 @@ private struct SelectableReaderTextView: UIViewRepresentable {
             tap.delegate = self
             view.addGestureRecognizer(tap)
             notePenTap = tap
+        }
+
+        // MARK: Pencil 划线高亮
+
+        /// 独立 Pencil recognizer：只吃 .pencil，手指与系统选字完全不经过它。
+        func installPencilHighlight(on view: SelectableBodyTextView) {
+            guard pencilRecognizer == nil else { return }
+            let recognizer = PencilHighlightGestureRecognizer()
+            recognizer.onPreviewChange = { [weak view] rects in
+                view?.updatePencilPreview(rects)
+            }
+            recognizer.onCommit = { [weak self] range in
+                guard let self else { return }
+                self.parent.onPencilHighlight(range)
+            }
+            recognizer.selectionConflictCheck = { [weak self, weak view] in
+                // 菜单/系统选字正在进行时，让位给现有选择链路，Pencil 不抢注。
+                guard let self else { return true }
+                if self.parent.menuVisible || self.parent.highlightMenuActive { return true }
+                guard let view else { return true }
+                return view.selectedRange.length > 0
+            }
+            recognizer.onStrokeActivityChange = { [weak self] active in
+                // Pencil 笔迹期间锁住 SwiftUI 的翻页拖动/轻点（否则一笔横向划线
+                // 会被整页 DragGesture 当成翻页）。手指完全不受影响。
+                self?.parent.onPencilActivityChange(active)
+            }
+            view.addGestureRecognizer(recognizer)
+            pencilRecognizer = recognizer
+        }
+
+        func cancelPencilStroke(_ reason: PencilStrokeCancelReason) {
+            pencilRecognizer?.cancelStroke(reason)
+        }
+
+        func updatePencilLayoutToken(_ token: String) {
+            pencilRecognizer?.layoutToken = token
         }
 
         @objc private func handleHighlightTap(_ recognizer: UITapGestureRecognizer) {
@@ -1597,6 +1721,12 @@ private struct SelectableReaderTextView: UIViewRepresentable {
         }
 
         func tearDown() {
+            // 视图被移除/页面重建：进行中的 Pencil 笔迹一律作废，不提交。
+            pencilRecognizer?.cancelStroke(.viewTornDown)
+            if let pencilRecognizer {
+                pencilRecognizer.view?.removeGestureRecognizer(pencilRecognizer)
+            }
+            pencilRecognizer = nil
             removeDismissTap()
             if let highlightTap {
                 highlightTap.view?.removeGestureRecognizer(highlightTap)

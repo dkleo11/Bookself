@@ -91,6 +91,10 @@ enum CoverStore {
         do {
             try FileManager.default.createDirectory(at: coversDirectory, withIntermediateDirectories: true)
             try data.write(to: fileURL(forCoverNamed: name), options: .atomic)
+            // 封面可能覆盖旧文件：让内存缩略图缓存丢掉旧图，下次显示按新文件解码。
+            Task { @MainActor in
+                CoverImageCache.shared.invalidate(name)
+            }
             return name
         } catch {
             NSLog("Bookself: 封面写入失败：\(error.localizedDescription)")

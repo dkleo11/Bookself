@@ -207,6 +207,99 @@ enum ReaderPageLogic {
         return recent.min(by: { $0.time < $1.time })?.fromPage
     }
 
+    // MARK: 回跳来路（链跳 / 拖动提交 / 快翻提交共用同一个栈）
+
+    /// 一条来路的来源，决定页脚唯一那个回跳钮的无障碍文案。
+    enum JumpBackSource: String, Equatable {
+        /// 目录 / 标注 / 书签 / 内部链接的跳页。
+        case link
+        /// 进度条拖动的提交。
+        case scrub
+        /// 快速翻页批次。
+        case rapidTurn
+
+        /// 「回到……前的位置」的完整读法。
+        var accessibilityLabel: String {
+            switch self {
+            case .link: return "回到链接跳转前的位置"
+            case .scrub: return "回到拖动进度前的位置"
+            case .rapidTurn: return "回到这一批翻页前的位置"
+            }
+        }
+    }
+
+    /// 一次「来路」：跳转前的页号 + 跨排版 locator（换字号 / 旋转后优先按 locator 落页）。
+    struct JumpBackEntry: Equatable {
+        let pageIndex: Int
+        let locator: String?
+        let source: JumpBackSource
+
+        init(pageIndex: Int, locator: String?, source: JumpBackSource) {
+            self.pageIndex = pageIndex
+            self.locator = locator
+            self.source = source
+        }
+    }
+
+    /// 回跳历史：链跳、拖动提交、快翻批次**共用一个栈**，后进先出。
+    ///
+    /// 旧实现把来路拆成 `jumpBackStack: [Int]` 与 `jumpBackAnchor` 两份状态，视图只显示
+    /// 其中一份：链跳 10→235 后再拖进度到 500（来路 235）时，钮仍指向链跳来路；
+    /// 点它回到 10 并把 anchor 清空，较新的 235 从此不可达。合成一个栈后：
+    /// - 每次新来路都入栈，按钮永远指向**最近一次**来路；
+    /// - 连点逐条回退，两类来路不会互相清空；
+    /// - 与栈顶同页的来路不重复入栈（连点不会原地停两次），栈长有上限。
+    struct JumpBackHistory: Equatable {
+        /// 长会话里连续跳转再多，也只留最近这么多次来路。
+        static let limit = 20
+
+        private(set) var entries: [JumpBackEntry] = []
+
+        var isEmpty: Bool { entries.isEmpty }
+        var count: Int { entries.count }
+        /// 最近一次来路 = 页脚回跳钮指向的目标。
+        var mostRecent: JumpBackEntry? { entries.last }
+
+        /// 记一条来路。与栈顶同页（重复来路）时忽略，避免连点两次原地不动。
+        mutating func push(pageIndex: Int, locator: String?, source: JumpBackSource) {
+            guard pageIndex >= 0 else { return }
+            if let last = entries.last, last.pageIndex == pageIndex { return }
+            entries.append(JumpBackEntry(pageIndex: pageIndex, locator: locator, source: source))
+            if entries.count > Self.limit {
+                entries.removeFirst(entries.count - Self.limit)
+            }
+        }
+
+        mutating func pop() -> JumpBackEntry? { entries.popLast() }
+
+        mutating func clear() { entries.removeAll() }
+    }
+
+    /// 回跳来路 → 当前排版的页下标。
+    ///
+    /// 栈里同时存了「当时页号」与跨排版 locator：改字号 / 旋转 / 换设备重排后，旧页号
+    /// 可能已经落在别的文字上，因此优先按 locator（章节 key + 章内偏移 + 校验片段）
+    /// 在当前锚点表重新解析；只有 locator 缺失或解析失败时才退回旧页号。
+    /// 返回值夹在当前页数范围内，空书返回 0。
+    static func resolveJumpBackPage(
+        _ entry: JumpBackEntry,
+        pageCount: Int,
+        anchors: [ReaderLocator.PageAnchor],
+        chapterText: (String) -> String?
+    ) -> Int {
+        let upper = max(pageCount - 1, 0)
+        if let locator = entry.locator,
+           case let .chapter(key, offset, _, quote) = ReaderLocator.parse(locator),
+           let text = chapterText(key),
+           let resolved = ReaderLocator.resolveOffset(
+               chapterText: text, recordedOffset: offset, quote: quote
+           ),
+           let page = ReaderLocator.pageIndex(chapterKey: key, offset: resolved, anchors: anchors) {
+            return min(max(page, 0), upper)
+        }
+        return min(max(entry.pageIndex, 0), upper)
+    }
+
     // MARK: 进度条拖动
 
     /// 是否进入进度「预览」：水平方向要过阈值，且横向位移明显大于纵向。

@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// "首页" — Apple Books Home tab: large title + reading-goal ring,
 /// a horizontally scrolling "继续阅读" shelf and a "待读" cover shelf.
@@ -16,9 +19,6 @@ struct HomeView: View {
     private var contentPadding: CGFloat { BooksTheme.Metric.padding(sizeClass) }
     private var isWide: Bool { sizeClass == .regular }
 
-    /// 首页分区只跟随当前激活服务器的 home.json（本机书单独一个分区）。
-    private var sections: HomeShelfSections { library.homeSections }
-
     /// 249×80 on iPhone, ~280×84 on iPad.
     private var continueCardSize: CGSize {
         isWide ? CGSize(width: 280, height: 84) : CGSize(width: 249, height: 80)
@@ -30,33 +30,9 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 32) {
                     header
 
-                    if sections.isEmpty {
-                        emptyShelf
-                            .padding(.top, 72)
-                    } else {
-                        if !sections.continueReading.isEmpty {
-                            section(title: "继续阅读") {
-                                continueShelf
-                            }
-                        }
-                        if !sections.wantToRead.isEmpty {
-                            section(title: "待读") {
-                                coverShelf(sections.wantToRead)
-                            }
-                        }
-                        if !sections.finished.isEmpty {
-                            section(title: "已读完") {
-                                coverShelf(sections.finished)
-                            }
-                        }
-                        // 本机导入的书单独一个分区：不随激活服务器变化，
-                        // 也不混进服务器三分区（与 Android 首页一致）。
-                        if !sections.local.isEmpty {
-                            section(title: "本机") {
-                                coverShelf(sections.local)
-                            }
-                        }
-                    }
+                    // 一次取快照：`library.homeSections` 是整库派生的缓存值，
+                    // 旧写法在 body / 各分区 / 各货架里重复读取十次，每次都要重算。
+                    shelfSections(library.homeSections)
                 }
                 .padding(.top, 8)
                 .padding(.bottom, 140)
@@ -72,11 +48,45 @@ struct HomeView: View {
                 BookDetailView(book: book)
             }
             .onAppear { readingPlan.refreshForToday() }
+            #if DEBUG
+            .task { await HomePerfProbe.run(library: library) }
+            #endif
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { readingPlan.refreshForToday() }
             }
             .sheet(isPresented: $showReadingPlanDetail) {
                 ReadingPlanDetailSheet(plan: readingPlan)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func shelfSections(_ sections: HomeShelfSections) -> some View {
+        if sections.isEmpty {
+            emptyShelf
+                .padding(.top, 72)
+        } else {
+            if !sections.continueReading.isEmpty {
+                section(title: "继续阅读") {
+                    continueShelf(sections.continueReading)
+                }
+            }
+            if !sections.wantToRead.isEmpty {
+                section(title: "待读") {
+                    coverShelf(sections.wantToRead)
+                }
+            }
+            if !sections.finished.isEmpty {
+                section(title: "已读完") {
+                    coverShelf(sections.finished)
+                }
+            }
+            // 本机导入的书单独一个分区：不随激活服务器变化，
+            // 也不混进服务器三分区（与 Android 首页一致）。
+            if !sections.local.isEmpty {
+                section(title: "本机") {
+                    coverShelf(sections.local)
+                }
             }
         }
     }
@@ -124,10 +134,10 @@ struct HomeView: View {
         }
     }
 
-    private var continueShelf: some View {
+    private func continueShelf(_ books: [Book]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 16) {
-                ForEach(sections.continueReading) { book in
+                ForEach(books) { book in
                     NavigationLink(value: book) {
                         HomeContinueCard(book: book, size: continueCardSize)
                     }
@@ -144,7 +154,7 @@ struct HomeView: View {
             LazyHStack(alignment: .top, spacing: 16) {
                 ForEach(books) { book in
                     NavigationLink(value: book) {
-                        HomeShelfTile(book: book, width: 112)
+                        HomeShelfTile(book: book, width: 112, maxPixel: 384)
                     }
                     .buttonStyle(.plain)
                 }
@@ -206,7 +216,8 @@ private struct HomeContinueCard: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            BookCover(book: book)
+            // 37×56pt @3x = 111×168px；192 已覆盖且留余量。
+            BookCover(book: book, maxPixel: 192)
                 .frame(width: 37, height: 56)
                 .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
 
@@ -245,10 +256,11 @@ private struct HomeContinueCard: View {
 private struct HomeShelfTile: View {
     let book: Book
     let width: CGFloat
+    var maxPixel: Int = 384
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            BookCover(book: book)
+            BookCover(book: book, maxPixel: maxPixel)
                 .frame(width: width, height: width * BooksTheme.Metric.coverAspect)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -393,6 +405,12 @@ final class ReadingPlan: ObservableObject {
         let total = ReadingTimeSync.sanitizedSeconds(defaults.double(forKey: key)) + seconds
         defaults.set(ReadingTimeSync.sanitizedSeconds(total), forKey: key)
         refreshForToday()
+        // 阅读器退出 / 进后台会调用 `recordReading`：这次会话的时长变化要马上
+        // 并入服务器 `.bookself/reading-plan.json`。同步失败时协调器已把快照
+        // 落成 `SyncMeta/<服务器>/plan/pending.json`，下一轮自动重试。
+        Task { @MainActor in
+            ReaderSyncCoordinator.shared.syncReadingPlan(force: true)
+        }
     }
 
     static func clampedGoal(_ value: Int) -> Int {
@@ -554,3 +572,296 @@ private struct HomeEmptyShelf: View {
     HomeView()
         .environmentObject(LibraryStore.preview)
 }
+
+#if DEBUG
+// MARK: - Temporary performance probe (DEBUG only; enabled with BOOKSELF_PERF_PROBE=1)
+
+/// 记录 `HomeShelfSections.from` 的调用次数与总耗时，用来对比优化前后主线程成本。
+enum HomePerfCounters {
+    private static let lock = NSLock()
+    private static var callCount = 0
+    private static var totalSeconds: Double = 0
+    static let enabled = ProcessInfo.processInfo.environment["BOOKSELF_PERF_PROBE"] == "1"
+
+    static func recordSections(_ elapsed: Double) {
+        lock.lock()
+        callCount += 1
+        totalSeconds += elapsed
+        lock.unlock()
+    }
+
+    static func drain() -> (calls: Int, seconds: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        let result = (callCount, totalSeconds)
+        callCount = 0
+        totalSeconds = 0
+        return result
+    }
+}
+
+@MainActor
+private enum HomePerfProbe {
+    private static var hasRun = false
+
+    static func run(library: LibraryStore) async {
+        guard HomePerfCounters.enabled, !hasRun else { return }
+        hasRun = true
+
+        let watchdog = MainThreadWatchdog()
+        watchdog.start()
+
+        // 启动后的第一次 body 已经跑过 sections；先给启动阶段留一点时间。
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        let startup = HomePerfCounters.drain()
+        NSLog("[PERF] startup sections calls=%d total=%.1fms avg=%.2fms books=%d",
+              startup.calls, startup.seconds * 1000,
+              startup.calls > 0 ? startup.seconds * 1000 / Double(startup.calls) : 0,
+              library.books.count)
+
+        // 1) 直接量 sections 的计算成本（等价于一次 SwiftUI body 里第一次取 sections）。
+        var samples: [Double] = []
+        for _ in 0..<10 {
+            let start = CFAbsoluteTimeGetCurrent()
+            _ = library.homeSections
+            samples.append((CFAbsoluteTimeGetCurrent() - start) * 1000)
+        }
+        samples.sort()
+        NSLog("[PERF] homeSections x10 ms: min=%.1f median=%.1f max=%.1f",
+              samples.first ?? 0, samples[samples.count / 2], samples.last ?? 0)
+        let direct = HomePerfCounters.drain()
+        NSLog("[PERF] direct calls=%d total=%.1fms", direct.calls, direct.seconds * 1000)
+
+        // 2) 用 CADisplayLink 连续滚动首页 8 秒，量帧间隔与掉帧。
+        let driver = ScrollDriver()
+        driver.start()
+        try? await Task.sleep(nanoseconds: 8_000_000_000)
+        driver.stop()
+
+        NSLog("[PERF] scroll frames=%d fps=%.1f maxFrameGap=%.1fms hitches>50ms=%d stalls>100ms=%d scrolled=%.0fpt",
+              driver.frames, driver.fps, driver.maxGapMs,
+              driver.hitches50, driver.stalls100, driver.scrolledPoints)
+        NSLog("[PERF] scroll sections calls=%d total=%.1fms avg=%.2fms",
+              driver.sectionCalls, driver.sectionSeconds * 1000,
+              driver.sectionCalls > 0 ? driver.sectionSeconds * 1000 / Double(driver.sectionCalls) : 0)
+
+        // 3) 三排封面货架同时横向滚动 8 秒：验证「新 tile 出现时封面解码」不再卡主线程。
+        let horizontal = HorizontalShelfDriver()
+        horizontal.start()
+        try? await Task.sleep(nanoseconds: 8_000_000_000)
+        horizontal.stop()
+        NSLog("[PERF] horizontal frames=%d fps=%.1f maxFrameGap=%.1fms hitches>50ms=%d stalls>100ms=%d",
+              horizontal.frames, horizontal.fps, horizontal.maxGapMs,
+              horizontal.hitches50, horizontal.stalls100)
+
+        NSLog("[PERF] watchdog maxMainGap=%.1fms", watchdog.maxGapMs)
+        watchdog.stop()
+    }
+}
+
+/// 后台线程每 5ms 向主队列发一个空任务，测量「入队→执行」的延迟 ≈ 主线程被阻塞的时长。
+final class MainThreadWatchdog {
+    private let lock = NSLock()
+    private var running = false
+    private var recordedMax: Double = 0
+    private var thread: Thread?
+
+    var maxGapMs: Double {
+        lock.lock(); defer { lock.unlock() }
+        return recordedMax * 1000
+    }
+
+    func start() {
+        running = true
+        let thread = Thread { [weak self] in
+            guard let self else { return }
+            while self.isRunning {
+                let enqueued = CFAbsoluteTimeGetCurrent()
+                let semaphore = DispatchSemaphore(value: 0)
+                DispatchQueue.main.async {
+                    let ran = CFAbsoluteTimeGetCurrent()
+                    self.record(gap: ran - enqueued)
+                    semaphore.signal()
+                }
+                _ = semaphore.wait(timeout: .now() + 0.25)
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+        }
+        thread.name = "bookself.main-thread-watchdog"
+        self.thread = thread
+        thread.start()
+    }
+
+    func stop() {
+        lock.lock(); running = false; lock.unlock()
+    }
+
+    private var isRunning: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return running
+    }
+
+    private func record(gap: Double) {
+        lock.lock()
+        recordedMax = max(recordedMax, gap)
+        lock.unlock()
+    }
+}
+
+/// 找到首页的纵向 UIScrollView 并让它匀速向下滚，用 CADisplayLink 记录每帧间隔。
+@MainActor
+private final class ScrollDriver: NSObject {
+    private weak var scrollView: UIScrollView?
+    private var link: CADisplayLink?
+    private var startedAt: CFTimeInterval = 0
+    private var lastTick: CFTimeInterval = 0
+    private var startOffset: CGFloat = 0
+    private(set) var frames = 0
+    private(set) var maxGapMs: Double = 0
+    private(set) var hitches50 = 0
+    private(set) var stalls100 = 0
+    private(set) var scrolledPoints: CGFloat = 0
+
+    var fps: Double {
+        let elapsed = CACurrentMediaTime() - startedAt
+        return elapsed > 0 ? Double(frames) / elapsed : 0
+    }
+
+    var sectionCalls: Int { sectionSummary.calls }
+    var sectionSeconds: Double { sectionSummary.seconds }
+    private var sectionSummary: (calls: Int, seconds: Double) = (0, 0)
+
+    func start() {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first,
+            let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first else { return }
+        scrollView = Self.largestVerticalScrollView(in: window)
+        guard let scrollView else {
+            NSLog("[PERF] no vertical scroll view found")
+            return
+        }
+        startOffset = scrollView.contentOffset.y
+        startedAt = CACurrentMediaTime()
+        lastTick = 0
+        let link = CADisplayLink(target: self, selector: #selector(tick))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+        sectionSummary = HomePerfCounters.drain()
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        if lastTick > 0 {
+            let gapMs = (now - lastTick) * 1000
+            maxGapMs = max(maxGapMs, gapMs)
+            if gapMs > 50 { hitches50 += 1 }
+            if gapMs > 100 { stalls100 += 1 }
+        }
+        lastTick = now
+        frames += 1
+
+        guard let scrollView else { return }
+        let maxOffset = max(0, scrollView.contentSize.height - scrollView.bounds.height)
+        let next = min(scrollView.contentOffset.y + 2.5, maxOffset)
+        if next > scrollView.contentOffset.y { scrolledPoints += next - scrollView.contentOffset.y }
+        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: next), animated: false)
+    }
+
+    private static func largestVerticalScrollView(in view: UIView) -> UIScrollView? {
+        var best: UIScrollView?
+        func walk(_ node: UIView) {
+            if let scroll = node as? UIScrollView,
+               scroll.contentSize.height > scroll.bounds.height + 200,
+               scroll.contentSize.height > (best?.contentSize.height ?? 0) {
+                best = scroll
+            }
+            for sub in node.subviews { walk(sub) }
+        }
+        walk(view)
+        return best
+    }
+}
+
+/// 首页的横向货架（继续阅读 / 待读 / 已读完 / 本机）同时滚动，专门踩封面首帧加载。
+@MainActor
+private final class HorizontalShelfDriver: NSObject {
+    private var shelves: [UIScrollView] = []
+    private var link: CADisplayLink?
+    private var startedAt: CFTimeInterval = 0
+    private var lastTick: CFTimeInterval = 0
+    private var direction: CGFloat = 1
+    private(set) var frames = 0
+    private(set) var maxGapMs: Double = 0
+    private(set) var hitches50 = 0
+    private(set) var stalls100 = 0
+
+    var fps: Double {
+        let elapsed = CACurrentMediaTime() - startedAt
+        return elapsed > 0 ? Double(frames) / elapsed : 0
+    }
+
+    func start() {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first,
+            let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first else { return }
+        shelves = Self.horizontalShelves(in: window)
+        NSLog("[PERF] horizontal shelves found=%d", shelves.count)
+        guard !shelves.isEmpty else { return }
+        startedAt = CACurrentMediaTime()
+        lastTick = 0
+        let link = CADisplayLink(target: self, selector: #selector(tick))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        if lastTick > 0 {
+            let gapMs = (now - lastTick) * 1000
+            maxGapMs = max(maxGapMs, gapMs)
+            if gapMs > 50 { hitches50 += 1 }
+            if gapMs > 100 { stalls100 += 1 }
+        }
+        lastTick = now
+        frames += 1
+
+        for shelf in shelves {
+            let maxOffset = max(0, shelf.contentSize.width - shelf.bounds.width)
+            guard maxOffset > 0 else { continue }
+            var next = shelf.contentOffset.x + 3 * direction
+            if next >= maxOffset {
+                next = maxOffset
+                direction = -1
+            } else if next <= 0 {
+                next = 0
+                direction = 1
+            }
+            shelf.setContentOffset(CGPoint(x: next, y: shelf.contentOffset.y), animated: false)
+        }
+    }
+
+    private static func horizontalShelves(in view: UIView) -> [UIScrollView] {
+        var result: [UIScrollView] = []
+        func walk(_ node: UIView) {
+            if let scroll = node as? UIScrollView,
+               scroll.contentSize.width > scroll.bounds.width + 200,
+               scroll.bounds.height < 300 {
+                result.append(scroll)
+            }
+            for sub in node.subviews { walk(sub) }
+        }
+        walk(view)
+        return result
+    }
+}
+#endif

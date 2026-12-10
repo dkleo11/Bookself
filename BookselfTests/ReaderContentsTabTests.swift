@@ -116,4 +116,20 @@ final class ReaderContentsTabTests: XCTestCase {
         XCTAssertEqual(ReaderContentsTab.bookmarks.accessibilityLabel(count: 0), "书签，暂无内容")
         XCTAssertEqual(ReaderContentsTab.chapters.accessibilityLabel(count: 0), "章节，暂无内容")
     }
+
+    /// 0 数量常显：「高亮 0」而不是只剩标题（旧实现 count == 0 时静默隐藏）。
+    func testSegmentTitleAlwaysShowsCountIncludingZero() {
+        XCTAssertEqual(ReaderContentsTab.highlights.segmentTitle(count: 0), "高亮 0")
+        XCTAssertEqual(ReaderContentsTab.notes.segmentTitle(count: 0), "笔记 0")
+        XCTAssertEqual(ReaderContentsTab.chapters.segmentTitle(count: 19), "章节 19")
+        XCTAssertEqual(ReaderContentsTab.bookmarks.segmentTitle(count: 1), "书签 1")
+        XCTAssertEqual(ReaderContentsTab.notes.segmentTitle(count: -2), "笔记 0", "脏负值按 0 显示")
+    }
+
+    /// 四个分段标题互不相同且都带数字，缩窄宽度时靠缩字号而不是隐藏 0。
+    func testSegmentTitlesAreDistinctAndNumeric() {
+        let titles = ReaderContentsTab.allCases.map { $0.segmentTitle(count: 0) }
+        XCTAssertEqual(Set(titles).count, titles.count)
+        XCTAssertTrue(titles.allSatisfy { $0.hasSuffix(" 0") })
+    }
 }

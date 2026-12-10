@@ -784,6 +784,25 @@ final class FileSyncMetaStore: SyncMetaStore, @unchecked Sendable {
         try? fileManager.removeItem(at: url("pending", bookKey))
     }
 
+    // MARK: - 记录拉取指纹（服务器 mtime + 字节数）
+
+    /// 上次成功拉取时、从**同一份服务器目录枚举**里记下的文件指纹。
+    ///
+    /// 单独存 `stamp/`，不改 `BookRecord` 侧车契约（基线 JSON 仍与 Android 同源）。
+    /// 老版本升级上来没有这个文件：第一次按「无指纹」保守拉取，成功后补写。
+    func readServerStamp(_ bookKey: String) -> RemoteFileStamp? {
+        decode(RemoteFileStamp.self, at: url("stamp", bookKey))
+    }
+
+    @discardableResult
+    func writeServerStamp(_ bookKey: String, _ stamp: RemoteFileStamp) -> Bool {
+        encode(stamp, to: url("stamp", bookKey))
+    }
+
+    func clearServerStamp(_ bookKey: String) {
+        try? fileManager.removeItem(at: url("stamp", bookKey))
+    }
+
     // MARK: - Reading plan sync meta
 
     /// 阅读计划的基线 / 待重试与书籍记录同布局，但固定文件名（全书库只有一份计划）。

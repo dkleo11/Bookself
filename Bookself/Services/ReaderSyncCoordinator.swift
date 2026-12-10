@@ -42,6 +42,111 @@ struct SyncConflictPrompt: Identifiable {
     let remote: BookRecord
 }
 
+/// 阅读计划同步结果。手动同步与前台自动同步都用它把「成功 / 失败原因」
+/// 带回给设置页，而不是只留一行 NSLog。
+struct ReadingPlanSyncResult: Equatable {
+    var success: Bool
+    var message: String
+    var wroteRemote: Bool = false
+    var merged: ReadingPlanRecord?
+}
+
+/// 「立即同步」/「从服务器刷新书库」共用的全量结果。
+///
+/// 一次全量 = 服务器书库列表刷新 + 阅读记录（先推待重试，再拉服务器）
+/// + 阅读计划 + 首页记录 home.json + 收藏夹。任何一步失败都写进 summary，
+/// 其余步骤继续跑（离线时书库列表失败会直接收工，避免 274 本逐条超时）。
+struct FullSyncReport: Equatable {
+    var startedAt: Date = Date()
+    var finishedAt: Date = Date()
+    var libraryCount: Int?
+    var libraryError: String?
+    var recordsPushed: Int = 0
+    var recordsPulled: Int = 0
+    var recordFailures: Int = 0
+    var recordConflicts: Int = 0
+    var recordsRemainingPending: Int = 0
+    var planSynced: Bool = false
+    var planMessage: String = ""
+    var homeSynced: Bool = false
+    var collectionsCount: Int?
+    var collectionsError: String?
+
+    var succeeded: Bool {
+        libraryError == nil && planSynced && homeSynced
+            && recordFailures == 0 && collectionsError == nil
+            && recordsRemainingPending == 0 && recordConflicts == 0
+    }
+
+    /// 请求被另一条全量同步挡下（不是失败，只是还在跑）。
+    var isBusy: Bool {
+        libraryError == "正在同步，请稍候"
+    }
+
+    /// 失败项逐条列出，供设置页「未完成」文案——只看 `libraryError` 会把
+    /// 计划 / 首页 / 记录失败都写成「全量同步完成」。
+    var failureSummary: String {
+        var parts: [String] = []
+        if let libraryError { parts.append("书库：\(libraryError)") }
+        if !planSynced {
+            parts.append(planMessage.isEmpty ? "阅读计划未同步" : "阅读计划：\(planMessage)")
+        }
+        if !homeSynced { parts.append("首页记录未同步") }
+        if recordFailures > 0 { parts.append("记录读取失败 \(recordFailures) 本") }
+        if let collectionsError { parts.append("收藏夹：\(collectionsError)") }
+        if recordsRemainingPending > 0 { parts.append("仍待重试 \(recordsRemainingPending) 本") }
+        if recordConflicts > 0 {
+            parts.append("有 \(recordConflicts) 本进度冲突待处理（点书库卡片选择）")
+        }
+        return parts.joined(separator: "；")
+    }
+
+    var summary: String {
+        var parts: [String] = []
+        if let libraryCount {
+            parts.append("书库 \(libraryCount) 本")
+        } else if let libraryError {
+            parts.append("书库刷新失败：\(libraryError)")
+        }
+        parts.append("记录推送 \(recordsPushed)")
+        parts.append("拉取 \(recordsPulled)")
+        parts.append(planSynced ? "阅读计划已同步" : "阅读计划未同步")
+        if let collectionsCount {
+            parts.append("收藏夹 \(collectionsCount) 个")
+        } else if let collectionsError {
+            parts.append("收藏夹读取失败：\(collectionsError)")
+        }
+        if recordFailures > 0 { parts.append("记录失败 \(recordFailures)") }
+        if recordConflicts > 0 { parts.append("冲突 \(recordConflicts)（点书库卡片处理）") }
+        if recordsRemainingPending > 0 { parts.append("待重试 \(recordsRemainingPending)") }
+        if !planSynced, !planMessage.isEmpty { parts.append(planMessage) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// 阅读计划「同步窗口内的本地目标编辑」守卫（纯逻辑，便于单测）。
+///
+/// `syncReadingPlanNow` 要先读服务器、再合并、最后 `ReadingPlanLocal.apply`。
+/// 这段窗口里用户可能还在 Stepper 上改目标：如果直接 apply 合并结果，用户刚设的
+/// 值会被同步前读到（或服务器上）的旧值盖回去，随后 0.8s 防抖任务上传的也是
+/// 被回退的值。
+struct ReadingPlanGoalGuard: Equatable {
+    /// 发起同步时本机目标的快照。
+    let goalAtStart: Int
+    /// 即将 apply 时本机目标的当前值。
+    let goalNow: Int
+
+    /// 同步期间用户改过目标。
+    var goalEditedDuringSync: Bool {
+        ReadingPlanRecord.normalizedGoal(goalNow) != ReadingPlanRecord.normalizedGoal(goalAtStart)
+    }
+
+    /// `apply` 时要保留的目标：改过就保留用户当前值，没改传 nil（用合并结果）。
+    var goalOverride: Int? {
+        goalEditedDuringSync ? ReadingPlanRecord.normalizedGoal(goalNow) : nil
+    }
+}
+
 /// 一次同步绑定的服务器配置快照。`store` 用独立 `SMBClient(settings:password:)`
 /// 构造，不依赖 `SMBClient.shared` 的「当前设置」，因此中途换配置不会写错服务器。
 struct RecordSyncTarget {
@@ -61,6 +166,67 @@ private enum SyncTrigger {
 
 // MARK: - 协调器
 
+/// 前台被动同步循环的生命周期状态机（纯逻辑，单测直接跑）。
+///
+/// 修的是两个真实缺陷：
+/// 1. 旧实现用 `passiveLoop == nil` 防重入，但循环因 `attachedLibrary == nil` /
+///    取消自然退出时没有把它置回 nil —— 之后 `attach` / 回前台 / 换服务器都
+///    被当成「已经在跑」，被动同步永久停摆。
+/// 2. `configurationChanged` 在已有循环时只会在下一轮（180s 后）生效，
+///    换服务器后的 immediate 语义丢失。
+struct PassiveLoopState: Equatable {
+    enum StartDecision: Equatable {
+        /// 需要新建循环，且第一轮立刻拉。
+        case startImmediate
+        /// 需要新建循环，第一轮等满间隔。
+        case startDelayed
+        /// 已有循环：不新建，只把「立刻补一次」记下来由它消费。
+        case reuse
+        /// 现在不能跑（后台 / 未配置 / 没有挂书库）。
+        case none
+    }
+
+    private(set) var isRunning = false
+    /// 每启动一次 +1；退出时用它校验「清的是不是自己这一代」。
+    private(set) var generation = 0
+    /// 循环正在 sleep 时被要求立刻补一次。
+    private(set) var wakeRequested = false
+
+    mutating func requestStart(immediate: Bool, canRun: Bool) -> StartDecision {
+        guard canRun else { return .none }
+        if isRunning {
+            if immediate { wakeRequested = true }
+            return .reuse
+        }
+        isRunning = true
+        generation += 1
+        wakeRequested = false
+        return immediate ? .startImmediate : .startDelayed
+    }
+
+    /// 循环退出时调用。返回 true = 这次退出属于当前这一代，调用方应把句柄置 nil。
+    mutating func loopExited(generation: Int) -> Bool {
+        guard isRunning, generation == self.generation else { return false }
+        isRunning = false
+        wakeRequested = false
+        return true
+    }
+
+    /// 主动停止（进后台 / 换服务器 / 未配置）：让在途循环的退出回调失效。
+    mutating func stop() {
+        isRunning = false
+        generation += 1
+        wakeRequested = false
+    }
+
+    /// 循环在等待检查点消费「立刻补一次」。
+    mutating func consumeWakeRequest() -> Bool {
+        guard wakeRequested else { return false }
+        wakeRequested = false
+        return true
+    }
+}
+
 @MainActor
 final class ReaderSyncCoordinator: ObservableObject {
     static let shared = ReaderSyncCoordinator()
@@ -71,6 +237,32 @@ final class ReaderSyncCoordinator: ObservableObject {
     @Published private(set) var pendingKeys: Set<String> = []
     @Published var alert: SyncAlert?
     @Published var conflict: SyncConflictPrompt?
+
+    // MARK: 全量同步状态（设置页「立即同步」显示上次时间与结果）
+
+    /// 上次手动全量同步结束时间（持久化，重启后仍然显示）。
+    @Published private(set) var lastFullSyncAt: Date?
+    /// 上次手动全量同步的结果摘要（持久化）。
+    @Published private(set) var lastFullSyncSummary: String = ""
+    /// 全量同步进行中（设置页两个入口共用同一状态，避免重复点击）。
+    @Published private(set) var isFullSyncRunning = false
+    /// 最近一次前台被动拉取完成时间（只用于诊断，不做主界面文案）。
+    @Published private(set) var lastPassivePullAt: Date?
+
+    private static let lastFullSyncAtKey = "bookself.sync.lastFullSyncAt"
+    private static let lastFullSyncSummaryKey = "bookself.sync.lastFullSyncSummary"
+    /// 前台被动拉取间隔：用户口径「每 ~3 分钟」。
+    private let passivePullInterval: TimeInterval = 180
+    /// 被动拉取一次最多读多少本记录：274 本全量读会让后台 SMB 一直忙，
+    /// 只按 home.json 里「另一台设备刚更新过」的书做增量拉取，剩下的下一轮补。
+    private let passivePullLimit = 10
+    /// 挂在当前 App 上的书库（由 RootView 注册），被动拉取用它刷新书架 / 首页。
+    private weak var attachedLibrary: LibraryStore?
+    private var passiveLoop: Task<Void, Never>?
+    /// 被动循环生命周期（防重入 / 自然退出后重启 / immediate 唤醒）。见 `PassiveLoopState`。
+    private var passiveState = PassiveLoopState()
+    private var passiveRunning = false
+    private var foregroundActive = true
 
     private var currentIdentity = ""
     /// 当前配置对应的同步目标（含独立的 SMBClient，连接可复用）。
@@ -92,6 +284,11 @@ final class ReaderSyncCoordinator: ObservableObject {
     private static let readingPlanChainKey = "$reading-plan"
 
     init() {
+        let defaults = UserDefaults.standard
+        if let stamp = defaults.object(forKey: Self.lastFullSyncAtKey) as? Double, stamp > 0 {
+            lastFullSyncAt = Date(timeIntervalSince1970: stamp)
+        }
+        lastFullSyncSummary = defaults.string(forKey: Self.lastFullSyncSummaryKey) ?? ""
         refreshConfiguration()
     }
 
@@ -99,77 +296,141 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     /// 把本机阅读目标与阅读时长并入服务器侧车：读远端 → 合并 → 写回 → 更新本机。
     /// 断网 / 读失败时把本次快照落成待重试（`SyncMeta/<服务器>/plan/pending.json`），
-    /// 下次 `retryPendingIfNeeded` 会重放；全程绑定发起时的服务器身份。
+    /// 下次 `retryPendingIfNeeded` / 前台被动拉取会重放；全程绑定发起时的服务器身份。
+    ///
+    /// 非 await 版本供阅读器退出、切后台这类「不等结果」的路径使用。
     func syncReadingPlan(force: Bool = false) {
-        if !force, Date().timeIntervalSince(lastReadingPlanSyncAt) < readingPlanSyncInterval { return }
-        guard let target = makeTarget() else { return }
-        lastReadingPlanSyncAt = Date()
-
         Task { @MainActor in
-            await self.serializedPlan {
-                guard self.matchesCurrentConfiguration(target.identity) else { return }
-                let meta = self.metaStore(for: target)
-                let deviceID = ReadingPlanLocal.deviceID()
+            _ = await self.syncReadingPlanNow(force: force)
+        }
+    }
 
-                // 基线用于判断「用户是否在本机改过目标」：与基线一致说明没改，
-                // 沿用基线里的修改时间；改过 → 本次同步时刻；从未同步过 → 空串，
-                // 让服务器上已有的目标优先。
-                var local = ReadingPlanRecord.makeLocal(
-                    goalMinutes: ReadingPlanLocal.goalMinutes(),
-                    ownDays: ReadingPlanLocal.ownDays(),
-                    deviceID: deviceID,
-                    baseline: meta.readReadingPlanBaseline(),
-                    now: Date()
-                )
-                if let pending = meta.readReadingPlanPending() {
-                    local = ReadingPlanRecord.merged(local: local, remote: pending)
+    /// await 版本：设置页「立即同步」/「同步阅读计划」要拿到成功或失败原因。
+    @discardableResult
+    func syncReadingPlanNow(force: Bool = false) async -> ReadingPlanSyncResult {
+        if !force, Date().timeIntervalSince(lastReadingPlanSyncAt) < readingPlanSyncInterval {
+            return ReadingPlanSyncResult(success: true, message: "刚刚同步过")
+        }
+        guard let target = makeTarget() else {
+            return ReadingPlanSyncResult(success: false, message: "还没有配置服务器")
+        }
+        lastReadingPlanSyncAt = Date()
+        // 同步窗口从这里开始：读服务器 + saveReadingPlan 的 SMB 往返里用户可能还在
+        // 改目标，apply 前要和这个快照比一次。
+        let goalAtStart = ReadingPlanLocal.goalMinutes()
+        return await serializedPlan {
+            guard self.matchesCurrentConfiguration(target.identity) else {
+                return ReadingPlanSyncResult(success: false, message: "服务器配置已改变，本次计划同步作废")
+            }
+            let meta = self.metaStore(for: target)
+            let deviceID = ReadingPlanLocal.deviceID()
+
+            // 基线用于判断「用户是否在本机改过目标」：与基线一致说明没改，
+            // 沿用基线里的修改时间；改过 → 本次同步时刻；从未同步过 → 空串，
+            // 让服务器上已有的目标优先。
+            var local = ReadingPlanRecord.makeLocal(
+                goalMinutes: ReadingPlanLocal.goalMinutes(),
+                ownDays: ReadingPlanLocal.ownDays(),
+                deviceID: deviceID,
+                baseline: meta.readReadingPlanBaseline(),
+                now: Date()
+            )
+            if let pending = meta.readReadingPlanPending() {
+                local = ReadingPlanRecord.merged(local: local, remote: pending)
+            }
+
+            // 先落本机待重试副本：SMB 写入途中 App 被挂起 / 杀掉，这份快照还在。
+            meta.writeReadingPlanPending(local)
+
+            do {
+                // 吸收旧版阅读时长快照（混合版本期间旧客户端只写这个目录）。
+                // 尽力而为：旧目录不存在 / 单个文件损坏都不能让整次计划同步失败，
+                // 否则新版本会把「计划永远同步不上去」变成常态。
+                let legacy = (try? await target.store.loadLegacyReadingTimeSegments()) ?? [:]
+                if !legacy.isEmpty {
+                    var legacyPlan = ReadingPlanRecord()
+                    legacyPlan.days = ReadingPlanRecord.daysFromDeviceSegments(legacy)
+                    local = ReadingPlanRecord.merged(local: local, remote: legacyPlan)
+                    meta.writeReadingPlanPending(local)
                 }
-
-                // 先落本机待重试副本：SMB 写入途中 App 被挂起 / 杀掉，这份快照还在。
-                meta.writeReadingPlanPending(local)
-
-                do {
-                    // 吸收旧版阅读时长快照（混合版本期间旧客户端只写这个目录）。
-                    let legacy = try await target.store.loadLegacyReadingTimeSegments()
-                    if !legacy.isEmpty {
-                        var legacyPlan = ReadingPlanRecord()
-                        legacyPlan.days = ReadingPlanRecord.daysFromDeviceSegments(legacy)
-                        local = ReadingPlanRecord.merged(local: local, remote: legacyPlan)
-                        meta.writeReadingPlanPending(local)
-                    }
-                    let remote = try await target.store.loadReadingPlan()
-                    // 服务器还没有计划文件时以本机为准，不能拿默认值参与合并
-                    // （否则用户设的 10 分钟目标会被默认 30 分钟盖掉）。
-                    let merged = remote.map { ReadingPlanRecord.merged(local: local, remote: $0) } ?? local
-                    if !(remote.map { ReadingPlanRecord.sameContent($0, merged) } ?? false) {
-                        try await target.store.saveReadingPlan(merged)
-                    }
-                    guard self.matchesCurrentConfiguration(target.identity) else { return }
-                    ReadingPlanLocal.apply(merged, settings: target.settings)
-                    meta.writeReadingPlanBaseline(merged)
-                    meta.clearReadingPlanPending()
-                    // 把本机时长写回旧目录，旧客户端也能看到这台设备的进度（尽力而为）。
-                    try? await target.store.writeLegacyReadingTimeSnapshot(
-                        deviceID: deviceID,
-                        days: ReadingPlanRecord.ownDays(merged, deviceID: deviceID)
+                let remoteSnapshot = try await target.store.loadReadingPlanSnapshot()
+                let remote = remoteSnapshot.record
+                // 服务器还没有计划文件时以本机为准，不能拿默认值参与合并
+                // （否则用户设的 10 分钟目标会被默认 30 分钟盖掉）。
+                let merged = remote.map { ReadingPlanRecord.merged(local: local, remote: $0) } ?? local
+                let final: ReadingPlanRecord
+                var wroteRemote = false
+                // 读自 `.bak` / 主文件损坏时，即使内容看起来已经一致也必须写一次：
+                // 要把有效内容重新落回主文件，否则 Android / 旧客户端会一直读到坏文件。
+                if let remote, remoteSnapshot.source == .main,
+                   ReadingPlanRecord.sameContent(remote, merged) {
+                    // 服务器已包含本机全部改动：不写，服务器那份就是最新基线。
+                    final = remote
+                } else {
+                    // saveReadingPlan 会拿跨设备锁、再读一次服务器最新副本并合并，
+                    // 返回的是**回读确认过**的最终内容。本机 apply / 基线必须用它，
+                    // 不能用上面的 `merged`：另一台设备在窗口里写进来的秒数或目标
+                    // 只在最终内容里，用旧 merged 会让本机基线落后于服务器。
+                    final = try await target.store.saveReadingPlan(merged)
+                    wroteRemote = true
+                }
+                guard self.matchesCurrentConfiguration(target.identity) else {
+                    return ReadingPlanSyncResult(
+                        success: false,
+                        message: "服务器配置已改变，本次计划同步作废",
+                        wroteRemote: wroteRemote,
+                        merged: final
                     )
-                } catch {
-                    // 网络 / IO 失败：本机值不动，pending 留在磁盘，下次重试再推。
-                    NSLog("Bookself: 阅读计划同步失败（已暂存本机）：\(error.localizedDescription)")
                 }
+                // 用户在本次读服务器 / 写服务器期间改了目标：合并结果里的目标作废，
+                // 保留用户当前值（否则目标被回退，随后防抖上传的也是回退值）。
+                // 下一次同步（0.8s 防抖或前台被动）用新目标重新 LWW 上传。
+                let goalGuard = ReadingPlanGoalGuard(
+                    goalAtStart: goalAtStart,
+                    goalNow: ReadingPlanLocal.goalMinutes()
+                )
+                ReadingPlanLocal.apply(
+                    final,
+                    settings: target.settings,
+                    goalOverride: goalGuard.goalOverride
+                )
+                meta.writeReadingPlanBaseline(final)
+                meta.clearReadingPlanPending()
+                // 把本机时长写回旧目录，旧客户端也能看到这台设备的进度（尽力而为）。
+                try? await target.store.writeLegacyReadingTimeSnapshot(
+                    deviceID: deviceID,
+                    days: ReadingPlanRecord.ownDays(final, deviceID: deviceID)
+                )
+                var message = wroteRemote ? "阅读计划已上传并合并" : "阅读计划已是最新"
+                if let preserved = goalGuard.goalOverride {
+                    message += "（同步期间改的目标 \(preserved) 分钟已保留，稍后上传）"
+                }
+                return ReadingPlanSyncResult(
+                    success: true,
+                    message: message,
+                    wroteRemote: wroteRemote,
+                    merged: final
+                )
+            } catch {
+                // 网络 / IO 失败：本机值不动，pending 留在磁盘，下次重试再推。
+                NSLog("Bookself: 阅读计划同步失败（已暂存本机）：\(error.localizedDescription)")
+                return ReadingPlanSyncResult(
+                    success: false,
+                    message: "阅读计划同步失败：\(error.localizedDescription)"
+                )
             }
         }
     }
 
     /// 阅读计划专用串行链；和书籍记录共用 `chains`，key 不会与 bookKey（纯 hex）冲突。
-    private func serializedPlan(_ work: @escaping @MainActor () async -> Void) async {
+    private func serializedPlan<T>(_ work: @escaping @MainActor () async -> T) async -> T {
         let previous = chains[Self.readingPlanChainKey]
-        let task = Task { @MainActor in
+        let task = Task { @MainActor () -> T in
             _ = await previous?.value
-            await work()
+            return await work()
         }
         chains[Self.readingPlanChainKey] = Task { @MainActor in _ = await task.value }
-        await task.value
+        return await task.value
     }
 
     // MARK: - 身份与元数据目录
@@ -238,6 +499,11 @@ final class ReaderSyncCoordinator: ObservableObject {
             chains = [:]
         }
         refreshConfiguration(identity: newIdentity)
+        if ServerSettingsStore.shared.settings.isConfigured {
+            startPassiveLoop(immediate: true)
+        } else {
+            stopPassiveLoop()
+        }
     }
 
     /// 串行链只在服务器身份变化时清空：改缓存上限、改服务器显示名、改字号这类设置
@@ -615,6 +881,399 @@ final class ReaderSyncCoordinator: ObservableObject {
     }
 
 
+    // MARK: - 全量同步 / 前台被动拉取
+
+    /// RootView 在 App 启动时注册书库：被动拉取需要它来刷新首页 / 书架 / 卡片进度。
+    func attach(library: LibraryStore) {
+        attachedLibrary = library
+        startPassiveLoop(immediate: true)
+    }
+
+    /// 前台 / 后台切换。回到前台立即补一次，后台停止计时（系统会挂起 App）。
+    func setForegroundActive(_ active: Bool) {
+        foregroundActive = active
+        if active {
+            startPassiveLoop(immediate: true)
+        } else {
+            stopPassiveLoop()
+        }
+    }
+
+    private func startPassiveLoop(immediate: Bool) {
+        let canRun = foregroundActive
+            && attachedLibrary != nil
+            && ServerSettingsStore.shared.settings.isConfigured
+        switch passiveState.requestStart(immediate: immediate, canRun: canRun) {
+        case .none, .reuse:
+            // .reuse：已有循环在跑（可能正在 pull 或 sleep）。immediate 已记成
+            // wakeRequested，由它自己在下一个检查点消费，不会另起一条并行循环。
+            return
+        case .startImmediate, .startDelayed:
+            break
+        }
+        let generation = passiveState.generation
+        let startImmediately = immediate
+        passiveLoop = Task { @MainActor [weak self] in
+            // 自然退出 / 被取消都必须归还「正在跑」的状态，否则后续 attach /
+            // 回前台 / 换服务器都会以为还有循环，永远不再重启。
+            defer { self?.passiveLoopDidExit(generation: generation) }
+            if startImmediately {
+                // 启动时 `BookselfApp` 已经发起一次书库列表刷新：先让那条 SMB
+                // 连接跑完，避免两条会话同时敲 NAS，把首页首帧拖慢。
+                guard let self, await self.passiveWait(1.5) else { return }
+                // 等待期间可能又收到「立刻补一次」；这一轮本来就刚拉过，不再重复。
+                _ = self.passiveState.consumeWakeRequest()
+            }
+            while !Task.isCancelled {
+                guard let self, let library = self.attachedLibrary else { break }
+                await self.runPassivePull(library: library)
+                guard !Task.isCancelled else { break }
+                // 循环里书库被卸下（attach 还没来）：退出，让下一次 attach 重启。
+                guard self.attachedLibrary != nil else { break }
+                guard await self.passiveWait(self.passivePullInterval) else { break }
+            }
+        }
+    }
+
+    /// 分段等待：每 0.5s 检查取消与「立刻补一次」请求（换服务器 / 回前台要 immediate
+    /// 语义，不能干等满 180s）。返回 false = 已取消 / 循环应退出。
+    private func passiveWait(_ seconds: TimeInterval) async -> Bool {
+        var remaining = seconds
+        while remaining > 0 {
+            if Task.isCancelled { return false }
+            if passiveState.consumeWakeRequest() { return true }
+            do { try await Task.sleep(nanoseconds: UInt64(min(remaining, 0.5) * 1_000_000_000)) }
+            catch { return false }
+            remaining -= 0.5
+        }
+        return !Task.isCancelled
+    }
+
+    private func passiveLoopDidExit(generation: Int) {
+        guard passiveState.loopExited(generation: generation) else { return }
+        passiveLoop = nil
+    }
+
+    private func stopPassiveLoop() {
+        passiveState.stop()
+        passiveLoop?.cancel()
+        passiveLoop = nil
+    }
+
+    /// 前台每 ~3 分钟一次：先推本机待重试，再拉阅读计划 / home.json / 记录。
+    /// 自动路径绝不弹冲突面板：失败落 pending，卡片状态图标提示（下一轮再试）。
+    private func runPassivePull(library: LibraryStore) async {
+        guard !passiveRunning, !isFullSyncRunning else { return }
+        guard makeTarget() != nil else { return }
+        passiveRunning = true
+        defer {
+            passiveRunning = false
+            lastPassivePullAt = Date()
+        }
+
+        // 顺序是硬要求：先推本机未同步改动，再拉服务器，避免「本机刚读的一页
+        // 被服务器旧副本覆盖」。push 用 retry 触发（不打断阅读、不弹面板）。
+        let booksBefore = library.accessibleBooks
+        let push = await pushPending(books: booksBefore)
+        let plan = await syncReadingPlanNow(force: true)
+        // home.json 的合并本身也是「先写本机镜像，再读服务器合并」。
+        let home = await library.syncHomeIndexNow()
+        // 候选必须用「home 应用之前」的书快照比较，否则 lastOpened 已被服务器值覆盖。
+        let candidates = Self.passiveCandidates(
+            books: booksBefore,
+            serverHome: home.server,
+            limit: passivePullLimit
+        )
+        let pull = await pullRecords(books: candidates, library: library)
+        NSLog(
+            "Bookself: 前台自动同步完成 push=%d pull=%d plan=%@ home=%@",
+            push.pushed, pull.pulled, plan.success ? "ok" : "fail", home.completed ? "ok" : "fail"
+        )
+    }
+
+    /// 「立即同步」/「从服务器刷新书库」共用的全量链路。
+    ///
+    /// 顺序：刷新服务器书库列表 → 推送本机待重试记录 → 阅读计划 → home.json
+    /// → 拉取服务器记录（全量）→ 读取收藏夹。任何一步失败都不阻断后面的步骤，
+    /// 结果统一写进 `lastFullSyncSummary` 供设置页显示。
+    @discardableResult
+    func fullSync(library: LibraryStore) async -> FullSyncReport {
+        var report = FullSyncReport()
+        report.startedAt = Date()
+
+        guard !isFullSyncRunning else {
+            report.libraryError = "正在同步，请稍候"
+            report.finishedAt = Date()
+            return report
+        }
+        let settings = ServerSettingsStore.shared.settings
+        guard settings.isConfigured else {
+            report.libraryError = "还没有配置服务器"
+            report.planMessage = "还没有配置服务器"
+            report.finishedAt = Date()
+            finish(report)
+            return report
+        }
+
+        isFullSyncRunning = true
+        defer { isFullSyncRunning = false }
+        // 自动拉取正在读同一台服务器：等它收工再跑全量，避免两条 home.json
+        // 「读 → 合并 → 写」交错（SMB 没有 CAS）。
+        await waitForPassivePull()
+
+        await library.refreshRemoteLibrary()
+        await waitForRemoteRefresh(library)
+        switch library.remoteState {
+        case .loaded(let count):
+            report.libraryCount = count
+        case .failed(let message):
+            // 离线：书库列表都读不到，不要再去逐本读 274 份记录（每份都要等超时）。
+            report.libraryError = message
+            report.planMessage = "离线，未同步"
+            report.finishedAt = Date()
+            finish(report)
+            return report
+        case .idle, .loading:
+            report.libraryError = "服务器书库没有完成刷新"
+            report.finishedAt = Date()
+            finish(report)
+            return report
+        }
+
+        let books = library.accessibleBooks
+
+        // 1) 本机待重试先推：失败保留 pending，自动路径不弹面板。
+        let push = await pushPending(books: books)
+        report.recordsPushed = push.pushed
+        report.recordConflicts = push.conflicts
+        report.recordsRemainingPending = push.remaining
+
+        // 2) 阅读计划：目标 LWW + 每天每设备 max，失败落 plan/pending。
+        let plan = await syncReadingPlanNow(force: true)
+        report.planSynced = plan.success
+        report.planMessage = plan.message
+
+        // 3) home.json：本机快照先写离线镜像，再读服务器合并。
+        let home = await library.syncHomeIndexNow()
+        report.homeSynced = home.completed
+
+        // 4) 阅读记录：全量读服务器（本机有 pending 的书跳过，避免覆盖本机改动）。
+        let pull = await pullRecords(books: books, library: library)
+        report.recordsPulled = pull.pulled
+        report.recordFailures += pull.failed
+
+        // 5) 收藏夹：整份读取服务器最新列表，失败只影响这一项。
+        do {
+            let collections = try await ShelfCollectionStore(
+                settings: settings,
+                password: ServerSettingsStore.shared.password(for: settings)
+            ).load()
+            report.collectionsCount = collections.count
+        } catch {
+            report.collectionsError = error.localizedDescription
+        }
+
+        report.finishedAt = Date()
+        finish(report)
+        if report.libraryError == nil { LibrarySyncChange.post() }
+        return report
+    }
+
+    /// 刷新请求可能被前一次刷新挡住（`pendingRefresh` 会在结束后再跑一次），
+    /// 这里等到真正有结果再读 `remoteState`，避免把「正在刷新」当成失败。
+    private func waitForRemoteRefresh(_ library: LibraryStore) async {
+        for _ in 0..<100 where library.remoteState == .loading {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+
+    private func waitForPassivePull() async {
+        for _ in 0..<300 where passiveRunning {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// 推送当前身份下所有待重试记录。返回推送成功数 / 冲突数 / 剩余数。
+    private func pushPending(books: [Book]) async -> (pushed: Int, conflicts: Int, remaining: Int) {
+        guard let target = makeTarget() else {
+            return (0, 0, pendingKeys.count)
+        }
+        let keys = pendingKeys
+        var pushed = 0
+        var conflicts = 0
+        for key in keys {
+            guard matchesCurrentConfiguration(target.identity),
+                  pendingKeys.contains(key) else { continue }
+            states[key] = .inProgress
+            let outcome = await serialized(key) {
+                guard self.matchesCurrentConfiguration(target.identity) else { return nil }
+                return await self.syncer(for: target).retryPending(bookKey: key)
+            }
+            guard let outcome else { continue }
+            let bookID = books.first { self.bookKey(for: $0) == key }?.id
+            handle(outcome, bookID: bookID, key: key, trigger: .retry, target: target)
+            switch outcome {
+            case .synchronized:
+                pushed += 1
+            case .conflict:
+                conflicts += 1
+            default:
+                break
+            }
+        }
+        pendingKeys = Self.scanPending(identity: target.identity)
+        return (pushed, conflicts, pendingKeys.count)
+    }
+
+    /// 拉服务器记录并写回书架进度。
+    ///
+    /// 只更新进度，不动首页 `lastOpened`（首页由 home.json 管）；本机有 pending
+    /// 的书直接跳过——那是尚未上传的改动，拉了会用服务器旧副本把它盖回去。
+    /// 走同一 per-bookKey 串行链：与阅读器保存不会出现「写基线时记录正在改」的交错。
+    private func pullRecords(books: [Book], library: LibraryStore) async -> (pulled: Int, failed: Int) {
+        guard let target = makeTarget() else { return (0, 0) }
+        // 一次列目录拿到服务器上每份记录的指纹（mtime + 字节数）：与**上次成功拉取
+        // 时记下的同一来源指纹**一致的书直接跳过，不逐本读（274 本逐读实测 2–3 分钟，
+        // 用户点「立即同步」会以为卡死）。列表失败 → 空表 → 每本都保守拉取。
+        let stamps = (try? await target.store.recordStamps()) ?? [:]
+        let meta = metaStore(for: target)
+        var pulled = 0
+        var failed = 0
+        /// 应用成功、等批量落盘后再写基线的书。
+        struct AppliedPull {
+            var key: String
+            var record: BookRecord
+            var stamp: RemoteFileStamp?
+        }
+        var applied: [AppliedPull] = []
+        // 逐本 `update` → `save()` 会对整库 JSON 重新 encode（12–13ms/本）：274 本
+        // 全是数秒主线程工作，分布在 await 之间 = 连续掉帧。这里只标脏，出循环后
+        // 一次 encode；内存里的 `books` 仍然每本即时更新，卡片进度照旧立刻变。
+        library.beginBatchUpdate()
+        var batchOpen = true
+        defer { if batchOpen { library.endBatchUpdate() } }
+        for book in books {
+            guard let key = bookKey(for: book) else { continue }
+            if meta.readPending(key) != nil { continue }
+            let serverStamp = stamps[key]
+            // 只比服务器文件指纹，绝不拿记录内部的 `updatedAt`（写入设备的本地时钟）
+            // 和 NAS mtime 比较：跨时钟会把「时钟略慢的那台设备刚写的记录」永久判旧。
+            guard RecordPullGate.needsPull(
+                server: serverStamp,
+                baseline: meta.readServerStamp(key)
+            ) else { continue }
+
+            struct PullResult {
+                var record: BookRecord?
+                var applied: Bool
+                var failed: Bool
+            }
+            let result: PullResult = await serializedValue(key) {
+                guard self.matchesCurrentConfiguration(target.identity) else {
+                    return PullResult(record: nil, applied: false, failed: true)
+                }
+                let meta = self.metaStore(for: target)
+                // 排队等待期间阅读器又写入了未同步改动：这一轮不能拉。
+                if meta.readPending(key) != nil {
+                    return PullResult(record: nil, applied: false, failed: false)
+                }
+                do {
+                    guard let remote = try await target.store.loadRecord(bookKey: key) else {
+                        return PullResult(record: nil, applied: false, failed: false)
+                    }
+                    // 不再用 `remote.updatedAt < baseline.updatedAt` 挡：文件指纹已经
+                    // 证明服务器这份在「我们上次接受的那份」之后被改过；再比内部
+                    // 时间只会在设备时钟不一致时把真实更新挡掉（永久漏拉）。
+                    return PullResult(record: remote, applied: true, failed: false)
+                } catch {
+                    NSLog("Bookself: 拉取阅读记录失败（\(key)）：\(error.localizedDescription)")
+                    return PullResult(record: nil, applied: false, failed: true)
+                }
+            }
+
+            if result.failed {
+                failed += 1
+                continue
+            }
+            guard let record = result.record, result.applied else { continue }
+            // 先写回书架（apply 成功才记基线）：书不在当前书库（列表刷新窗口）就
+            // 不推进基线，下一轮同一份服务器内容还会被拉一次，不会永久漏。
+            guard RecordSyncUI.apply(record, bookID: book.id, library: library) else { continue }
+            states[key] = .upToDate
+            pulled += 1
+            applied.append(AppliedPull(key: key, record: record, stamp: serverStamp))
+        }
+
+        // 先一次落盘，再推进基线：基线一旦写早（落盘前崩溃），下一轮会因指纹相同
+        // 跳过这本书，书架上的新进度就永久丢了。顺序反过来才安全。
+        library.endBatchUpdate()
+        batchOpen = false
+        for item in applied {
+            meta.writeBaseline(item.key, item.record)
+            // 基线指纹必须是**本次枚举**看到的那个值：回读后再 stat 会把枚举之后
+            // 别的设备新写的内容记成「已看过」，下一轮就漏掉。
+            if let stamp = item.stamp {
+                meta.writeServerStamp(item.key, stamp)
+            } else {
+                meta.clearServerStamp(item.key)
+            }
+        }
+        return (pulled, failed)
+    }
+
+    /// 按 home.json 找「另一台设备刚读过」的书，作为被动拉取候选。
+    /// 纯函数，便于单测：挑出服务器 lastOpened 比本机新、或服务器进度已变的条目，
+    /// 按最近打开倒序，最多 `limit` 本（一轮读太多会让 SMB 一直忙）。
+    static func passiveCandidates(books: [Book], serverHome: HomeIndex?, limit: Int) -> [Book] {
+        guard let serverHome, limit > 0 else { return [] }
+        var byPath: [String: HomeIndexEntry] = [:]
+        for entry in serverHome.books where !entry.relativePath.isEmpty {
+            byPath[SMBClient.normalizedPath(entry.relativePath)] = entry
+        }
+        var candidates: [(book: Book, opened: Date)] = []
+        for book in books {
+            guard book.originResolved == .server,
+                  let path = book.remotePath,
+                  let entry = byPath[SMBClient.normalizedPath(path)],
+                  entry.progress.isFinite else { continue }
+            let opened = HomeIndex.date(entry.lastOpened)
+            let localOpened = book.lastOpened ?? .distantPast
+            let progressDiffers = abs(entry.progress - book.progress) > 0.0005
+            guard opened > localOpened || (progressDiffers && opened > .distantPast) else { continue }
+            candidates.append((book, opened))
+        }
+        candidates.sort { $0.opened > $1.opened }
+        return candidates.prefix(limit).map(\.book)
+    }
+
+    /// 与 `serialized` 同一条 per-key 链，但返回泛型结果（拉取记录要用）。
+    private func serializedValue<T>(_ key: String, _ work: @escaping @MainActor () async -> T) async -> T {
+        let previous = chains[key]
+        let task = Task { @MainActor () -> T in
+            _ = await previous?.value
+            return await work()
+        }
+        chains[key] = Task { @MainActor in _ = await task.value }
+        return await task.value
+    }
+
+    private func finish(_ report: FullSyncReport) {
+        lastFullSyncAt = report.finishedAt
+        // 「上次同步」那一行也要如实反映结果：只有全部步骤成功才写「完成」。
+        let summary: String
+        if report.isBusy {
+            summary = report.summary
+        } else if report.succeeded {
+            summary = "完成：\(report.summary)"
+        } else {
+            summary = "未完成：\(report.failureSummary)"
+        }
+        lastFullSyncSummary = summary
+        let defaults = UserDefaults.standard
+        defaults.set(report.finishedAt.timeIntervalSince1970, forKey: Self.lastFullSyncAtKey)
+        defaults.set(summary, forKey: Self.lastFullSyncSummaryKey)
+    }
+
     // MARK: - 手动同步
 
     /// 书库卡片「同步阅读记录」。返回 outcome 供调用方把拉取到的进度写回卡片。
@@ -837,14 +1496,19 @@ enum RecordSyncUI {
         apply(record, bookID: book.id, library: library)
     }
 
-    static func apply(_ record: BookRecord, bookID: UUID, library: LibraryStore) {
-        guard let index = library.books.firstIndex(where: { $0.id == bookID }) else { return }
-        guard record.progress.isFinite else { return }
+    /// 把服务器记录写回书架进度。返回 `false` = 这本书不在当前书库（列表刷新窗口 /
+    /// 已被移除），调用方不能据此推进同步基线，下一轮要再试。
+    /// 进度相同时返回 `true`：记录本身已确认，基线应当推进。
+    @discardableResult
+    static func apply(_ record: BookRecord, bookID: UUID, library: LibraryStore) -> Bool {
+        guard let index = library.books.firstIndex(where: { $0.id == bookID }) else { return false }
+        guard record.progress.isFinite else { return false }
         var updated = library.books[index]
         let progress = min(max(record.progress, 0), 1)
-        guard abs(updated.progress - progress) > 0.0001 else { return }
+        guard abs(updated.progress - progress) > 0.0001 else { return true }
         updated.progress = progress
         library.update(updated)
+        return true
     }
 }
 
@@ -979,6 +1643,16 @@ struct RecordSyncConflictSheet: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(BooksTheme.circleButtonFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+/// 全量同步完成后发一次：书库页据此重读收藏夹（整份 collections-v1.json 可能在
+/// 设置页的「立即同步」里已经换成服务器最新版本）。只发通知，不共享可变状态。
+enum LibrarySyncChange {
+    static let notification = Notification.Name("bookself.libraryDidSync")
+
+    static func post() {
+        NotificationCenter.default.post(name: notification, object: nil)
     }
 }
 

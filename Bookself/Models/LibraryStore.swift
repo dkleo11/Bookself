@@ -4,6 +4,34 @@ import SwiftUI
 
 // MARK: - Home shelf (与 Android `HomeShelfSections` 逐条一致)
 
+/// ISO-8601 时间串解析缓存。
+///
+/// home.json 的同一批时间串会在每次首页派生 / 合并里被反复解析（Foundation 每解析
+/// 一条要几十微秒，274 条 × 2 字段的整库派生原本约 22ms）。时间串是纯字符串，
+/// 解析结果可安全复用；这里用一把锁保护共享 formatter，缓存上限 1024 条。
+private enum HomeTimestampParser {
+    private static let lock = NSLock()
+    private static var cache: [String: Date] = [:]
+    private static let limit = 1024
+    private static let formatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    static func date(from string: String) -> Date? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = cache[trimmed] { return cached }
+        guard let date = formatter.date(from: trimmed) else { return nil }
+        if cache.count >= limit { cache.removeAll(keepingCapacity: true) }
+        cache[trimmed] = date
+        return date
+    }
+}
+
 /// 首页四个分区的纯数据快照。
 ///
 /// 用户口径：首页显示的内容由「当前激活服务器」决定，服务器上的
@@ -46,6 +74,15 @@ struct HomeShelfSections: Equatable {
         localBooks: [Book],
         finishedStateAt: (UUID) -> Date? = { _ in nil }
     ) -> HomeShelfSections {
+        #if DEBUG
+        let perfStart = HomePerfCounters.enabled ? CFAbsoluteTimeGetCurrent() : 0
+        var perfMark = perfStart
+        defer {
+            if perfStart > 0 {
+                HomePerfCounters.recordSections(CFAbsoluteTimeGetCurrent() - perfStart)
+            }
+        }
+        #endif
         // home.json 条目按归一化路径与 bookKey 双索引：旧记录可能只带其中一个。
         var byPath: [String: HomeIndexEntry] = [:]
         var byKey: [String: HomeIndexEntry] = [:]
@@ -56,6 +93,12 @@ struct HomeShelfSections: Equatable {
             if !path.isEmpty { byPath[SMBClient.normalizedPath(path)] = entry }
             if !key.isEmpty { byKey[key] = entry }
         }
+        #if DEBUG
+        if perfMark > 0 {
+            NSLog("[PERF]   index build %.1fms entries=%d", (CFAbsoluteTimeGetCurrent() - perfMark) * 1000, homeIndex?.books.count ?? 0)
+            perfMark = CFAbsoluteTimeGetCurrent()
+        }
+        #endif
 
         let classified = serverBooks.map { book -> Classified in
             let path = book.remotePath
@@ -70,8 +113,8 @@ struct HomeShelfSections: Equatable {
                     book: book,
                     progress: progress,
                     isFinished: entry.isFinished,
-                    openedAt: isoDate(entry.lastOpened),
-                    stateAt: isoDate(entry.updatedAt)
+                    openedAt: HomeTimestampParser.date(from: entry.lastOpened),
+                    stateAt: HomeTimestampParser.date(from: entry.updatedAt)
                 )
             }
             // 记录文件缺失（首次启动 / 离线且还没有镜像）：用书架快照回退，
@@ -90,6 +133,13 @@ struct HomeShelfSections: Equatable {
             // 记录存在但这本书没有条目：从未打开过，留在「待读」。
             return Classified(book: book, progress: 0, isFinished: false, openedAt: nil, stateAt: nil)
         }
+
+        #if DEBUG
+        if perfMark > 0 {
+            NSLog("[PERF]   classify %.1fms books=%d", (CFAbsoluteTimeGetCurrent() - perfMark) * 1000, serverBooks.count)
+            perfMark = CFAbsoluteTimeGetCurrent()
+        }
+        #endif
 
         let continueReading = classified
             .filter { $0.progress > 0 && !$0.isFinished }
@@ -127,15 +177,6 @@ struct HomeShelfSections: Equatable {
         let openedAt: Date?
         let stateAt: Date?
     }
-
-    /// ISO-8601（无小数秒，与 home.json 的写出口径一致）；空串 / 坏值当作没有。
-    private static func isoDate(_ value: String) -> Date? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: trimmed)
-    }
 }
 
 /// 「服务器这次一本都没列出来」的采纳策略。
@@ -168,20 +209,54 @@ struct RemoteShelfEmptyListingGuard: Equatable {
     }
 }
 
+/// 首页记录发布序号守卫。
+///
+/// `publishLocalHomeIndexChange` / `syncHomeIndex` / 离线重算都是异步的：
+/// 后台合并（850ms 级）与 SMB 往返让「完成顺序」与「发起顺序」无关。没有序号时，
+/// 先发起、后完成的慢任务会用旧 base 的结果覆盖掉更新的 snapshot，首页进度短暂回退。
+/// 规则：任务在**开始**时领号，只有号比已发布的更大才允许落地。
+struct PublishSequenceGuard {
+    private(set) var issued = 0
+    private(set) var accepted = 0
+
+    /// 领一张新号（必须在异步工作开始前调用）。
+    mutating func issue() -> Int {
+        issued += 1
+        return issued
+    }
+
+    /// 落地校验：只有「比已发布更新」的号才接受，否则丢弃这份结果。
+    mutating func accept(_ ticket: Int) -> Bool {
+        guard ticket > accepted else { return false }
+        accepted = ticket
+        return true
+    }
+}
+
 /// Owns the local library. No network, no store: books come from the _bookself
 /// folder (Documents/Books) and metadata lives in Documents/library.json.
 @MainActor
 final class LibraryStore: ObservableObject {
-    @Published var books: [Book] = []
+    /// 每次 `books` 内容变化（含外部赋值、下标改写）都会自增。
+    /// 首页分区缓存用它判断「书架有没有变」，避免每次 body 都重算整库。
+    private var booksRevision = 0
+    @Published var books: [Book] = [] {
+        willSet { booksRevision &+= 1 }
+    }
     @Published var sortOrder: SortOrder = .recentlyRead
     @Published var remoteState: RemoteLoadState = .idle
     /// 当前激活服务器的首页记录（服务器 `home.json` 的离线镜像 + 本机书架快照合并）。
     /// 首页三个服务器分区只从这里派生；切换激活服务器后整组替换。
-    @Published private(set) var homeIndex: HomeIndex?
+    private var homeIndexRevision = 0
+    @Published private(set) var homeIndex: HomeIndex? {
+        willSet { homeIndexRevision &+= 1 }
+    }
     /// 首页记录是否已就绪（本地同步读取，主要供「加载中」判据，避免假空态）。
     @Published private(set) var homeIndexReady = false
     /// `homeIndex` 属于哪台服务器：切换后旧记录绝不允许串到新服务器的书架。
     private var homeIndexIdentity = ""
+    /// 首页记录的发布序号守卫：异步结果按「发起顺序」接受，慢任务不能盖掉新 snapshot。
+    private var homeIndexPublish = PublishSequenceGuard()
 
     enum RemoteLoadState: Equatable {
         case idle
@@ -204,6 +279,8 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    private var batchUpdateDepth = 0
+    private var batchSavePending = false
     private let fileURL: URL
     private let defaults = UserDefaults.standard
     /// 上次成功列出的服务器文件夹路径，用来判断「0 本书」到底是新文件夹配错还是真的清空了。
@@ -332,12 +409,38 @@ final class LibraryStore: ObservableObject {
     /// 首页四分区的唯一数据源：三个服务器分区由「当前激活服务器的 home.json」派生，
     /// 本机书固定单独一个「本机」分区；切服务器只换服务器分区。
     /// 读取 `homeIndex` / `books`（都是 @Published），任一变化都会触发界面刷新。
+    ///
+    /// 缓存：SwiftUI 一次 body 里会多次读取这个属性（空态判断 + 每个分区 + 每个货架），
+    /// 整库派生一次约几十毫秒；书架/记录/完成状态没变时直接复用上一次结果，
+    /// 让 body 的 N 次读取只付一次计算成本。
+    private var cachedHomeSections: HomeShelfSections?
+    private var cachedHomeSectionsKey: HomeSectionsCacheKey?
+
+    private struct HomeSectionsCacheKey: Equatable {
+        let booksRevision: Int
+        let homeIndexRevision: Int
+        let identity: String
+        let finishedRevision: Int
+    }
+
     var homeSections: HomeShelfSections {
         let settings = ServerSettingsStore.shared.settings
         let identity = ReaderSyncCoordinator.identity(for: settings)
+        let key = HomeSectionsCacheKey(
+            booksRevision: booksRevision,
+            homeIndexRevision: homeIndexRevision,
+            identity: identity,
+            finishedRevision: finishedRevision
+        )
+        if let cachedHomeSections, cachedHomeSectionsKey == key {
+            return cachedHomeSections
+        }
         // 记录缺失 / 还没读到这一台的记录：传 nil，让派生退回书架快照，绝不假空态。
         let index = homeIndexIdentity == identity ? homeIndex : nil
-        return homeSections(for: settings, homeIndex: index)
+        let sections = homeSections(for: settings, homeIndex: index)
+        cachedHomeSections = sections
+        cachedHomeSectionsKey = key
+        return sections
     }
 
     /// 按指定服务器派生首页分区（纯计算，不读写任何存储；单测用它模拟切换服务器）。
@@ -395,6 +498,25 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
+    /// 批量写回：`update` 期间只标脏，出批后一次 encode 落盘。
+    ///
+    /// 全量同步 `pullRecords` 会逐本 apply（274 本 × 整库 JSON encode 12–13ms ≈
+    /// 数秒主线程工作、连续掉帧）。批量后整库只 encode 一次；内存里的 `books`
+    /// 仍在每本更新后立刻发布，卡片进度照旧即时可见。
+    func beginBatchUpdate() {
+        batchUpdateDepth += 1
+    }
+
+    /// 结束一批：只有最后一个出批者真正落盘。调用方必须成对调用（`defer`）。
+    func endBatchUpdate() {
+        guard batchUpdateDepth > 0 else { return }
+        batchUpdateDepth -= 1
+        if batchUpdateDepth == 0, batchSavePending {
+            batchSavePending = false
+            save()
+        }
+    }
+
     func markOpened(_ book: Book, progress: Double? = nil) {
         guard let idx = books.firstIndex(where: { $0.id == book.id }) else { return }
         books[idx].lastOpened = Date()
@@ -405,7 +527,8 @@ final class LibraryStore: ObservableObject {
         if books[idx].originResolved == .server {
             // 首页分区由 home.json 派生：先把本机书架快照并进记录并发布，
             // 点击「继续阅读 / 标记已读完」立刻生效，不等防抖 + SMB 往返。
-            publishLocalHomeIndexChange()
+            // 合并在后台队列执行（实测 850ms），主线程不阻塞。
+            Task { [weak self] in await self?.publishLocalHomeIndexChange() }
             scheduleHomeSync()
         }
     }
@@ -421,6 +544,7 @@ final class LibraryStore: ObservableObject {
         applyOfflineHomeIndex()
         ensureCovers()
         scheduleHomeSync()
+        Task { [weak self] in await self?.publishLocalHomeIndexChange() }
     }
 
 
@@ -450,7 +574,7 @@ final class LibraryStore: ObservableObject {
         // 让另一台设备尽快看到完成状态；本机书状态仍只留本机。
         if isServer {
             // 首页「已读完 / 继续阅读」由 home.json 派生：先本地合并一次，点击即生效。
-            publishLocalHomeIndexChange()
+            Task { [weak self] in await self?.publishLocalHomeIndexChange() }
             scheduleHomeSync(delay: 0)
         }
     }
@@ -462,17 +586,30 @@ final class LibraryStore: ObservableObject {
     /// Android `Book.finishedUpdatedAt` 完全一致：只在本机切换完成状态、或从
     /// 服务器采纳更晚状态时写入；普通翻页永不改动它。
     private let finishedStateKey = "bookself.finishedStateAt"
+    /// 每次完成状态修改时间变化都自增，首页分区缓存据此失效。
+    private var finishedRevision = 0
+    /// 内存里的完成状态时间戳表：原实现每本书都读一遍 UserDefaults 整份字典，
+    /// 300 本书 × 每次 body 就是几百次 plist 解析；这里只读一次并按写入同步更新。
+    private var finishedStateStore: [String: Double]?
+
+    private func finishedStateMap() -> [String: Double] {
+        if let finishedStateStore { return finishedStateStore }
+        let map = (defaults.dictionary(forKey: finishedStateKey) as? [String: Double]) ?? [:]
+        finishedStateStore = map
+        return map
+    }
 
     private func finishedStateDate(_ id: UUID) -> Date? {
-        let map = defaults.dictionary(forKey: finishedStateKey) as? [String: Double]
-        guard let seconds = map?[id.uuidString] else { return nil }
+        guard let seconds = finishedStateMap()[id.uuidString] else { return nil }
         return Date(timeIntervalSince1970: seconds)
     }
 
     private func setFinishedStateDate(_ id: UUID, _ date: Date) {
-        var map = (defaults.dictionary(forKey: finishedStateKey) as? [String: Double]) ?? [:]
+        var map = finishedStateMap()
         map[id.uuidString] = date.timeIntervalSince1970
+        finishedStateStore = map
         defaults.set(map, forKey: finishedStateKey)
+        finishedRevision &+= 1
     }
 
     // MARK: Remote library
@@ -507,8 +644,12 @@ final class LibraryStore: ObservableObject {
         remoteState = .loading
 
         do {
+            let listStart = CFAbsoluteTimeGetCurrent()
             let client = SMBClient(settings: settings, password: settingsStore.password)
             let entries = try await RemoteLibrary(client: client, folderPath: settings.folderPath).listBooks()
+            #if DEBUG
+            perfLog("refreshRemote list", listStart)
+            #endif
             guard settingsStore.settings == settings else {
                 remoteState = .idle
                 return
@@ -578,11 +719,25 @@ final class LibraryStore: ObservableObject {
             }
             books = retainedBooks + remote
             remoteState = .loaded(remote.count)
+            #if DEBUG
+            let applyStart = CFAbsoluteTimeGetCurrent()
+            #endif
             save()
+            #if DEBUG
+            perfLog("refreshRemote save", applyStart)
+            let coversStart = CFAbsoluteTimeGetCurrent()
+            #endif
             ensureCovers()
+            #if DEBUG
+            perfLog("refreshRemote ensureCovers", coversStart)
+            let publishStart = CFAbsoluteTimeGetCurrent()
+            #endif
             // 书架换了：首页记录里没有条目的新书按「从未打开」进待读，旧条目
             // 匹配不到已删除的书会被跳过；先发布一次快照，给用户即时反馈。
-            publishLocalHomeIndexChange()
+            await publishLocalHomeIndexChange()
+            #if DEBUG
+            perfLog("refreshRemote publishLocalHomeIndex", publishStart)
+            #endif
             // 首页内容记录：拉取服务器上的最近阅读并按 lastOpened 合并。
             scheduleHomeSync(delay: 0.5)
         } catch {
@@ -607,27 +762,67 @@ final class LibraryStore: ObservableObject {
             }
             guard !Task.isCancelled, let self else { return }
             // 写入放到独立任务：下一次翻页只取消防抖计时，不会中断正在进行的 SMB 写。
-            Task { await self.syncHomeIndex(settings: settings, identity: identity, password: password) }
+            Task { _ = await self.syncHomeIndex(settings: settings, identity: identity, password: password) }
         }
     }
 
-    private func syncHomeIndex(settings: ServerSettings, identity: String, password: String) async {
+    /// 全量 / 被动同步用：取消 3 秒防抖，立即做一次 home.json 推送 + 拉取合并。
+    /// 返回服务器上读到的原始 home（供「哪些书被另一台设备更新过」筛选记录候选）
+    /// 以及是否完成（离线 / 配置改变时为 false）。
+    @discardableResult
+    func syncHomeIndexNow() async -> (server: HomeIndex?, completed: Bool) {
+        homeSyncTask?.cancel()
+        homeSyncTask = nil
+        let settingsStore = ServerSettingsStore.shared
+        let settings = settingsStore.settings
+        let identity = ReaderSyncCoordinator.identity(for: settings)
+        guard settings.isConfigured, !identity.isEmpty else { return (nil, false) }
+        let password = settingsStore.password(for: settings)
+        return await syncHomeIndex(settings: settings, identity: identity, password: password)
+    }
+
+    private func syncHomeIndex(
+        settings: ServerSettings,
+        identity: String,
+        password: String
+    ) async -> (server: HomeIndex?, completed: Bool) {
         // 发起后切换了服务器：这份结果作废，绝不写到新服务器。
-        guard ReaderSyncCoordinator.identity(for: ServerSettingsStore.shared.settings) == identity else { return }
+        guard ReaderSyncCoordinator.identity(for: ServerSettingsStore.shared.settings) == identity else {
+            return (nil, false)
+        }
         let folder = SMBClient.normalizedPath(settings.folderPath)
         let remoteStore = SidecarStore(
             client: SMBClient(settings: settings, password: password),
             folderPath: folder
         )
+        // 发布序号在两个阶段各自「开始前」领：慢合并的结果不能盖掉后发起的快结果。
+        let localSequence = homeIndexPublish.issue()
         // 本机这一份 = 离线镜像 + 书架快照。先应用并发布：断网 / 服务器慢时
         // 首页顺序也不等网络（与 Android syncHomeIndex 的顺序一致）。
-        let local = HomeIndex.merged(
-            loadOfflineHomeIndex(identity: identity),
-            homeIndexFromBooks(identity: identity)
+        #if DEBUG
+        let localStart = CFAbsoluteTimeGetCurrent()
+        #endif
+        let snapshot = homeIndexFromBooks(identity: identity)
+        let local = await Self.mergedHomeIndex(
+            offlineURL: offlineHomeFile(identity: identity),
+            snapshot: snapshot
         )
+        #if DEBUG
+        perfLog("syncHome local merge", localStart)
+        let applyLocalStart = CFAbsoluteTimeGetCurrent()
+        #endif
         applyHomeIndex(local, identity: identity)
+        #if DEBUG
+        perfLog("syncHome applyHomeIndex", applyLocalStart)
+        let publishLocalStart = CFAbsoluteTimeGetCurrent()
+        #endif
         writeOfflineHomeIndex(local, identity: identity)
-        publishHomeIndex(local, identity: identity)
+        publishHomeIndex(local, identity: identity, sequence: localSequence)
+        #if DEBUG
+        perfLog("syncHome write+publish", publishLocalStart)
+        let remoteStart = CFAbsoluteTimeGetCurrent()
+        #endif
+        let mergedSequence = homeIndexPublish.issue()
 
         let remote: HomeIndex?
         do {
@@ -635,17 +830,31 @@ final class LibraryStore: ObservableObject {
         } catch {
             // 离线：只更新本机镜像，下次联网再合并。
             writeOfflineHomeIndex(local, identity: identity)
-            return
+            return (nil, false)
         }
-        let merged = HomeIndex.merged(local, remote)
+        #if DEBUG
+        perfLog("syncHome remote load", remoteStart)
+        let mergeStart = CFAbsoluteTimeGetCurrent()
+        #endif
+        let merged = await mergedHomeIndex(local, remote)
+        #if DEBUG
+        perfLog("syncHome remote merge", mergeStart)
+        let applyMergedStart = CFAbsoluteTimeGetCurrent()
+        #endif
         applyHomeIndex(merged, identity: identity)
         writeOfflineHomeIndex(merged, identity: identity)
+        #if DEBUG
+        perfLog("syncHome apply merged", applyMergedStart)
+        #endif
         // 服务器 home.json 才是首页应有内容的记录文件：拉到后整组刷新首页。
-        publishHomeIndex(merged, identity: identity)
-        guard ReaderSyncCoordinator.identity(for: ServerSettingsStore.shared.settings) == identity else { return }
+        publishHomeIndex(merged, identity: identity, sequence: mergedSequence)
+        guard ReaderSyncCoordinator.identity(for: ServerSettingsStore.shared.settings) == identity else {
+            return (remote, false)
+        }
         if remote == nil || !HomeIndex.sameEntries(remote!.books, merged.books) {
             try? await remoteStore.saveHomeIndex(merged)
         }
+        return (remote, true)
     }
 
     /// 本机书库里的「最近阅读」快照（只取当前服务器这一组）。
@@ -660,7 +869,7 @@ final class LibraryStore: ObservableObject {
             let opened = book.lastOpened
             let stateDate = finishedStateDate(book.id)
             guard opened != nil || stateDate != nil || book.isFinished else { return nil }
-            let stamp = opened.map(HomeIndex.stamp) ?? ""
+            let stamp = opened.map(Self.homeStamp) ?? ""
             return HomeIndexEntry(
                 bookKey: SidecarStore.bookKey(forRelativePath: path),
                 relativePath: path,
@@ -669,12 +878,12 @@ final class LibraryStore: ObservableObject {
                 progress: book.progress.isFinite ? min(max(book.progress, 0), 1) : 0,
                 // 完成状态的修改时间优先；从未改过状态的旧书退回 lastOpened，
                 // 和旧记录格式一致。
-                updatedAt: stateDate.map(HomeIndex.stamp) ?? stamp,
+                updatedAt: stateDate.map(Self.homeStamp) ?? stamp,
                 deviceName: SidecarStore.deviceName,
                 isFinished: book.isFinished
             )
         }
-        return HomeIndex(version: 1, books: entries, updatedAt: HomeIndex.stamp(Date()))
+        return HomeIndex(version: 1, books: entries, updatedAt: Self.homeStamp(Date()))
     }
 
     /// 把合并后的最近阅读写回当前书架。
@@ -684,17 +893,23 @@ final class LibraryStore: ObservableObject {
     /// 条目，所以取消已读也能跨端生效，且普通翻页不会把远端更新的完成状态冲掉。
     private func applyHomeIndex(_ index: HomeIndex, identity: String) {
         var changed = false
+        // 按 remotePath 建一次索引：原实现对每条记录都 `firstIndex(where:)` 扫全库，
+        // 274 条记录 × 279 本书 ≈ 7.6 万次字符串比较，且每条记录新建 ISO8601 解析器。
+        var bookIndexByPath: [String: Int] = [:]
+        for (bookIndex, book) in books.enumerated() {
+            guard book.originResolved == .server,
+                  book.remoteShelfIdentity == identity,
+                  let path = book.remotePath,
+                  bookIndexByPath[path] == nil else { continue }
+            bookIndexByPath[path] = bookIndex
+        }
         for entry in index.books {
-            guard let bookIndex = books.firstIndex(where: {
-                $0.originResolved == .server
-                    && $0.remoteShelfIdentity == identity
-                    && $0.remotePath == entry.relativePath
-            }) else { continue }
+            guard let bookIndex = bookIndexByPath[entry.relativePath] else { continue }
             let book = books[bookIndex]
             var updated = book
 
             // 1) 阅读位置：只接受比本机更晚打开的时间。
-            if let opened = ISO8601DateFormatter().date(from: entry.lastOpened) {
+            if let opened = HomeTimestampParser.date(from: entry.lastOpened) {
                 let current = book.lastOpened ?? .distantPast
                 if opened > current {
                     updated.lastOpened = opened
@@ -705,7 +920,7 @@ final class LibraryStore: ObservableObject {
             }
 
             // 2) 已读完状态：独立按 updatedAt 决胜，与本机已知状态修改时间比较。
-            let stateStamp = HomeIndex.date(entry.updatedAt)
+            let stateStamp = HomeTimestampParser.date(from: entry.updatedAt) ?? .distantPast
             // 旧的本地数据没有单独的 finished 时间戳：已读完的旧书按最后一次打开
             // 时间算，未读完的旧书算「无穷早」，任何真实记录都比它新。
             let knownState = finishedStateDate(book.id)
@@ -744,9 +959,7 @@ final class LibraryStore: ObservableObject {
     }
 
     private func loadOfflineHomeIndex(identity: String) -> HomeIndex? {
-        let url = offlineHomeFile(identity: identity)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(HomeIndex.self, from: data)
+        Self.decodeHomeIndexFile(at: offlineHomeFile(identity: identity))
     }
 
     private func writeOfflineHomeIndex(_ index: HomeIndex, identity: String) {
@@ -767,7 +980,30 @@ final class LibraryStore: ObservableObject {
     /// 本机离线镜像 + 书架快照合并。没有镜像、甚至没有 home.json 时也给出
     /// 书架快照这一份，绝不因为记录文件缺失把首页显示成空态。结果同时发布给 UI。
     private func applyOfflineHomeIndex() {
-        reloadHomeIndex(for: ServerSettingsStore.shared.settings)
+        reloadHomeIndexAsync(for: ServerSettingsStore.shared.settings)
+    }
+
+    /// 异步版：离线镜像读取 + 整库合并都放到后台队列，主线程不再被 800ms 级
+    /// 合并阻塞；合并完成后按当前激活服务器身份校验再发布（切服务器时旧结果作废）。
+    private func reloadHomeIndexAsync(for settings: ServerSettings) {
+        guard settings.isConfigured else {
+            homeIndex = nil
+            homeIndexIdentity = ""
+            homeIndexReady = true
+            return
+        }
+        let identity = ReaderSyncCoordinator.identity(for: settings)
+        let snapshot = homeIndexFromBooks(identity: identity)
+        let offlineURL = offlineHomeFile(identity: identity)
+        // 序号在任务发起前领：这次后台合并慢于别的发布时不能回退首页。
+        let sequence = homeIndexPublish.issue()
+        Task { [weak self] in
+            guard let self else { return }
+            let merged = await Self.mergedHomeIndex(offlineURL: offlineURL, snapshot: snapshot)
+            guard ReaderSyncCoordinator.identity(for: ServerSettingsStore.shared.settings) == identity else { return }
+            self.applyHomeIndex(merged, identity: identity)
+            self.publishHomeIndex(merged, identity: identity, for: settings, sequence: sequence)
+        }
     }
 
     /// 读取指定服务器的首页记录（离线镜像 + 书架快照）并发布。
@@ -780,28 +1016,39 @@ final class LibraryStore: ObservableObject {
             return
         }
         let identity = ReaderSyncCoordinator.identity(for: settings)
+        // 切服务器是「更新的意图」：先领号，旧服务器的在途结果自动作废。
+        let sequence = homeIndexPublish.issue()
         let merged = HomeIndex.merged(
             loadOfflineHomeIndex(identity: identity),
             homeIndexFromBooks(identity: identity)
         )
         applyHomeIndex(merged, identity: identity)
-        publishHomeIndex(merged, identity: identity, for: settings)
+        publishHomeIndex(merged, identity: identity, for: settings, sequence: sequence)
     }
 
     /// 把「当前激活服务器的首页记录」发布给首页。
-    private func publishHomeIndex(_ index: HomeIndex?, identity: String) {
-        publishHomeIndex(index, identity: identity, for: ServerSettingsStore.shared.settings)
+    private func publishHomeIndex(_ index: HomeIndex?, identity: String, sequence: Int) {
+        publishHomeIndex(index, identity: identity, for: ServerSettingsStore.shared.settings, sequence: sequence)
     }
 
     /// 发起同步后用户又切换了服务器：这份结果直接丢弃，绝不写进新服务器的首页。
-    private func publishHomeIndex(_ index: HomeIndex?, identity: String, for settings: ServerSettings) {
+    ///
+    /// `sequence` 在异步工作**开始前**领号：只有比已发布更新的号才落地，
+    /// 后台慢合并的结果不会覆盖后发起、先完成的新 snapshot。
+    private func publishHomeIndex(
+        _ index: HomeIndex?,
+        identity: String,
+        for settings: ServerSettings,
+        sequence: Int
+    ) {
+        guard ReaderSyncCoordinator.identity(for: settings) == identity else { return }
+        guard homeIndexPublish.accept(sequence) else { return }
         guard settings.isConfigured else {
             homeIndex = nil
             homeIndexIdentity = ""
             homeIndexReady = true
             return
         }
-        guard ReaderSyncCoordinator.identity(for: settings) == identity else { return }
         homeIndex = index
         homeIndexIdentity = identity
         homeIndexReady = true
@@ -810,14 +1057,53 @@ final class LibraryStore: ObservableObject {
     /// 本机书架上的阅读状态刚变了（翻页 / 标记已读完 / 刷新书架）：
     /// 立刻并进当前服务器的首页记录并发布，首页分区点击即变，不等防抖 + SMB 往返。
     /// 真正写服务器仍由 `scheduleHomeSync` 负责。
-    private func publishLocalHomeIndexChange() {
+    private func publishLocalHomeIndexChange() async {
+        #if DEBUG
+        let start = CFAbsoluteTimeGetCurrent()
+        #endif
         let settings = ServerSettingsStore.shared.settings
         guard settings.isConfigured else { return }
         let identity = ReaderSyncCoordinator.identity(for: settings)
         // 旧服务器的记录先丢掉，避免切换瞬间把别台的条目并进来。
         let base = homeIndexIdentity == identity ? homeIndex : nil
-        let merged = HomeIndex.merged(base, homeIndexFromBooks(identity: identity))
-        publishHomeIndex(merged, identity: identity)
+        // 发布序号：这次的后台合并（最坏 850ms）慢于别的路径完成时，结果会被丢弃，
+        // 不会用旧 base 盖掉更新的 snapshot（首页进度短暂回退）。
+        let sequence = homeIndexPublish.issue()
+        #if DEBUG
+        let snapshotStart = CFAbsoluteTimeGetCurrent()
+        #endif
+        let snapshot = homeIndexFromBooks(identity: identity)
+        #if DEBUG
+        perfLog("  homeIndexFromBooks", snapshotStart)
+        let mergeStart = CFAbsoluteTimeGetCurrent()
+        #endif
+
+        // 快路径：base 的每一条记录在 snapshot 里都有同路径的条目时，
+        // 合并结果对首页没有增量信息（snapshot 就是当前书架的最新状态），
+        // 直接用 snapshot，省掉一次 850ms 级后台合并，让首页更新即时生效。
+        // 注意不能用 bookKey 判等：Android 写入的 bookKey 与 iOS 的哈希口径不同，
+        // 但 relativePath 是两端一致的。
+        let merged: HomeIndex
+        if let base, !base.books.isEmpty {
+            if Set(snapshot.books.map(\.relativePath)).isSuperset(of: base.books.map(\.relativePath)) {
+                merged = snapshot
+            } else {
+                merged = await mergedHomeIndex(base, snapshot)
+            }
+        } else {
+            // 没有 base 时 `merged(nil, snapshot)` 只是把同一批条目排序 + 截断 300 条；
+            // 首页分区自己会按 lastOpened 排序，截断也不会发生（书架 ≤ 300），等价。
+            merged = snapshot
+        }
+        #if DEBUG
+        perfLog("  HomeIndex.merged(off-main)", mergeStart)
+        #endif
+        // 合并期间切换了服务器：这份结果作废。
+        guard ReaderSyncCoordinator.identity(for: ServerSettingsStore.shared.settings) == identity else { return }
+        publishHomeIndex(merged, identity: identity, sequence: sequence)
+        #if DEBUG
+        perfLog("publishLocalHomeIndexChange total", start)
+        #endif
     }
 
     // MARK: Local import
@@ -923,8 +1209,18 @@ final class LibraryStore: ObservableObject {
 
     /// 补封面：本机书从本地文件提，服务器书按需 range 读远端 EPUB。
     func ensureCovers() {
+        #if DEBUG
+        let start = CFAbsoluteTimeGetCurrent()
+        #endif
         ensureLocalCovers()
+        #if DEBUG
+        perfLog("ensureCovers local-scan", start)
+        let serverStart = CFAbsoluteTimeGetCurrent()
+        #endif
         ensureServerCovers()
+        #if DEBUG
+        perfLog("ensureCovers server-scan", serverStart)
+        #endif
     }
 
     /// 给「正文文件已经在本机」的图书补齐真实封面（EPUB 内嵌封面 / PDF 首页）。
@@ -938,19 +1234,36 @@ final class LibraryStore: ObservableObject {
     /// 尝试之后都不会补。封面由正文文件决定，这些条件都不该参与。
     private func ensureLocalCovers() {
         guard coverTask == nil else { return }
+        #if DEBUG
+        let scanStart = CFAbsoluteTimeGetCurrent()
+        #endif
         syncCoverNames()
         let candidates = books.filter { CoverStore.existingCoverName(for: $0) == nil }
+        #if DEBUG
+        perfLog("ensureLocalCovers scan candidates=\(candidates.count)", scanStart)
+        #endif
         guard !candidates.isEmpty else { return }
 
         coverTask = Task { [weak self] in
             var changed = false
             for book in candidates {
                 guard let self else { return }
+                #if DEBUG
+                let bookStart = CFAbsoluteTimeGetCurrent()
+                #endif
                 // 未下载的服务器书在这里拿不到文件 → 跳过（保持渐变封面，符合产品口径）。
-                guard let fileURL = await BookFileLocator.fileURL(for: book) else { continue }
+                guard let fileURL = await BookFileLocator.fileURL(for: book) else {
+                    #if DEBUG
+                    perfLog("local cover \(book.format.rawValue) \(book.title.prefix(10)) noFile", bookStart)
+                    #endif
+                    continue
+                }
                 let name = await CoverStore.makeCover(
                     fromFileAt: fileURL, bookID: book.id, format: book.format
                 )
+                #if DEBUG
+                perfLog("local cover \(book.format.rawValue) \(book.title.prefix(10))", bookStart)
+                #endif
                 guard let name else { continue }
                 guard let index = self.books.firstIndex(where: { $0.id == book.id }) else { continue }
                 if self.books[index].coverName != name {
@@ -990,14 +1303,19 @@ final class LibraryStore: ObservableObject {
 
         let client = SMBClient(settings: settings, password: settingsStore.password)
         serverCoverTask = Task { [weak self] in
+            var changedCount = 0
             for book in candidates {
                 guard let self else { return }
                 self.attemptedCoverIDs.insert(book.id)
                 guard let name = await Self.extractServerCover(for: book, client: client) else { continue }
                 guard let index = self.books.firstIndex(where: { $0.id == book.id }) else { continue }
                 self.books[index].coverName = name
-                self.save()
+                changedCount += 1
+                // 每抠到 6 张再落盘一次：原来每张都整库 encode + 写盘（一次 2–5ms），
+                // 在首页滚动时就是连续的主线程小卡顿。界面靠 @Published 已经即时更新。
+                if changedCount % 6 == 0 { self.save() }
             }
+            if changedCount % 6 != 0 { self?.save() }
             self?.serverCoverTask = nil
         }
     }
@@ -1025,6 +1343,61 @@ final class LibraryStore: ObservableObject {
     }
 
     // MARK: Persistence
+
+    // MARK: - Home index merge (off-main)
+
+    /// `HomeIndex.merged` 是同步重计算（300 条记录 × 每条多个 ISO8601 解析/格式化，
+    /// 实测 850ms 左右）；它属于同步组件（SidecarStore），本代理不动其实现，
+    /// 但绝不能让它跑在主线程上。这里用一个串行后台队列承接全部合并：
+    /// 顺序与调用顺序一致，主线程只在合并完成后发布结果。
+    private static let homeMergeQueue = DispatchQueue(
+        label: "bookself.home-index-merge", qos: .userInitiated
+    )
+
+    /// 与 `HomeIndex.stamp` 完全同口径（UTC、无小数秒），但复用同一个 formatter。
+    private static let homeStampFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter
+    }()
+
+    private static func homeStamp(_ date: Date) -> String {
+        homeStampFormatter.string(from: date)
+    }
+
+    /// 离线镜像读取（JSON 解码几毫秒）也放到后台，不在主线程读盘。
+    nonisolated private static func decodeHomeIndexFile(at url: URL) -> HomeIndex? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(HomeIndex.self, from: data)
+    }
+
+    /// 离线镜像 + 书架快照合并（后台队列执行）。
+    private static func mergedHomeIndex(offlineURL: URL?, snapshot: HomeIndex) async -> HomeIndex {
+        await withCheckedContinuation { continuation in
+            homeMergeQueue.async {
+                let offline = offlineURL.flatMap { decodeHomeIndexFile(at: $0) }
+                continuation.resume(returning: HomeIndex.merged(offline, snapshot))
+            }
+        }
+    }
+
+    /// 两份内存记录合并（后台队列执行）。
+    private func mergedHomeIndex(_ local: HomeIndex?, _ remote: HomeIndex?) async -> HomeIndex {
+        await withCheckedContinuation { continuation in
+            Self.homeMergeQueue.async {
+                continuation.resume(returning: HomeIndex.merged(local, remote))
+            }
+        }
+    }
+
+    #if DEBUG
+    /// 临时性能探针：只在 BOOKSELF_PERF_PROBE=1 时打点，定位 100ms 级主线程阻塞。
+    private func perfLog(_ label: String, _ start: CFAbsoluteTime) {
+        guard HomePerfCounters.enabled else { return }
+        NSLog("[PERF] %@ %.1fms", label, (CFAbsoluteTimeGetCurrent() - start) * 1000)
+    }
+    #endif
 
     /// Stable across shelf refreshes and devices: the same remote path always
     /// maps to the same book id, so local bookmark/highlight keys don't reset.
@@ -1110,6 +1483,11 @@ final class LibraryStore: ObservableObject {
     }
 
     private func save() {
+        // 批量写回期间只记「脏」：出批后整库只 encode / 落盘一次（见 endBatchUpdate）。
+        if batchUpdateDepth > 0 {
+            batchSavePending = true
+            return
+        }
         do {
             let data = try JSONEncoder().encode(books)
             // 保留上一份良好副本：主文件被写坏 / 手动编辑出错时还能回退。

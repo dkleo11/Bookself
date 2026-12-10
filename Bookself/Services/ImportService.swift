@@ -271,6 +271,9 @@ private extension String {
 enum ParsedLinkKind: Sendable, Equatable {
     case internalLink
     case footnote
+    /// `<a>` 有 href 但目标解析不出来（本书 h1 的 `href="XXXX…"` 就是这种）：
+    /// 对齐 Android EpubLink(target=-1) / Apple Books，保留为只染链接蓝的装饰性文本。
+    case decorative
 }
 
 /// 章节里的一张图片：`offset` 是章文本里占位符 U+FFFC 的位置。
@@ -312,6 +315,9 @@ struct ParsedLink: Sendable, Equatable {
 
     /// 这个链接有没有可画的图标资源（路径或 inline 字节，任一即可）。
     var hasIcon: Bool { iconPath != nil || iconData != nil }
+
+    /// 装饰性链接：只影响字体颜色，不跳章、不弹注释。
+    var isDecorative: Bool { kind == .decorative }
 }
 
 struct ParsedChapter: Sendable, Equatable {
@@ -493,7 +499,15 @@ enum BookFileParser {
                         .nilIfEmpty ?? raw.iconAlt?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
                     : nil
 
-                if target == nil, footnoteText == nil, raw.icon == nil { return nil }
+                if target == nil, footnoteText == nil, raw.icon == nil {
+                    // 与 Android EpubParser.resolveChapters 对齐：无法解析的 href 不丢文本，
+                    // 保留成 EpubLink(target=-1) 式的装饰性链接。本书每章 h1 都被
+                    // `<a id="chapterN" href="XXXX…">` 包住，丢弃就会让标题保持正文色；
+                    // Apple Books / 安卓都把它按链接蓝渲染。这里只记 Range，不写 link 点击。
+                    guard raw.range.length > 0 else { return nil }
+                    return ParsedLink(range: raw.range, targetChapter: nil, anchor: nil,
+                                      kind: .decorative)
+                }
                 let isFootnote = footnoteText?.isEmpty == false
                 let icon = raw.icon.flatMap { Self.iconAsset($0, base: base, package: package) }
                 return ParsedLink(
@@ -515,7 +529,7 @@ enum BookFileParser {
                     offset: raw.offset,
                     path: normalizedEntryPath(path),
                     alt: raw.alt,
-                    caption: raw.caption.isEmpty ? raw.alt : raw.caption,
+                    caption: Self.effectiveCaption(figcaption: raw.caption, alt: raw.alt),
                     data: data
                 )
             }
@@ -548,7 +562,7 @@ enum BookFileParser {
                         offset: raw.offset,
                         path: normalizedEntryPath(resolved),
                         alt: raw.alt,
-                        caption: raw.caption.isEmpty ? raw.alt : raw.caption,
+                        caption: Self.effectiveCaption(figcaption: raw.caption, alt: raw.alt),
                         data: data
                     )
                 }
@@ -859,6 +873,47 @@ enum BookFileParser {
             return RawImage(offset: shifted, src: image.src, alt: image.alt, caption: image.caption)
         }
         return (text, adjustedLinks, adjustedAnchors, adjustedImages)
+    }
+
+    /// 图片说明的唯一口径：`<figcaption>` 优先；没有图注时，只有**自然语言** alt 才能兜底。
+    ///
+    /// EPUB 导出器常把图片文件名/序号塞进 `alt`（本书 9 张插图全是 `img53`…`img61`）。
+    /// 这类机械编号不是图注，直接当说明渲染就会在每张图下方多出一行“图片号”。
+    /// `figcaption` 不受影响，仍原样使用。
+    static func effectiveCaption(figcaption: String, alt: String) -> String {
+        let caption = figcaption.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !caption.isEmpty { return caption }
+        let fallback = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fallback.isEmpty, !isMechanicalImageAlt(fallback) else { return "" }
+        return fallback
+    }
+
+    /// 机械图片 alt 的判定：**整串只有一个图片标签/编号**才算机械。
+    ///
+    /// 命中：`img53` / `IMG_0001` / `image12` / `Image00052.jpg` / `图1` / `插图3` /
+    /// `图 1-2` / `Figure 1` / `Fig. 1` / 裸 `image`（可带扩展名）。
+    /// 不命中（保留作图注）：
+    ///  - 多词/句子 alt：`img53 孙中山像`、`A portrait of Sun Yat-sen`；
+    ///  - `Figure`/`图` 后还有自然语言：`Figure 1 文本`、`图1：孙中山在伦敦的寓所`。
+    ///
+    /// 关键点是 `$` 锚定整串：只要编号后面还有任何文字，就视为可读说明。
+    static func isMechanicalImageAlt(_ alt: String) -> Bool {
+        var trimmed = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 末尾标点不构成说明：`Figure 1.` / `图1：` / `插图3、` 仍是编号。
+        while let last = trimmed.last, "，。、；：！？,.;:!?".contains(last) {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty else { return false }
+        let label = #"(?:img|image|picture|pic|photo|photograph|illustration|figure|fig|dsc|scan|图片|插图|图)"#
+        // 阿拉伯数字（可带 `1-2` / `1.2` 子编号和 `1a` 后缀）或中文数字。
+        let number = #"(?:\d+(?:[.\-_]\d+)*[a-z]?|[一二三四五六七八九十百]+)"#
+        let fileExtension = #"(?:\.(?:jpg|jpeg|png|gif|webp|bmp|tif|tiff))"#
+        let pattern = "^" + label + #"(?:[\s_\-.]*"# + number + ")?" + fileExtension + "?$"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return false
+        }
+        let range = NSRange(location: 0, length: (trimmed as NSString).length)
+        return regex.firstMatch(in: trimmed, range: range) != nil
     }
 
     /// `<figure>` 里的 `<img>` → `<figcaption>` 文字。图注跟图片一起存，渲染时贴在图片下方，

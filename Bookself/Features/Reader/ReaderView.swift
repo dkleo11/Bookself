@@ -2,12 +2,6 @@ import SwiftUI
 import UIKit
 import os
 
-/// 「小回跳钮」的目标位置：页码 + 跨排版 locator（换字号/重排后优先按 locator 落页）。
-struct ReaderJumpBackAnchor {
-    let pageIndex: Int
-    let locator: String?
-}
-
 /// 注释面板状态：正文 + 可选跳转目标（`targetPage < 0` / nil = 目标不在正文页序里）。
 struct ReaderFootnotePopup: Equatable {
     let text: String
@@ -94,6 +88,13 @@ enum ReaderContentsTab: String, CaseIterable, Identifiable {
     /// VoiceOver 读法：标题 + 数量（0 项也明确读出，不静默隐藏）。
     func accessibilityLabel(count: Int) -> String {
         count > 0 ? "\(title)，\(count) 项" : "\(title)，暂无内容"
+    }
+
+    /// 分段上的文字：数量常显（含 0）——「高亮 0」比静默隐藏更诚实，段宽也不会随数量跳动。
+    /// 402pt 宽的 iPhone 上「章节 19 / 高亮 0 / 笔记 0 / 书签 1」仍放得下；更窄时由系统
+    /// 分段控件自行缩字号 / 截断，不靠隐藏 0 来省地方。
+    func segmentTitle(count: Int) -> String {
+        "\(title) \(max(count, 0))"
     }
 }
 
@@ -187,6 +188,9 @@ struct ReaderView: View {
     @State private var toastTask: Task<Void, Never>?
     /// 目录面板：目录来自真实解析出的章节（标题优先取 EPUB nav/NCX）。
     @State private var showContents = false
+    /// Pencil 划线的打断令牌：目录/设置/菜单弹出、进后台时自增，正文层据此
+    /// 取消进行中的笔迹（不提交半截标注）。
+    @State private var pencilInterruptToken = 0
     /// 目录面板当前选中的分段（章节 / 高亮 / 笔记 / 书签），打开时重置为「章节」。
     @State private var contentsTabs = ReaderContentsTabState()
     /// 脚注 / 尾注弹窗（点击正文里的 noteref 时设置，不跳页）。
@@ -222,12 +226,11 @@ struct ReaderView: View {
     @State private var userMovedPage = false
     /// 已算过的分页签名：翻页时 `singleBody` 会重建，避免每翻一页都重排整本。
     @State private var lastPaginationKey = ""
-    /// 点内部链接跳转前的来路页号，供「返回」用。
-    @State private var jumpBackStack: [Int] = []
+    /// 回跳来路栈：链跳（目录 / 内部链接）、进度拖动提交、快翻提交都 push 到这里，
+    /// 页脚唯一的回跳钮按「最近一次来路」优先，连点逐条回退。两类来路不会再互相清空。
+    @State private var jumpBackHistory = ReaderPageLogic.JumpBackHistory()
     /// 10 秒滚动窗口内的用户主动翻页事件：累计 > 10 页时提供「回跳」。
     @State private var turnEvents: [ReaderPageLogic.TurnEvent] = []
-    /// 「小回跳钮」的目标：快速翻页批次开始页 / 进度拖动前页。锚点优先用跨排版 locator。
-    @State private var jumpBackAnchor: ReaderJumpBackAnchor?
     /// 进度条拖动预览位置（0...1）；nil = 未在拖动。
     @State private var scrubFraction: Double?
     /// 进度拖动开始前的页号：提交后「回到拖动前位置」用它设跳回锚点。
@@ -551,7 +554,7 @@ struct ReaderView: View {
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(.regularMaterial, in: Capsule())
+                            .modifier(OfficialGlassCapsule())
                             .allowsHitTesting(false)
                             .transition(.opacity)
                             .zIndex(4)
@@ -572,7 +575,7 @@ struct ReaderView: View {
                         .font(.system(size: 13, weight: .medium))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(.regularMaterial, in: Capsule())
+                        .modifier(OfficialGlassCapsule())
                         // 浮层只落在页脚按钮带里（`floatingRect`），绝不压正文：
                         // 原来固定 `padding(.top, 52)`，正好盖住正文第一行。
                         .padding(.bottom, ReaderPageLayout.footerButtonBottomInset)
@@ -605,6 +608,18 @@ struct ReaderView: View {
                 showToast("上次的阅读进度未能同步到服务器，已保存在本机")
             }
             prepareBook()
+            #if DEBUG
+            // 截图验收钩子：模拟器里长按选字/点脚注链接不可靠，用
+            // BOOKSELF_UI_DEMO=footnote 启动即可直接呈现脚注弹窗（仅 DEBUG）。
+            if ProcessInfo.processInfo.environment["BOOKSELF_UI_DEMO"] == "footnote" {
+                footnotePopup = ReaderFootnotePopup(
+                    text: "注释示例：孙中山《伦敦蒙难记》英文原著于 1897 年 1 月在伦敦出版，"
+                        + "本页脚注面板用于展示官方玻璃面板的渲染效果。",
+                    targetPage: nil,
+                    anchor: nil
+                )
+            }
+            #endif
             // 用户选的字体需要导入本机文件、而文件已被删除/从未导入：明确提示回退，
             // 不静默伪装。导入入口在「自订主题 → 字体」或「设置 → 阅读字体」。
             if ReaderFontCatalog.option(id: customFontRaw)?.supportsImport == true
@@ -630,6 +645,8 @@ struct ReaderView: View {
             if phase == .active {
                 startReadingSession()
             } else {
+                // 失活/后台：进行中的 Pencil 笔迹立即作废（不提交）。
+                pencilInterruptToken += 1
                 stopReadingSession()
                 // 进入后台后 App 可能被系统回收，onDisappear 不一定会再来：
                 // 在真正进入 background 时把记录（进度 + 标注）落盘。
@@ -653,6 +670,19 @@ struct ReaderView: View {
         }
         .sheet(isPresented: $showContents) {
             contentsSheet
+        }
+        // 目录 / 设置 / 阅读菜单 / 自订主题弹出：打断进行中的 Pencil 划线。
+        .onChange(of: showContents) { _, open in
+            if open { pencilInterruptToken += 1 }
+        }
+        .onChange(of: showSettings) { _, open in
+            if open { pencilInterruptToken += 1 }
+        }
+        .onChange(of: showReaderMenu) { _, open in
+            if open { pencilInterruptToken += 1 }
+        }
+        .onChange(of: showCustomTheme) { _, open in
+            if open { pencilInterruptToken += 1 }
         }
     }
 
@@ -745,51 +775,48 @@ struct ReaderView: View {
         )
     }
 
-    /// 顶部四分段：等宽并列，选中项 accent 胶囊 + 白字，未选中项次级色；
-    /// 数量角标（含 0）常显，空分类不置灰、仍可点开看该分类空态。
+    /// 顶部四分段：苹果官方系统分段控件——SwiftUI `Picker` + `.pickerStyle(.segmented)`，
+    /// 与 Metrodo 同一套实现。这里不叠任何自定义玻璃 / 材质 / 分隔线 / 胶囊：
+    /// iOS 26 由系统自动呈现官方 Liquid Glass 分段外观，iOS 17–18 自动回退到
+    /// 系统默认分段外观（系统控件自带的默认外观就是苹果官方给旧系统的回退）。
+    /// 数量为 0 时只显示标题，>0 时附在标题后（「章节 15」），避免「章节 0」这种噪声；
+    /// 空分类仍然可点（分段控件不置灰），点进去由该分类自己的空态提示。
+    /// 选中切换仍只写 `contentsTabs.select`，段内高亮动画由系统控件负责；
+    /// 列表重置沿用 0.18s、reduceMotion 时直接切换。
     private func contentsTabBar(_ tabs: ReaderContentsTabState) -> some View {
-        HStack(spacing: 4) {
+        Picker("目录分类", selection: contentsTabBinding()) {
             ForEach(ReaderContentsTab.allCases) { tab in
-                let selected = tabs.isSelected(tab)
-                Button {
-                    guard !selected, tabs.isSelectable(tab) else { return }
-                    if reduceMotion {
-                        contentsTabs.select(tab)
-                    } else {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            contentsTabs.select(tab)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(tab.title)
-                            .font(.system(size: 14, weight: selected ? .semibold : .medium))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Text("\(tabs.count(for: tab))")
-                            .font(.system(size: 11, weight: .semibold))
-                            .monospacedDigit()
-                            .opacity(selected ? 0.95 : 0.75)
-                    }
-                    .foregroundStyle(selected ? Color.white : Color.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background {
-                        if selected {
-                            Capsule().fill(BooksTheme.accent)
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(tab.accessibilityLabel(count: tabs.count(for: tab)))
-                .accessibilityHint(selected ? "当前显示\(tab.title)" : "切换到\(tab.title)")
-                .accessibilityAddTraits(selected ? [.isSelected] : [])
+                Text(contentsTabTitle(tab, count: tabs.count(for: tab)))
+                    .tag(tab)
+                    // 视觉上「高亮 0」，VoiceOver 读「高亮，暂无内容」：数量与空态都不丢。
+                    .accessibilityLabel(tab.accessibilityLabel(count: tabs.count(for: tab)))
             }
         }
-        .padding(4)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 1))
+        .pickerStyle(.segmented)
+        .accessibilityHint("切换目录内容：章节、高亮、笔记或书签")
+    }
+
+    /// Picker 的选中绑定：读当前 @State，写回时按 reduceMotion 决定是否带动画。
+    /// 仍然走 `isSelectable` / `isSelected` 的模型规则（空分类永远可点、不重复选中）。
+    private func contentsTabBinding() -> Binding<ReaderContentsTab> {
+        Binding(
+            get: { contentsTabs.selected },
+            set: { tab in
+                guard tab != contentsTabs.selected, contentsTabs.isSelectable(tab) else { return }
+                if reduceMotion {
+                    contentsTabs.select(tab)
+                } else {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        contentsTabs.select(tab)
+                    }
+                }
+            }
+        )
+    }
+
+    /// 分段标题：数量常显（含 0）——与旧「含 0 常显」口径一致，0 项不再静默隐藏。
+    private func contentsTabTitle(_ tab: ReaderContentsTab, count: Int) -> String {
+        tab.segmentTitle(count: count)
     }
 
     /// 当前分段对应的列表内容：只显示该类别；空分类显示自己的空态。
@@ -1054,14 +1081,17 @@ struct ReaderView: View {
         jumpToPageIndex(pageForChapter(chapter))
     }
 
-    /// 目录 / 标注 / 书签共用的跳页：只改页号，不写「用户翻页」事件，跳前记来路供「返回」。
+    /// 目录 / 标注 / 书签共用的跳页：只改页号，不写「用户翻页」事件，跳前把来路压进回跳栈。
     private func jumpToPageIndex(_ target: Int) {
         guard !isTurning, !isSettling else { return }
         let clamped = min(max(target, 0), max(pages.count - 1, 0))
         guard clamped != pageIndex else { return }
         turnEvents.removeAll()
-        jumpBackAnchor = nil
-        if jumpBackStack.last != pageIndex { jumpBackStack.append(pageIndex) }
+        jumpBackHistory.push(
+            pageIndex: pageIndex,
+            locator: pageLocator(pageIndex),
+            source: .link
+        )
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -1119,8 +1149,7 @@ struct ReaderView: View {
             }
             .padding(16)
             .frame(maxWidth: 420)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
+            .modifier(OfficialGlassPanel(cornerRadius: 18))
             .padding(.horizontal, 24)
         }
     }
@@ -1471,7 +1500,8 @@ struct ReaderView: View {
     /// 当前页要渲染成链接的 Range（页内坐标）。
     private func linksForPage(_ index: Int) -> [ReaderPageLink] {
         if let paginated, paginated.pages.indices.contains(index) {
-            return paginated.pages[index].links.compactMap { link in
+            let page = paginated.pages[index]
+            let realLinks = page.links.compactMap { link -> ReaderPageLink? in
                 if let footnote = link.footnoteText {
                     let page = link.targetPage >= 0 ? link.targetPage : nil
                     guard let url = Self.noteURL(footnote, targetPage: page,
@@ -1484,11 +1514,32 @@ struct ReaderView: View {
                 }
                 return ReaderPageLink(range: link.range, url: url)
             }
+            // 装饰性链接没有目标页，分页器不会收录；按章内 Range 裁到本页后补进来。
+            // 只影响颜色（见 makeBodyString），不跳页、不打断选字。
+            var decorativeLinks: [ReaderPageLink] = []
+            if let parsedBook, parsedBook.chapters.indices.contains(page.chapterIndex) {
+                let pageRange = NSRange(location: page.startOffset,
+                                        length: (page.text as NSString).length)
+                for link in parsedBook.chapters[page.chapterIndex].links where link.isDecorative {
+                    let clipped = NSIntersectionRange(link.range, pageRange)
+                    guard clipped.length > 0 else { continue }
+                    decorativeLinks.append(ReaderPageLink(
+                        range: NSRange(location: clipped.location - pageRange.location,
+                                       length: clipped.length),
+                        url: Self.decorativeURL,
+                        isDecorative: true
+                    ))
+                }
+            }
+            return realLinks + decorativeLinks
         }
         // 未分页（回退 / 双页）：页 = 章。
         guard let parsedBook, parsedBook.chapters.indices.contains(index) else { return [] }
         let chapter = parsedBook.chapters[index]
         return chapter.links.compactMap { link in
+            if link.isDecorative {
+                return ReaderPageLink(range: link.range, url: Self.decorativeURL, isDecorative: true)
+            }
             if let footnote = link.footnoteText {
                 let targetChapter = link.targetChapter.flatMap {
                     parsedBook.chapters.indices.contains($0) ? $0 : nil
@@ -1521,6 +1572,10 @@ struct ReaderView: View {
             ReaderPageImage(offset: $0.offset, data: $0.data, alt: $0.alt, caption: $0.caption)
         }
     }
+
+    /// 装饰性链接的占位 URL。渲染层不会把它挂成 `.link`，只用来满足 ReaderPageLink 的构造；
+    /// 即使未来误挂，`openInternalLink` 也会因为 host 不是 `open`/`note` 直接返回，不跳页。
+    private static let decorativeURL = URL(string: "bookself://decorative")!
 
     private static func internalURL(page: Int, anchor: Int?) -> URL? {
         var components = URLComponents()
@@ -1564,14 +1619,17 @@ struct ReaderView: View {
         guard let rawPage = components.queryItems?.first(where: { $0.name == "page" })?.value,
               let target = Int(rawPage) else { return }
         let clamped = min(max(target, 0), max(pages.count - 1, 0))
-        // 单次目录 / 内部链接跳转不计入「快速翻页」批次，也清掉旧批次锚点。
+        // 单次目录 / 内部链接跳转不计入「快速翻页」批次。
         turnEvents.removeAll()
-        jumpBackAnchor = nil
 
         if clamped == pageIndex {
             return
         }
-        if jumpBackStack.last != pageIndex { jumpBackStack.append(pageIndex) }
+        jumpBackHistory.push(
+            pageIndex: pageIndex,
+            locator: pageLocator(pageIndex),
+            source: .link
+        )
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -1581,19 +1639,30 @@ struct ReaderView: View {
         }
     }
 
+    /// 点页脚唯一的回跳钮：回到**最近一次**来路（链跳 / 拖动提交 / 快翻提交同一个栈）。
+    ///
+    /// 连点逐条回退。落页解析不出、或解析回当前页的条目直接丢弃继续往前，不会卡在原地；
+    /// 只有真的换了页才落定，旧实现「回链跳来路顺带清掉较新拖动来路」的问题不再存在。
     private func jumpBack() {
-        guard let previous = jumpBackStack.popLast() else { return }
+        guard !jumpBackHistory.isEmpty else { return }
         turnEvents.removeAll()
-        jumpBackAnchor = nil
+        var target: Int?
+        while let entry = jumpBackHistory.pop() {
+            let resolved = resolveAnchorPage(entry)
+            if resolved != pageIndex {
+                target = resolved
+                break
+            }
+        }
+        guard let target else { return }
         var transaction = Transaction()
         transaction.disablesAnimations = true
-        let clamped = min(max(previous, 0), max(pages.count - 1, 0))
         withTransaction(transaction) {
-            guard clamped != pageIndex else { return }
-            userPageChange = clamped
+            userPageChange = target
             userMovedPage = true
-            pageIndex = clamped
+            pageIndex = target
         }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     /// 页脚中间那行字：分页后显示「章节 · 页/章内页数」，未分页保持旧文案。
@@ -2190,7 +2259,8 @@ struct ReaderView: View {
             },
             links: linksForPage(index),
             images: imagesForPage(index),
-            onOpenLink: { url in openInternalLink(url) }
+            onOpenLink: { url in openInternalLink(url) },
+            pencilCancelToken: pencilInterruptToken
         )
     }
 
@@ -2201,11 +2271,6 @@ struct ReaderView: View {
             HStack(spacing: 12) {
                 readerCircle("xmark") { dismiss() }
                     .accessibilityLabel("关闭阅读页")
-                if !jumpBackStack.isEmpty {
-                    // 内部链接跳转后的来路入口（Readest 的 JumpReturn 同思路）。
-                    readerCircle("arrow.uturn.backward") { jumpBack() }
-                        .accessibilityLabel("回到链接跳转前的位置")
-                }
                 Spacer()
                 VStack(spacing: 2) {
                     Text(spread ? book.title : chromeCenterLabel)
@@ -2282,7 +2347,7 @@ struct ReaderView: View {
                     .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .modifier(OfficialGlassCapsule())
                     .fixedSize()
                     .position(x: box.trackRect.midX, y: max(box.trackRect.minY - 12, 0))
                     .allowsHitTesting(false)
@@ -2298,9 +2363,16 @@ struct ReaderView: View {
 
     private var footerButtons: some View {
         HStack {
-            if jumpBackAnchor != nil {
-                readerGlassCircle("arrow.uturn.backward", action: performJumpBack)
-                    .accessibilityLabel("回到这一批操作前的位置")
+            // 左槽位只有一个回跳钮：链跳 / 拖动提交 / 快翻提交共用一个来路栈，
+            // 按钮永远指向最近一次来路，连点逐条回退；不再在左上角 chrome 重复显示。
+            if let recent = jumpBackHistory.mostRecent {
+                readerGlassCircle("arrow.uturn.backward", action: jumpBack)
+                    .accessibilityLabel(recent.source.accessibilityLabel)
+                    .accessibilityValue(
+                        jumpBackHistory.count > 1
+                            ? "还有 \(jumpBackHistory.count - 1) 次来路"
+                            : "最后一次"
+                    )
                     .transition(.opacity)
             }
             Spacer(minLength: 0)
@@ -2410,7 +2482,7 @@ struct ReaderView: View {
                 .foregroundStyle(tint)
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
-                .background(.ultraThinMaterial, in: Circle())
+                .modifier(OfficialGlassCircle())
         }
         .buttonStyle(.plain)
     }
@@ -2422,7 +2494,7 @@ struct ReaderView: View {
                 .foregroundStyle(.primary)
                 .frame(width: ReaderFooterLayout.buttonSize, height: ReaderFooterLayout.buttonSize)
                 .contentShape(Circle())
-                .modifier(ReaderCircleGlass())
+                .modifier(OfficialGlassCircle())
         }
         .buttonStyle(.plain)
     }
@@ -2463,47 +2535,32 @@ struct ReaderView: View {
         let now = Date()
         turnEvents.removeAll { now.timeIntervalSince($0.time) > 12 }
         turnEvents.append(.init(time: now, fromPage: from, pagesAdvanced: advanced))
-        // 累计严格大于 10 页才出现；已有锚点（进度拖动设置）不覆盖，避免被快速翻页顶掉。
-        if jumpBackAnchor == nil,
+        // 累计严格大于 10 页才出现。同一批快翻只入栈一次（栈顶已是快翻来路就不再压），
+        // 但拖动提交 / 链跳会先清空事件，之后的新批次照常作为更新的来路入栈。
+        if jumpBackHistory.mostRecent?.source != .rapidTurn,
            let anchorPage = ReaderPageLogic.rapidJumpBackAnchor(events: turnEvents, now: now) {
-            jumpBackAnchor = ReaderJumpBackAnchor(pageIndex: anchorPage, locator: pageLocator(anchorPage))
+            jumpBackHistory.push(
+                pageIndex: anchorPage,
+                locator: pageLocator(anchorPage),
+                source: .rapidTurn
+            )
         }
     }
 
-    /// 锚点 → 当前排版的页下标：优先按跨排版 locator（重排后用 ReaderLocator 落页），
-    /// 解析不出再回退记录页号。
-    private func resolveAnchorPage(_ anchor: ReaderJumpBackAnchor) -> Int {
-        if let locator = anchor.locator,
-           case .chapter(let key, let offset, _, let quote) = ReaderLocator.parse(locator),
-           let parsedBook,
-           let chapterIndex = chapterKeys.firstIndex(of: key) {
-            let text = parsedBook.chapters[chapterIndex].text
-            if let resolved = ReaderLocator.resolveOffset(
-                chapterText: text, recordedOffset: offset, quote: quote
-            ), let page = ReaderLocator.pageIndex(
-                chapterKey: key, offset: resolved, anchors: pageAnchors()
-            ) {
-                return min(max(page, 0), max(pages.count - 1, 0))
+    /// 来路 → 当前排版的页下标：优先按跨排版 locator（重排后用 ReaderLocator 落页），
+    /// 解析不出再回退记录页号。解析规则在 ReaderPageLogic 里单一实现并直接单测。
+    private func resolveAnchorPage(_ anchor: ReaderPageLogic.JumpBackEntry) -> Int {
+        ReaderPageLogic.resolveJumpBackPage(
+            anchor,
+            pageCount: pages.count,
+            anchors: pageAnchors(),
+            chapterText: { key in
+                guard let parsedBook,
+                      let chapterIndex = chapterKeys.firstIndex(of: key),
+                      parsedBook.chapters.indices.contains(chapterIndex) else { return nil }
+                return parsedBook.chapters[chapterIndex].text
             }
-        }
-        return min(max(anchor.pageIndex, 0), max(pages.count - 1, 0))
-    }
-
-    /// 点「回跳」：回到该批操作之前的正文锚点。跳完清空事件与锚点，不再反复触发。
-    private func performJumpBack() {
-        guard let anchor = jumpBackAnchor else { return }
-        jumpBackAnchor = nil
-        turnEvents.removeAll()
-        let target = resolveAnchorPage(anchor)
-        guard target != pageIndex else { return }
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            userPageChange = target
-            userMovedPage = true
-            pageIndex = target
-        }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        )
     }
 
     private func handleScrubChanged(_ value: DragGesture.Value, trackWidth: CGFloat) {
@@ -2539,11 +2596,15 @@ struct ReaderView: View {
         commitScrub(fraction: fraction, prePage: pre)
     }
 
-    /// 松手提交一次：只在这里改页号；提交后设「回到拖动前位置」的锚点。
+    /// 松手提交一次：只在这里改页号；提交后把「拖动前位置」压进回跳栈（最近来路优先）。
     private func commitScrub(fraction: Double, prePage: Int) {
         let target = ReaderPageLogic.scrubTargetIndex(fraction: fraction, pageCount: pages.count)
         guard target != pageIndex else { return }
-        jumpBackAnchor = ReaderJumpBackAnchor(pageIndex: prePage, locator: pageLocator(prePage))
+        jumpBackHistory.push(
+            pageIndex: prePage,
+            locator: pageLocator(prePage),
+            source: .scrub
+        )
         turnEvents.removeAll()
         var transaction = Transaction()
         transaction.disablesAnimations = true
@@ -2997,10 +3058,11 @@ private enum ReaderFooterLayout {
     static let spreadInfoOffset: CGFloat = 20
 }
 
-// MARK: - Reader menu (second level)
-
-/// 圆形玻璃钮（iOS 26+ 系统原生玻璃，旧系统回退 `.ultraThinMaterial`）。
-private struct ReaderCircleGlass: ViewModifier {
+/// 官方玻璃圆钮：iOS 26+ 由系统渲染 Liquid Glass（`.glassEffect`），
+/// iOS 17–18 回退到系统 `.ultraThinMaterial`（苹果 HIG 官方 material）。
+/// 不叠加任何自建高光、渐变、描边或额外阴影。
+struct OfficialGlassCircle: ViewModifier {
+    @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content.glassEffect(.regular.interactive(), in: Circle())
@@ -3010,7 +3072,38 @@ private struct ReaderCircleGlass: ViewModifier {
     }
 }
 
+/// 官方玻璃胶囊（浮动提示等）：iOS 26+ 系统 Liquid Glass，旧系统系统 material。
+/// 不自建描边/高光/多层阴影。
+struct OfficialGlassCapsule: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular, in: Capsule())
+        } else {
+            content.background(.regularMaterial, in: Capsule())
+        }
+    }
+}
+
+/// 官方玻璃圆角面板（脚注弹窗 / 自订主题卡片等）：
+/// iOS 26+ 系统 Liquid Glass，旧系统系统 `.regularMaterial`，不再叠仿玻璃阴影。
+struct OfficialGlassPanel: ViewModifier {
+    let cornerRadius: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular, in: shape)
+        } else {
+            content.background(.regularMaterial, in: shape)
+        }
+    }
+}
+
 /// Both menu levels share a glass ID so the panel can morph when its content changes.
+/// iOS 26+ 直接用系统 Liquid Glass；iOS 17–18 只用系统 `.regularMaterial`，
+/// 不再额外加阴影（阴影不是玻璃，旧系统按 HIG 用系统材质默认外观即可）。
 private struct ReaderMenuGlass: ViewModifier {
     let cornerRadius: CGFloat
     let namespace: Namespace.ID
@@ -3024,9 +3117,7 @@ private struct ReaderMenuGlass: ViewModifier {
                 .glassEffectID("readerMenuPanel", in: namespace)
                 .glassEffectTransition(reduceMotion ? .identity : .matchedGeometry)
         } else {
-            content
-                .background(.regularMaterial, in: shape)
-                .shadow(color: .black.opacity(0.3), radius: 18, x: 0, y: 8)
+            content.background(.regularMaterial, in: shape)
         }
     }
 }

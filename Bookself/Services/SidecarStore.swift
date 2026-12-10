@@ -220,7 +220,7 @@ struct HomeIndex: Codable, Equatable {
 /// 合并规则见 `merged(local:remote:)`：目标取 `goalUpdatedAt` 更晚的一方；
 /// 每天每台设备取 `max(秒数)`（与既有 `ReadingTimeSync.mergeDevice` 语义一致，
 /// 重试 / 重复同步永远不会把时长翻倍或回退）。
-struct ReadingPlanRecord: Codable, Equatable {
+struct ReadingPlanRecord: Codable, Equatable, Sendable {
     var version: Int = 1
     var dailyGoalMinutes: Int = 30
     /// 目标最后一次被修改的时间；空串表示「本机从未同步过目标」（视为远古）。
@@ -460,6 +460,289 @@ enum ReadingPlanStamp {
     }
 }
 
+/// 服务器记录文件的指纹：目录枚举时看到的 mtime + 字节数。
+///
+/// 记录增量拉取的基线必须是**同一台服务器、同一份目录枚举**里的这个值：
+/// 记录内部的 `BookRecord.updatedAt` 是写入设备的本地时钟，和 NAS 文件系统时间
+/// 不同源，拿它做比较会把「另一台设备刚写、但时钟略慢」的记录永久判成旧值。
+struct RemoteFileStamp: Codable, Equatable, Sendable {
+    /// 服务器文件 mtime（距 1970 的秒数，保留小数秒；不用 `Date` 编码，避免
+    /// `FileSyncMetaStore` 的 `.iso8601` 策略把小数秒截掉）。
+    var modifiedAt: TimeInterval
+    var byteCount: Int64
+
+    init(modifiedAt: Date, byteCount: Int64) {
+        self.modifiedAt = modifiedAt.timeIntervalSince1970
+        self.byteCount = byteCount
+    }
+
+    init(modifiedAt: TimeInterval, byteCount: Int64) {
+        self.modifiedAt = modifiedAt
+        self.byteCount = byteCount
+    }
+
+    /// 与基线相比是否有变化。时间差超过 0.5ms 就算变了（服务器时钟回拨/恢复旧文件
+    /// 也宁可多拉一次，不能永久漏更新）；同一时刻再靠字节数区分「同一秒内两次写」。
+    func differs(from baseline: RemoteFileStamp) -> Bool {
+        if abs(modifiedAt - baseline.modifiedAt) > 0.0005 { return true }
+        return byteCount != baseline.byteCount
+    }
+}
+
+/// 记录增量拉取的纯决策层（不碰 SMB，可直接单测）。
+///
+/// 旧实现拿「服务器 mtime」和「记录内部 `updatedAt` + 2 秒容差」比较：跨时钟、
+/// 且一旦判旧就每轮都判旧，那本书的进度永久停在旧值。现在只比同一来源的
+/// 服务器文件指纹；没有指纹时保守拉取（多读一次也绝不永久漏书）。
+enum RecordPullGate {
+    static func needsPull(server: RemoteFileStamp?, baseline: RemoteFileStamp?) -> Bool {
+        guard let server else { return true }
+        guard let baseline else { return true }
+        return server.differs(from: baseline)
+    }
+}
+
+/// 阅读计划写入的纯决策层：SMB 不可单测，把「写前合并 / 回读确认」抽出来锁定。
+///
+/// 不变量：
+///  - 目标按 `goalUpdatedAt` LWW，每天每设备取 max（重试/并发写入不翻倍、不回退）；
+///  - 回读内容必须仍包含本次要写的全部设备秒数与目标，否则说明另一台设备在
+///    「读 → 写 → 回读」之间插了一笔，必须重读重合并，不能宣称成功。
+enum ReadingPlanWrite {
+    /// 本次尝试真正要落盘的内容：本机这份 + 服务器最新一份合并，再盖本次写入时间。
+    static func merged(
+        intended: ReadingPlanRecord,
+        server: ReadingPlanRecord?,
+        now: Date,
+        deviceName: String
+    ) -> ReadingPlanRecord {
+        var output = server.map { ReadingPlanRecord.merged(local: intended, remote: $0) } ?? intended
+        output.version = max(1, max(intended.version, server?.version ?? 0))
+        output.dailyGoalMinutes = ReadingPlanRecord.normalizedGoal(output.dailyGoalMinutes)
+        output.days = ReadingPlanRecord.sanitizedDays(output.days)
+        output.updatedAt = ReadingPlanStamp.format(now)
+        if output.deviceName.isEmpty { output.deviceName = deviceName }
+        return output
+    }
+
+    /// 回读确认：服务器上的内容仍包含本次写入的全部设备秒数。
+    /// 目标被另一台设备用更晚的 `goalUpdatedAt` 改掉 → 接受（LWW 本来就收敛到它）；
+    /// 目标被更旧的版本覆盖 → 不确认，重写。
+    static func confirmed(_ intended: ReadingPlanRecord, readBack: ReadingPlanRecord) -> Bool {
+        guard readBack.version >= intended.version else { return false }
+        for (day, devices) in intended.days {
+            guard let readBackDevices = readBack.days[day] else { return false }
+            for (device, seconds) in devices {
+                guard let value = readBackDevices[device], value + 0.5 >= seconds else { return false }
+            }
+        }
+        let intendedGoal = ReadingPlanStamp.date(intended.goalUpdatedAt)
+        let readBackGoal = ReadingPlanStamp.date(readBack.goalUpdatedAt)
+        if intendedGoal >= readBackGoal, readBack.dailyGoalMinutes != intended.dailyGoalMinutes {
+            return false
+        }
+        return true
+    }
+
+    /// 强回读确认：把「回读内容」再与本写入合并一次，只有再合并**不会多出任何内容**
+    /// 才算写成功。
+    ///
+    /// 为什么不能只检查本写入方的内容：A 写完后 B 在锁外用自己的旧快照覆盖，
+    /// B 的内容里没有 A 的秒数/目标，但 `confirmed` 只看 A 自己那份 → A 也会确认
+    /// 成功，这一轮两端都不报冲突。重算 merge 后，expected 会包含 A∪B；若服务器
+    /// 上只有 B，`sameContent(expected, readBack)` 为假，A 必须重读重合并，
+    /// 把双方增量重新写回去。B 若已经合并过 A，expected == readBack，才确认成功。
+    static func converged(
+        _ intended: ReadingPlanRecord,
+        readBack: ReadingPlanRecord,
+        now: Date,
+        deviceName: String
+    ) -> Bool {
+        guard readBack.version >= intended.version else { return false }
+        let expected = merged(intended: intended, server: readBack, now: now, deviceName: deviceName)
+        return ReadingPlanRecord.sameContent(expected, readBack)
+    }
+}
+
+/// 读到的是主文件还是 `.bak`：回读确认只接受 `.main`，避免把「主文件仍是半截、
+/// 恰好被 `.bak` 救回来」误当成写成功（Android / 旧客户端没有 `.bak` 兜底）。
+enum ReadingPlanReadSource: Equatable {
+    case main
+    case backup
+    case missing
+}
+
+/// 一次阅读计划读取的完整结果（内容 + 来源 + 主文件是否损坏）。
+struct ReadingPlanSnapshot: Equatable {
+    let record: ReadingPlanRecord?
+    let source: ReadingPlanReadSource
+    let mainCorrupt: Bool
+}
+
+/// `.bak` 写入决策（纯逻辑，可单测）。
+///
+/// 不变量：碰主文件之前，服务器上必须存在一份**可解码**的 `.bak`。
+///  - 主文件有效 / 缺失 / 损坏且没有有效备份：写 `latest ?? output`；
+///  - 已经读到有效 `.bak`（主文件待重建）：保留这份唯一可恢复副本，不再覆盖。
+enum ReadingPlanBackupPolicy {
+    struct Decision: Equatable {
+        let write: Bool
+        let record: ReadingPlanRecord?
+    }
+
+    static func decide(
+        source: ReadingPlanReadSource,
+        latest: ReadingPlanRecord?,
+        output: ReadingPlanRecord
+    ) -> Decision {
+        if source == .backup {
+            return Decision(write: false, record: nil)
+        }
+        return Decision(write: true, record: latest ?? output)
+    }
+}
+
+/// 阅读计划锁的持有者元数据：设备 ID + 进程 ID + 阶段心跳。
+///
+/// 陈旧判定**不再**把本机 `Date()` 与 NAS 目录 mtime 相减：设备时钟比 NAS 快
+/// 30 秒以上时，另一台设备刚创建的活锁会被误删，互斥直接失效。这里记录 PID +
+/// 心跳，配合本进程活跃 token 集合和单调时钟观察时长，既不会误删活锁，也能在
+/// 持有者崩溃后回收（见 `ReadingPlanLockPolicy`）。
+struct ReadingPlanLockOwner: Codable, Equatable, Sendable {
+    var token: String
+    var deviceID: String
+    var processID: Int32
+    var heartbeat: Int
+    var phase: String
+    /// 仅用于诊断（日志 / 人工排查），不参与陈旧判定。
+    var startedAt: String
+
+    var fingerprint: String {
+        "\(token)|\(processID)|\(heartbeat)|\(phase)"
+    }
+}
+
+/// 一次成功获取的锁租约（token 同时登记进进程内活跃集合）。
+struct ReadingPlanLockLease: Sendable {
+    let token: String
+    let deviceID: String
+    let processID: Int32
+}
+
+/// 进程内活跃锁 token 集合：`SidecarStore` 是 actor 但会在 await 处重入，
+/// 同一进程的两个 `saveReadingPlan` 可能交错。第二个调用看到「本进程 PID、
+/// token 仍活跃」时必须继续等待，不能把第一个调用正在持有的锁当成陈旧锁删掉。
+enum ReadingPlanLockRegistry {
+    private static let lock = NSLock()
+    private static var activeTokens: Set<String> = []
+
+    static func activate(_ token: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeTokens.insert(token)
+    }
+
+    static func deactivate(_ token: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeTokens.remove(token)
+    }
+
+    static func snapshot() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTokens
+    }
+}
+
+/// 同一 `reading-plan.json` 的本进程写入闸门：同一文件同一时刻只允许一条
+/// load→merge→write→readback。
+///
+/// SMB 锁是跨设备的；这里再串一次本进程（`SidecarStore` actor 会在 await 处重入），
+/// 避免两个 `saveReadingPlan` 交错到「一个刚删锁、另一个刚建锁」的窗口。
+actor ReadingPlanWriteGate {
+    static let shared = ReadingPlanWriteGate()
+    private var tails: [String: Task<Void, Never>] = [:]
+
+    func run(
+        key: String,
+        _ work: @escaping @Sendable () async throws -> ReadingPlanRecord
+    ) async throws -> ReadingPlanRecord {
+        let previous = tails[key]
+        let task = Task { () -> Result<ReadingPlanRecord, Error> in
+            _ = await previous?.value
+            do { return .success(try await work()) } catch { return .failure(error) }
+        }
+        tails[key] = Task { _ = await task.value }
+        let result = await task.value
+        return try result.get()
+    }
+}
+
+/// 阅读计划锁策略（纯函数，可直接单测）。
+///
+/// 不变量：
+///  - 锁拿不到时**绝不无锁写**：等待超时就抛错，本机 pending 保留到下次重试；
+///  - 本进程正在持有的 token → 永不判陈旧；
+///  - 本进程已放弃 / 崩溃留下的 token → 立即（同 PID）或短暂观察后回收；
+///  - 其他设备的锁只按**单调时钟持续观察同一心跳指纹**超过阈值才回收，
+///    不用墙上时钟与服务器 mtime 比较，时钟偏差不会误删活锁。
+enum ReadingPlanLockPolicy {
+    /// 单次写入最多等一次完整写周期（读 + `.bak` + 主文件 + 回读 + 重试）。
+    static let waitSeconds: TimeInterval = 15
+    static let initialBackoffSeconds: TimeInterval = 0.25
+    static let maxBackoffSeconds: TimeInterval = 3
+    /// 同设备（上次 App 进程崩溃）的锁：观察到同一心跳 120 秒没变化才回收。
+    /// 必须大于单次 SMB 传输超时（60s），否则持有者只是卡在一次慢写里就会被误删。
+    static let sameDeviceObservationSeconds: TimeInterval = 120
+    /// 其他设备 / 没有元数据的锁：宽容阈值 300 秒，远大于一次写周期 + 60s 传输超时。
+    static let foreignObservationSeconds: TimeInterval = 300
+
+    static func backoff(after delay: TimeInterval) -> TimeInterval {
+        min(max(delay * 2, initialBackoffSeconds), maxBackoffSeconds)
+    }
+
+    static func isStale(
+        owner: ReadingPlanLockOwner?,
+        localDeviceID: String,
+        localProcessID: Int32,
+        activeTokens: Set<String>,
+        observedSeconds: TimeInterval
+    ) -> Bool {
+        guard let owner else {
+            // 没有 owner.json：可能是「建目录后瞬间崩溃」或旧版本。只有在持续
+            // 观察到锁内容不变超过宽容阈值后才回收，不凭 mtime 猜。
+            return observedSeconds >= foreignObservationSeconds
+        }
+        if owner.deviceID == localDeviceID, owner.processID == localProcessID {
+            return !activeTokens.contains(owner.token)
+        }
+        if owner.deviceID == localDeviceID {
+            return observedSeconds >= sameDeviceObservationSeconds
+        }
+        return observedSeconds >= foreignObservationSeconds
+    }
+}
+
+/// 锁等待超时：不是「无锁继续」的信号，调用方必须保留本机 pending 并稍后重试。
+struct ReadingPlanLockTimeoutError: LocalizedError, Equatable {
+    let waitedSeconds: TimeInterval
+
+    var errorDescription: String? {
+        "阅读计划写锁等待超时（\(Int(waitedSeconds)) 秒）：另一台设备正在同步，本机改动已保留，稍后会自动重试。"
+    }
+}
+
+/// 计划写入了但回读对不上（另一台设备正在同时改，或主文件被写成半截）。
+/// 抛出去让上层保留本机 pending 并重试，不能悄悄当成功。
+struct ReadingPlanWriteConflictError: LocalizedError, Equatable {
+    let attempts: Int
+    var errorDescription: String? {
+        "阅读计划写入未被服务器确认（重试 \(attempts) 次）：另一台设备正在同时修改，稍后会自动重试。"
+    }
+}
+
+
 struct BookBookmark: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
     var locator: String
@@ -529,6 +812,25 @@ actor SidecarStore: SidecarRemote {
 
     var recordsPath: String {
         Self.join(containerPath, Self.recordsFolderName)
+    }
+
+    /// 一次列目录拿到 `records/*.json` 的服务器文件指纹（mtime + 字节数，文件名去
+    /// `.json` = bookKey）。全量同步用它跳过「服务器文件与上次成功拉取的指纹一致」
+    /// 的书，避免每次「立即同步」都逐本读 270+ 份未变化的记录（实测要 2–3 分钟）。
+    ///
+    /// 指纹必须来自这一次枚举：拉取成功后写回基线的是**同一个** `modifiedAt`，
+    /// 这样「枚举 → 判定 → 读取 → 记基线」不会因为中途又发生写入而漂移。
+    func recordStamps() async throws -> [String: RemoteFileStamp] {
+        let entries = try await client.list(recordsPath)
+        var result: [String: RemoteFileStamp] = [:]
+        for entry in entries where !entry.isDirectory && entry.name.hasSuffix(".json") {
+            guard let modified = entry.modified else { continue }
+            let key = String(entry.name.dropLast(5))
+            if !key.isEmpty {
+                result[key] = RemoteFileStamp(modifiedAt: modified, byteCount: entry.size)
+            }
+        }
+        return result
     }
 
     // MARK: - Book key
@@ -863,12 +1165,70 @@ actor SidecarStore: SidecarRemote {
         Self.join(containerPath, "reading-plan.json")
     }
 
-    /// 读阅读计划；不存在 / 空文件 → nil；坏 JSON 先试 `.bak`，都没有就抛错——
-    /// 不能当成「服务器没有计划」再整份覆盖（另一台设备的每日时长会一起消失）。
+    /// 读阅读计划，返回内容 + 来源 + 主文件健康状态。
+    ///
+    /// 不存在 → 试 `.bak`（主文件可能刚在「删旧再改名 / 临时文件改名」窗口里被删掉）；
+    /// 坏 JSON 先重读一次主文件（覆盖写不是原子的，另一台设备正在写的半截 JSON
+    /// 通常几十毫秒后就是完整的），仍坏才回退 `.bak`。
+    ///
+    /// **主文件坏且没有可用 `.bak` 时不再抛 `CorruptSidecarError`**：把坏字节归档到
+    /// 本机后返回 `.missing`，让写路径用本机 pending 重建一份有效文件。否则一次
+    /// 后台中断就会让之后每一次计划同步都卡在同一处，只能手动删服务器坏文件才能恢复。
     func loadReadingPlan() async throws -> ReadingPlanRecord? {
+        try await loadReadingPlanSnapshot().record
+    }
+
+    func loadReadingPlanSnapshot() async throws -> ReadingPlanSnapshot {
+        var corruptData: Data?
+        var lastDecodeError: Error?
+        for attempt in 0..<2 {
+            let data: Data
+            do {
+                data = try await client.data(at: readingPlanPath)
+            } catch let error as SMBClientError {
+                if case .notFound = error {
+                    // 主文件不存在不等于「服务器没有计划」：原子写的删除窗口、另一台
+                    // 设备正在改名都会短暂表现为 notFound，而 `.bak` 是完整的上一份。
+                    if let recovered = try await loadReadingPlanBackup() {
+                        NSLog("Bookself: 阅读计划主文件缺失，已从 .bak 读取：\(readingPlanPath)")
+                        return ReadingPlanSnapshot(record: recovered, source: .backup, mainCorrupt: false)
+                    }
+                    return ReadingPlanSnapshot(record: nil, source: .missing, mainCorrupt: false)
+                }
+                throw error
+            }
+            if !data.isEmpty {
+                do {
+                    let record = try JSONDecoder().decode(ReadingPlanRecord.self, from: data)
+                    return ReadingPlanSnapshot(record: record, source: .main, mainCorrupt: false)
+                } catch {
+                    corruptData = data
+                    lastDecodeError = error
+                }
+            }
+            // 半文件窗口：截断 / 写了一半的 JSON 先等一小段再读主文件。
+            if attempt == 0 { try? await Task.sleep(nanoseconds: 150_000_000) }
+        }
+        if let recovered = try await loadReadingPlanBackup() {
+            NSLog("Bookself: 阅读计划损坏，已从 .bak 读取：\(readingPlanPath)")
+            return ReadingPlanSnapshot(record: recovered, source: .backup, mainCorrupt: true)
+        }
+        if let corruptData {
+            Self.archiveCorruptReadingPlan(corruptData)
+            NSLog(
+                "Bookself: 阅读计划主文件损坏且没有可用备份，已归档坏文件，下次写入将重建：\(lastDecodeError?.localizedDescription ?? "无法解析")"
+            )
+            return ReadingPlanSnapshot(record: nil, source: .missing, mainCorrupt: true)
+        }
+        return ReadingPlanSnapshot(record: nil, source: .missing, mainCorrupt: false)
+    }
+
+    /// 读 `.bak`。只有「明确不存在」才返回 nil；网络 / IO 错误必须抛出，避免
+    /// 把「读不到备份」误当成「没有备份」然后覆盖掉唯一可恢复的那份。
+    private func loadReadingPlanBackup() async throws -> ReadingPlanRecord? {
         let data: Data
         do {
-            data = try await client.data(at: readingPlanPath)
+            data = try await client.data(at: readingPlanPath + Self.backupSuffix)
         } catch let error as SMBClientError {
             if case .notFound = error { return nil }
             throw error
@@ -877,33 +1237,379 @@ actor SidecarStore: SidecarRemote {
         do {
             return try JSONDecoder().decode(ReadingPlanRecord.self, from: data)
         } catch {
-            if let backup = try? await client.data(at: readingPlanPath + Self.backupSuffix),
-               let recovered = try? JSONDecoder().decode(ReadingPlanRecord.self, from: backup) {
-                NSLog("Bookself: 阅读计划损坏，已从 .bak 读取：\(readingPlanPath)")
-                return recovered
-            }
-            NSLog("Bookself: 阅读计划侧车损坏且没有可用备份：\(error.localizedDescription)")
-            throw CorruptSidecarError(path: readingPlanPath, reason: error.localizedDescription)
+            NSLog("Bookself: 阅读计划 .bak 损坏：\(error.localizedDescription)")
+            return nil
         }
     }
 
-    /// 写阅读计划：写前再读一次服务器副本并合并（SMB 没有 CAS，尽量缩小与另一台设备的
-    /// 覆盖窗口）。日期是 ISO-8601 无小数秒字符串，不经过 Date 编码策略。
-    func saveReadingPlan(_ plan: ReadingPlanRecord) async throws {
-        var output = plan
-        if output.version <= 0 { output.version = 1 }
-        output.dailyGoalMinutes = ReadingPlanRecord.normalizedGoal(output.dailyGoalMinutes)
-        output.days = ReadingPlanRecord.sanitizedDays(output.days)
-        try await ensureContainer()
-        if let latest = try await loadReadingPlan() {
-            output = ReadingPlanRecord.merged(local: output, remote: latest)
+    /// 把无法解析的主文件留一份本机副本（Documents/CorruptSidecars），供人工找回；
+    /// 文件名用内容 SHA256 前 8 字节，避免每次同步都堆一份同样的坏文件。
+    /// 随后写路径会用 pending 重建服务器主文件，不再永久抛错。
+    private static func archiveCorruptReadingPlan(_ data: Data) {
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CorruptSidecars", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let digest = SHA256.hash(data: data).prefix(8)
+            .map { String(format: "%02x", $0) }.joined()
+        let url = directory.appendingPathComponent("reading-plan-\(digest).json")
+        try? data.write(to: url)
+        NSLog("Bookself: 阅读计划损坏文件已归档到 \(url.path)")
+    }
+
+    /// 计划写锁：SMB 没有 CAS，用「独占创建目录」作为跨设备互斥原语。
+    /// 放 `.bookself/` 下，Android / 旧客户端只认 `reading-plan.json`，不会读它。
+    var readingPlanLockPath: String {
+        Self.join(containerPath, "reading-plan.lock")
+    }
+
+    /// 锁目录里的持有者元数据：设备 ID + 进程 ID + 阶段心跳。
+    var readingPlanLockOwnerPath: String {
+        Self.join(readingPlanLockPath, "owner.json")
+    }
+
+    /// 一次写入要走的次数上限：第一次失败通常只是「另一台设备刚插了一笔」，
+    /// 重读重合并后第二次就能确认；留第三次覆盖极端交错。
+    static let readingPlanWriteAttempts = 3
+
+    /// 本机单调时钟观察到的锁指纹（指纹 = token + PID + 心跳 + 阶段）。
+    /// 陈旧判定只看这个时长，**不拿本机 `Date()` 和 NAS mtime 相减**。
+    private var lockObservation: (fingerprint: String, firstSeen: TimeInterval)?
+    /// 持有锁期间写 owner.json 的心跳序号（每次阶段切换 +1）。
+    private var lockHeartbeat = 0
+
+    /// 写阅读计划：拿跨设备写锁 → 重读服务器最新副本并合并（目标 LWW + 每天每设备 max）
+    /// → 写一份**可解码**的 `.bak` → temp+rename 主文件（rename 被拒才直接覆盖写）
+    /// → **回读主文件并重算 merge 确认**；确认失败就重读重合并，最多 3 次。
+    ///
+    /// 锁拿不到时**绝不无锁写**：等待超过 `ReadingPlanLockPolicy.waitSeconds` 就抛
+    /// `ReadingPlanLockTimeoutError`，调用方保留本机 pending，下一次同步再试。
+    ///
+    /// 返回服务器上确认过的最终内容：调用方必须用它写本机基线。否则「本机合并的那份」
+    /// 可能已落后于服务器（另一台设备刚写进来），下次同步又会把服务器当成无变化。
+    @discardableResult
+    func saveReadingPlan(_ plan: ReadingPlanRecord) async throws -> ReadingPlanRecord {
+        try await ReadingPlanWriteGate.shared.run(key: readingPlanPath) {
+            try await self.saveReadingPlanSerialized(plan)
         }
-        output.updatedAt = ReadingPlanStamp.format(Date())
-        if output.deviceName.isEmpty { output.deviceName = Self.deviceName }
+    }
+
+    /// 本进程闸门内的实际写流程：跨设备锁 → 合并 → `.bak` → 主文件 → 回读。
+    private func saveReadingPlanSerialized(
+        _ plan: ReadingPlanRecord
+    ) async throws -> ReadingPlanRecord {
+        try await ensureContainer()
+        let lease = try await acquireReadingPlanLock()
+        do {
+            let result = try await performReadingPlanWrite(plan, lease: lease)
+            await releaseReadingPlanLock(lease)
+            return result
+        } catch {
+            await releaseReadingPlanLock(lease)
+            throw error
+        }
+    }
+
+    private func performReadingPlanWrite(
+        _ plan: ReadingPlanRecord,
+        lease: ReadingPlanLockLease
+    ) async throws -> ReadingPlanRecord {
+        var intended = plan
+        for attempt in 0..<Self.readingPlanWriteAttempts {
+            // 写前重读服务器最新副本。两次同步之间另一台设备写入的秒数 / 目标修改
+            // 必须先并进来，否则这次覆盖会把对方那份直接抹掉（lost update）。
+            let snapshot = try await loadReadingPlanSnapshot()
+            let latest = snapshot.record
+            if snapshot.mainCorrupt {
+                NSLog(
+                    "Bookself: 阅读计划主文件损坏（第 %d/%d 次），用有效备份/本机内容重建",
+                    attempt + 1, Self.readingPlanWriteAttempts
+                )
+            }
+            let output = ReadingPlanWrite.merged(
+                intended: intended,
+                server: latest,
+                now: Date(),
+                deviceName: Self.deviceName
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(output)
+
+            // 关键顺序：先保证 `.bak` 是一份**能解码**的完整计划，再碰主文件。
+            // 首写 / 主文件坏且没有备份时 `.bak` = 本次要写的内容；这样任何时刻
+            // 服务器上都有一份可恢复的计划，不会出现「坏主文件 + 无备份 → 永久抛错」。
+            // 读自有效 `.bak`（主文件正在损坏/缺失）时**不覆盖这份唯一可恢复的副本**，
+            // 直接修主文件；等主文件恢复后再在后续轮次更新 `.bak`。
+            // 写 `.bak` 失败则整次写入失败（主文件原样保留，pending 留在本机）。
+            let backupDecision = ReadingPlanBackupPolicy.decide(
+                source: snapshot.source, latest: latest, output: output
+            )
+            if backupDecision.write, let backupRecord = backupDecision.record {
+                let backupData = try encoder.encode(backupRecord)
+                await heartbeatReadingPlanLock(lease, phase: "backup", attempt: attempt)
+                try await writeReadingPlanBackup(backupData)
+            } else {
+                NSLog("Bookself: 保留现有有效 .bak（主文件待重建），本次不回写备份")
+            }
+
+            await heartbeatReadingPlanLock(lease, phase: "main", attempt: attempt)
+            try await writeReadingPlanAtomically(data)
+
+            // 等服务器把临时文件 / 删除句柄释放完再回读；Samba 上立刻读偶尔会
+            // 读到写前内容，造成一次无谓重试。
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            await heartbeatReadingPlanLock(lease, phase: "readback", attempt: attempt)
+            let readBackSnapshot = try await loadReadingPlanSnapshot()
+
+            // 只接受主文件。读到 `.bak` 说明主文件仍是坏的 / 缺失的：哪怕 `.bak`
+            // 恰好等于本次内容也不能算写成功，否则 Android / 旧客户端会一直读到坏主文件。
+            if readBackSnapshot.source == .main,
+               let readBack = readBackSnapshot.record,
+               ReadingPlanWrite.converged(
+                   output, readBack: readBack, now: Date(), deviceName: Self.deviceName
+               ) {
+                // 锁内再做一次短延迟回读：缩小「本机回读之后、释放锁之前」被
+                // Android / 旧客户端锁外覆盖的窗口；两次都确认才返回。
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                await heartbeatReadingPlanLock(lease, phase: "recheck", attempt: attempt)
+                let recheckSnapshot = try await loadReadingPlanSnapshot()
+                if recheckSnapshot.source == .main,
+                   let confirmed = recheckSnapshot.record,
+                   ReadingPlanWrite.converged(
+                       output, readBack: confirmed, now: Date(), deviceName: Self.deviceName
+                   ) {
+                    return confirmed
+                }
+            }
+            NSLog(
+                "Bookself: 阅读计划回读未确认（第 %d/%d 次，source=%@）：另一台设备同时在改或主文件未落盘",
+                attempt + 1, Self.readingPlanWriteAttempts,
+                String(describing: readBackSnapshot.source)
+            )
+            // 保留本次合并结果（含对方刚写进来的秒数）再重试，不能退回原始的 plan。
+            intended = output
+            if attempt + 1 < Self.readingPlanWriteAttempts {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+            }
+        }
+        throw ReadingPlanWriteConflictError(attempts: Self.readingPlanWriteAttempts)
+    }
+
+    /// `.bak` 必须是完整可解码的一份：优先 temp+rename，rename 被拒才直接覆盖。
+    /// 写失败就重连再试；仍失败则让本次写入失败，主文件保持原样（不能出现
+    /// 「主文件已覆盖、备份却是半截」的顺序）。
+    private func writeReadingPlanBackup(_ data: Data) async throws {
+        let path = readingPlanPath + Self.backupSuffix
+        do {
+            try await client.writeReplacing(data, to: path)
+        } catch {
+            NSLog("Bookself: 阅读计划 .bak 写失败，重连后重试：\(error.localizedDescription)")
+            await client.disconnect()
+            try await client.writeReplacing(data, to: path)
+        }
+    }
+
+    /// 主文件写入：优先 temp+rename；Samba 拒绝 rename 覆盖时才直接覆盖写目标
+    /// （`writeReplacing` 不会先删目标，避免主文件消失窗口）。调用方已经写好 `.bak`。
+    private func writeReadingPlanAtomically(_ data: Data) async throws {
+        do {
+            try await client.writeReplacing(data, to: readingPlanPath)
+        } catch {
+            NSLog("Bookself: 阅读计划原子写失败，重连后重试：\(error.localizedDescription)")
+            await client.disconnect()
+            try await client.writeReplacing(data, to: readingPlanPath)
+        }
+    }
+
+    /// 拿写锁：独占创建目录 + 写 owner.json（PID + 心跳）。最多等 15 秒，指数退避。
+    /// 拿不到就抛错，**绝不在无锁状态写服务器**。
+    private func acquireReadingPlanLock() async throws -> ReadingPlanLockLease {
+        let token = UUID().uuidString
+        let deviceID = ReadingPlanLocal.deviceID()
+        let processID = ProcessInfo.processInfo.processIdentifier
+        let deadline = ProcessInfo.processInfo.systemUptime + ReadingPlanLockPolicy.waitSeconds
+        var backoff = ReadingPlanLockPolicy.initialBackoffSeconds
+
+        while true {
+            let created: Bool
+            do {
+                created = try await client.createDirectoryIfAbsent(readingPlanLockPath)
+            } catch {
+                NSLog("Bookself: 阅读计划锁目录创建失败，放弃本次写入：\(error.localizedDescription)")
+                throw error
+            }
+
+            if created {
+                let lease = ReadingPlanLockLease(
+                    token: token, deviceID: deviceID, processID: processID
+                )
+                do {
+                    lockHeartbeat = 0
+                    try await writeReadingPlanLockOwner(lease, phase: "acquired")
+                    ReadingPlanLockRegistry.activate(token)
+                    lockObservation = nil
+                    return lease
+                } catch {
+                    NSLog("Bookself: 阅读计划锁元数据写入失败，释放本次锁：\(error.localizedDescription)")
+                    await removeReadingPlanLockArtifacts()
+                    throw error
+                }
+            }
+
+            // 锁已存在：只有确认为陈旧锁才回收；否则继续等待 / 超时失败。
+            if await readingPlanLockIsStale(localDeviceID: deviceID, localProcessID: processID) {
+                NSLog("Bookself: 清理陈旧的阅读计划锁：\(readingPlanLockPath)")
+                await removeReadingPlanLockArtifacts()
+                lockObservation = nil
+                continue
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 {
+                throw ReadingPlanLockTimeoutError(waitedSeconds: ReadingPlanLockPolicy.waitSeconds)
+            }
+            let sleepSeconds = min(backoff, remaining)
+            try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
+            backoff = ReadingPlanLockPolicy.backoff(after: backoff)
+        }
+    }
+
+    private enum ReadingPlanLockOwnerRead {
+        case owner(ReadingPlanLockOwner)
+        case absent
+        case unreadable(fingerprint: String)
+        case failed
+    }
+
+    /// 读 owner.json 判断锁是否陈旧。整个判定不引用服务器 mtime：
+    ///  - 本进程活跃 token → 不陈旧；
+    ///  - 同设备同 PID 但 token 已放弃 → 陈旧（立即回收）；
+    ///  - 同设备其他 PID / 其他设备 / 无元数据 → 只有单调时钟持续观察同一指纹
+    ///    超过 120 / 300 秒才回收，设备时钟偏差不会误删活锁。
+    private func readingPlanLockIsStale(localDeviceID: String, localProcessID: Int32) async -> Bool {
+        let read: ReadingPlanLockOwnerRead
+        do {
+            let data = try await client.data(at: readingPlanLockOwnerPath)
+            if data.isEmpty {
+                read = .unreadable(fingerprint: "empty")
+            } else if let owner = try? JSONDecoder().decode(ReadingPlanLockOwner.self, from: data) {
+                read = .owner(owner)
+            } else {
+                read = .unreadable(fingerprint: "corrupt|\(data.count)")
+            }
+        } catch let error as SMBClientError {
+            if case .notFound = error {
+                read = .absent
+            } else {
+                // 读不到不等于锁已死：网络 / 权限抖动时绝不删别人的锁。
+                NSLog("Bookself: 读阅读计划锁元数据失败，按持有中处理：\(error.localizedDescription)")
+                read = .failed
+            }
+        } catch {
+            read = .failed
+        }
+
+        let owner: ReadingPlanLockOwner?
+        let fingerprint: String
+        switch read {
+        case .owner(let value):
+            owner = value
+            fingerprint = value.fingerprint
+        case .absent:
+            owner = nil
+            fingerprint = "absent"
+        case .unreadable(let value):
+            owner = nil
+            fingerprint = value
+        case .failed:
+            return false
+        }
+        let observed = observedLockSeconds(fingerprint: fingerprint)
+        return ReadingPlanLockPolicy.isStale(
+            owner: owner,
+            localDeviceID: localDeviceID,
+            localProcessID: localProcessID,
+            activeTokens: ReadingPlanLockRegistry.snapshot(),
+            observedSeconds: observed
+        )
+    }
+
+    /// 单调时钟（`systemUptime`）观察时长：同一指纹持续不变多久。
+    /// 用系统运行时间而不是 `Date()`，用户改时钟 / 设备与 NAS 有时钟偏差都不影响。
+    private func observedLockSeconds(fingerprint: String) -> TimeInterval {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let current = lockObservation, current.fingerprint == fingerprint {
+            return max(0, now - current.firstSeen)
+        }
+        lockObservation = (fingerprint, now)
+        return 0
+    }
+
+    /// 写持有者元数据：token + 设备 ID + PID + 递增心跳 + 当前阶段。
+    private func writeReadingPlanLockOwner(
+        _ lease: ReadingPlanLockLease,
+        phase: String
+    ) async throws {
+        lockHeartbeat += 1
+        let owner = ReadingPlanLockOwner(
+            token: lease.token,
+            deviceID: lease.deviceID,
+            processID: lease.processID,
+            heartbeat: lockHeartbeat,
+            phase: phase,
+            startedAt: ReadingPlanStamp.format(Date())
+        )
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(output)
-        try await client.writeAtomically(data, to: readingPlanPath)
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        try await client.write(encoder.encode(owner), to: readingPlanLockOwnerPath)
+    }
+
+    /// 阶段心跳：失败只记日志，不阻断本次写入。锁目录仍持有；其他设备要连续
+    /// 观察同一指纹 300 秒才会回收，远大于写周期 + 60s SMB 传输超时。
+    private func heartbeatReadingPlanLock(
+        _ lease: ReadingPlanLockLease,
+        phase: String,
+        attempt: Int
+    ) async {
+        do {
+            try await writeReadingPlanLockOwner(lease, phase: "\(phase)#\(attempt + 1)")
+        } catch {
+            NSLog("Bookself: 阅读计划锁心跳写入失败（%@）：\(error.localizedDescription)", phase)
+        }
+    }
+
+    /// 删除锁目录及 owner.json；`removeDirectory` 是非递归的，必须先删文件。
+    private func removeReadingPlanLockArtifacts() async {
+        for attempt in 0..<3 {
+            try? await client.removeFile(readingPlanLockOwnerPath)
+            do {
+                try await client.removeDirectory(readingPlanLockPath)
+                return
+            } catch {
+                // Samba 可能「报错但已删掉」：先确认目录是否还在，避免重试时
+                // 删掉另一台设备刚接手的新锁。
+                if (try? await client.exists(readingPlanLockPath)) == false { return }
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                } else {
+                    NSLog("Bookself: 阅读计划锁目录删除失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func releaseReadingPlanLock(_ lease: ReadingPlanLockLease) async {
+        // 先删锁、最后才撤销活跃标记。反过来的话，另一个并发调用会在删除的
+        // await 窗口里看到 token 已不活跃，把锁判成陈旧、删掉并重建，随后本调用
+        // 又把新持有者的锁目录删掉 —— 对方就会在没有锁的情况下写计划。
+        defer { ReadingPlanLockRegistry.deactivate(lease.token) }
+        // 只有确认锁里仍是本次 token 才删，避免误删刚被另一台设备接手的锁。
+        if let data = try? await client.data(at: readingPlanLockOwnerPath),
+           let owner = try? JSONDecoder().decode(ReadingPlanLockOwner.self, from: data),
+           owner.token != lease.token {
+            NSLog("Bookself: 阅读计划锁 token 已变化，放弃释放（持有者已接手）")
+            return
+        }
+        await removeReadingPlanLockArtifacts()
     }
 
     // MARK: - Legacy reading-time snapshots (read-compat)
@@ -1023,13 +1729,18 @@ enum ReadingPlanLocal {
 
     /// 把同步结果写回本机：目标变化时更新 `ReadingPlan.shared`（UI 立即刷新），
     /// peers 快照按服务器身份覆盖（与旧阅读时长同步共用同一个键，不会双份相加）。
+    ///
+    /// `goalOverride`：同步窗口里用户改过目标时传入用户当前值——合并结果的目标作废，
+    /// 绝不把用户刚设的目标回退成同步前读到的旧值。
     @MainActor
     static func apply(
         _ plan: ReadingPlanRecord,
         settings: ServerSettings,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        goalOverride: Int? = nil
     ) {
-        let goal = ReadingPlanRecord.normalizedGoal(plan.dailyGoalMinutes)
+        let goal = goalOverride.map(ReadingPlanRecord.normalizedGoal)
+            ?? ReadingPlanRecord.normalizedGoal(plan.dailyGoalMinutes)
         if ReadingPlan.shared.dailyGoalMinutes != goal {
             ReadingPlan.shared.dailyGoalMinutes = goal
         } else if defaults.object(forKey: goalKey) == nil {

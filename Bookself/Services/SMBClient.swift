@@ -495,6 +495,37 @@ actor SMBClient {
         }
     }
 
+    /// 替换文件：优先 temp + rename（服务端一次替换，其他客户端不会读到半文件）；
+    /// rename 被服务器拒绝（Samba 不允许覆盖已存在文件）时保留目标、直接覆盖写。
+    ///
+    /// 直接覆盖写仍可能在断线时留下半文件，所以调用方必须保证写前有一份完整可解码的
+    /// `.bak`，并在写后回读确认。这里**不先删目标**：删除窗口会让 Android / 旧客户端
+    /// 短暂看到「计划不存在」，比半文件更糟。
+    func writeReplacing(_ data: Data, to path: String) async throws {
+        let target = Self.normalizedPath(path)
+        let temp = target + ".tmp-" + String(UUID().uuidString.prefix(8))
+        do {
+            try await write(data, to: temp)
+        } catch {
+            try? await removeFile(temp)
+            throw error
+        }
+        do {
+            try await moveWithRetry(temp, to: target, attempts: 2)
+            return
+        } catch let renameError {
+            NSLog("Bookself: rename 覆盖被拒绝，改为直接覆盖写 \(target)：\(renameError.localizedDescription)")
+            do {
+                try await write(data, to: target)
+                try? await removeFile(temp)
+                return
+            } catch {
+                try? await removeFile(temp)
+                throw error
+            }
+        }
+    }
+
     /// 原子写：先写同目录临时文件，再 rename 到目标路径。
     ///
     /// AMSMB2 的 `append`/`write` 会先截断目标再写，中途断线（NAS 休眠、Wi-Fi 抖动、
@@ -507,7 +538,12 @@ actor SMBClient {
     ///
     /// 旧内容读失败（超时/断线）时不写：服务器上有没有旧记录无法确认，
     /// 此时继续写会在 rename 失败后删掉主记录且没有 `.bak`，是最坏的静默丢数据。
-    func writeAtomically(_ data: Data, to path: String, keepPrevious: Bool = true) async throws {
+    func writeAtomically(
+        _ data: Data,
+        to path: String,
+        keepPrevious: Bool = true,
+        directFallback: Bool = false
+    ) async throws {
         let target = Self.normalizedPath(path)
         let temp = target + ".tmp-" + String(UUID().uuidString.prefix(8))
         var prior: AtomicWritePolicy.Prior
@@ -537,9 +573,7 @@ actor SMBClient {
             throw error
         }
         do {
-            try await withManager { manager in
-                try await manager.moveItem(atPath: temp, toPath: target)
-            }
+            try await moveWithRetry(temp, to: target)
             return
         } catch let renameError {
             // 部分服务器（Samba / Windows）的 rename 不允许覆盖已存在文件：
@@ -554,31 +588,91 @@ actor SMBClient {
                 break
             }
 
+            // Samba 上 delete / 句柄释放不是瞬时的：紧接着 rename 常撞
+            // STATUS_OBJECT_NAME_COLLISION（实测 reading-plan.json 被删后主文件消失）。
+            // 删旧后先等一拍再改，失败再补几拍。
+            try? await Task.sleep(nanoseconds: 150_000_000)
             do {
                 try await removeFile(target)
             } catch {
                 // 删旧报错时服务器可能已经删掉了目标；确认过旧内容就写回。
+                if directFallback {
+                    do {
+                        try await write(data, to: target)
+                        try? await removeFile(temp)
+                        return
+                    } catch {}
+                }
                 if case .restore(let previous) = AtomicWritePolicy.recovery(after: .deleteTarget, prior: prior) {
-                    try? await write(previous, to: target)
+                    await restoreFile(previous, to: target)
                 }
                 try? await removeFile(temp)
                 throw renameError
             }
 
+            try? await Task.sleep(nanoseconds: 150_000_000)
             do {
-                try await withManager { manager in
-                    try await manager.moveItem(atPath: temp, toPath: target)
-                }
+                try await moveWithRetry(temp, to: target)
             } catch {
+                // 这台 Samba 对「rename 覆盖已存在文件」始终回 OBJECT_NAME_COLLISION，
+                // 删旧也会撞上删除窗口：计划文件这类小文件允许直接覆盖写（.bak 已在
+                // 上面写好，主文件即使被写坏也能从 .bak 恢复），否则会永久同步失败。
+                if directFallback {
+                    do {
+                        try await write(data, to: target)
+                        try? await removeFile(temp)
+                        return
+                    } catch {}
+                }
                 // 旧内容已被删掉又改名失败：必须写回，否则记录直接从服务器上消失。
                 // 直接覆盖写而不再走 temp+rename：rename 已被服务器拒绝，重试同一招只会再失败一次。
                 if case .restore(let previous) = AtomicWritePolicy.recovery(after: .retryMove, prior: prior) {
-                    try? await write(previous, to: target)
+                    await restoreFile(previous, to: target)
                 }
                 try? await removeFile(temp)
                 throw renameError
             }
         }
+    }
+
+    /// rename 重试：Samba 会在另一客户端刚删/改同名文件时短暂返回
+    /// `STATUS_OBJECT_NAME_COLLISION`，隔 200ms 重试即可成功，无需进入
+    /// 「删旧」破坏路径。只有明确是目标已存在（覆盖不允许）才继续走 fallback。
+    private func moveWithRetry(_ source: String, to target: String, attempts: Int = 3) async throws {
+        var lastError: (any Error)?
+        for attempt in 0..<attempts {
+            do {
+                try await withManager { manager in
+                    try await manager.moveItem(atPath: source, toPath: target)
+                }
+                return
+            } catch {
+                lastError = error
+                if attempt < attempts - 1 {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
+            }
+        }
+        throw lastError ?? SMBClientError.ioFailed("重命名 \(source) → \(target) 失败")
+    }
+
+    /// 写回旧内容：Samba 删除后目标名会短暂不可用，直接写也可能失败一次；
+    /// 连续重试，最后再尝试用同目录 `.bak` 兜底，绝不让主文件永久消失。
+    private func restoreFile(_ previous: Data, to target: String) async {
+        for attempt in 0..<3 {
+            do {
+                try await write(previous, to: target)
+                return
+            } catch {
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
+            }
+        }
+        if let backup = try? await data(at: target + ".bak"), !backup.isEmpty {
+            try? await write(backup, to: target)
+        }
+        NSLog("Bookself: 原子写回滚未能恢复 \(target)（旧内容仍在 \(target).bak）")
     }
 
     /// Creates the folder and any missing parents, ignoring ones that exist.
@@ -622,6 +716,44 @@ actor SMBClient {
                 if Self.isExisting(error) { continue }
                 throw Self.mapFile(error, path: candidate)
             }
+        }
+    }
+
+    /// 原子「独占创建目录」：已存在返回 `false`，**不像 `createDirectory` 那样当作成功**。
+    ///
+    /// SMB 的目录创建（CREATE + FILE_CREATE disposition）由服务器保证「存在即失败」，
+    /// 是这台没有 CAS 的 Samba 上唯一可靠的跨设备互斥原语：`reading-plan.lock` 用它
+    /// 把「读最新 → 合并 → 覆盖写 → 回读」串行化。
+    func createDirectoryIfAbsent(_ path: String) async throws -> Bool {
+        let target = Self.normalizedPath(path)
+        guard target != "/" else { return false }
+        do {
+            try await withManager { manager in
+                try await manager.createDirectory(atPath: target)
+            }
+            return true
+        } catch let error as SMBClientError {
+            throw error
+        } catch {
+            if Self.isAlreadyExists(error) { return false }
+            throw Self.mapFile(error, path: target)
+        }
+    }
+
+    /// 删除空目录（锁目录用；`recursive: false` 保证不会误删有内容的目录）。
+    func removeDirectory(_ path: String) async throws {
+        let target = Self.normalizedPath(path)
+        guard target != "/" else {
+            throw SMBClientError.ioFailed("不能删除共享根目录")
+        }
+        do {
+            try await withManager { manager in
+                try await manager.removeDirectory(atPath: target, recursive: false)
+            }
+        } catch let error as SMBClientError {
+            throw error
+        } catch {
+            throw Self.mapFile(error, path: target)
         }
     }
 
@@ -764,6 +896,15 @@ actor SMBClient {
 
     private static func isExisting(_ error: any Error) -> Bool {
         posixCode(error) == .EEXIST
+    }
+
+    /// 「已存在」的两种上报方式：POSIX EEXIST（Samba 常见），以及 Foundation 的
+    /// `NSFileWriteFileExistsError`（516）。锁目录判定必须两种都覆盖，否则另一台设备
+    /// 已持锁时会被当成创建成功，等于没有锁。
+    private static func isAlreadyExists(_ error: any Error) -> Bool {
+        if isExisting(error) { return true }
+        let ns = error as NSError
+        return ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.Code.fileWriteFileExists.rawValue
     }
 
     private static func looksDisconnected(_ error: any Error) -> Bool {

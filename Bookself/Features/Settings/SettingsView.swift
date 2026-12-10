@@ -24,6 +24,8 @@ private enum AppAppearance: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @ObservedObject private var store = ServerSettingsStore.shared
     @ObservedObject private var readingPlan = ReadingPlan.shared
+    /// 全量同步状态：设置页两个入口（立即同步 / 从服务器刷新书库）共用它。
+    @ObservedObject private var sync = ReaderSyncCoordinator.shared
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// 整个 App 界面的外观，和阅读页的 `bookself.reader.appearance` 是两个独立的 key。
@@ -41,6 +43,8 @@ struct SettingsView: View {
     /// 不再写到上面「家庭服务器」节的 statusText 里（按钮在下面按，提示却在上面）。
     @State private var folderMessage: String?
     @State private var folderMessageIsError = false
+    /// 目标 Stepper 的同步防抖任务：连续点只发最后一次。
+    @State private var planSyncDebounce: Task<Void, Never>?
 
     var body: some View {
         NavigationStack(path: $folderNavigation) {
@@ -49,6 +53,7 @@ struct SettingsView: View {
                 iconSection
                 serverSection
                 folderSection
+                syncSection
                 readingPlanSection
                 readerFontSection
                 cacheSection
@@ -219,10 +224,10 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             } else {
                 Button {
-                    Task { await library.refreshRemoteLibrary() }
+                    runFullSync()
                 } label: {
                     HStack(spacing: 8) {
-                        if library.remoteState == .loading {
+                        if sync.isFullSyncRunning || library.remoteState == .loading {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(systemName: "arrow.triangle.2.circlepath")
@@ -232,7 +237,7 @@ struct SettingsView: View {
                         Spacer()
                     }
                 }
-                .disabled(library.remoteState == .loading)
+                .disabled(sync.isFullSyncRunning || library.remoteState == .loading)
 
                 Text(remoteStatusText)
                     .font(.footnote)
@@ -241,7 +246,7 @@ struct SettingsView: View {
         } header: {
             Text("图书文件夹")
         } footer: {
-            Text("阅读进度、书签、笔记和重点标注会保存在该文件夹的 \(SidecarStore.containerName) 目录里，其他设备连同一个文件夹即可读写。")
+            Text("阅读进度、书签、笔记和重点标注会保存在该文件夹的 \(SidecarStore.containerName) 目录里，其他设备连同一个文件夹即可读写。这个按钮和下方「立即同步」走同一条全量链路：刷新书库列表后还会同步阅读记录、阅读计划、首页记录与收藏夹。")
         }
     }
 
@@ -257,6 +262,58 @@ struct SettingsView: View {
     private var remoteStatusIsError: Bool {
         if case .failed = library.remoteState { return true }
         return false
+    }
+
+    // MARK: Sync
+
+    /// 「立即同步」：书库列表 + 阅读记录 + 阅读计划 + home.json + 收藏夹一次跑完。
+    /// 与「从服务器刷新书库」共用 `ReaderSyncCoordinator.fullSync`，不会出现
+    /// 「刷新只换列表、记录和计划没动」的分叉。
+    private var syncSection: some View {
+        Section {
+            Button {
+                runFullSync()
+            } label: {
+                HStack(spacing: 8) {
+                    if sync.isFullSyncRunning {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath.circle")
+                            .foregroundStyle(BooksTheme.accent)
+                    }
+                    Text(sync.isFullSyncRunning ? "正在同步…" : "立即同步")
+                        .font(.body.weight(.medium))
+                    Spacer()
+                }
+            }
+            .disabled(!store.settings.isConfigured || sync.isFullSyncRunning)
+
+            HStack {
+                Text("上次同步")
+                Spacer()
+                Text(lastSyncTimeText)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            if !sync.lastFullSyncSummary.isEmpty {
+                Text(sync.lastFullSyncSummary)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text("同步")
+        } footer: {
+            Text("立即同步会刷新服务器书库，并把阅读记录（进度 / 标注 / 书签）、阅读计划、首页记录与收藏夹一起推送和拉取。App 在前台时每约 3 分钟自动检查一次服务器：本机有未同步改动会先上传再拉取，失败只落本机待重试并显示图标，不会打断阅读。")
+        }
+    }
+
+    private var lastSyncTimeText: String {
+        guard let date = sync.lastFullSyncAt else { return "还没有同步过" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter.string(from: date)
     }
 
     // MARK: Reading plan
@@ -275,6 +332,12 @@ struct SettingsView: View {
                 }
             }
             .accessibilityValue("\(readingPlan.dailyGoalMinutes) 分钟")
+            // 目标改完 0.8 秒后自动并进服务器 `reading-plan.json`（goalUpdatedAt
+            // 用这一刻的 LWW 时间戳）。连续点 Stepper 只发最后一次，失败落
+            // plan/pending，前台自动同步会重试。
+            .onChange(of: readingPlan.dailyGoalMinutes) { _, _ in
+                schedulePlanSyncAfterGoalEdit()
+            }
 
             HStack {
                 Text("今日已读")
@@ -284,29 +347,29 @@ struct SettingsView: View {
                     .monospacedDigit()
                     .multilineTextAlignment(.trailing)
             }
-            Button(isSyncingReadingTime ? "正在同步阅读时长…" : "同步阅读时长") {
+            Button(isSyncingReadingTime ? "正在同步阅读计划…" : "立即同步阅读计划") {
                 let settings = store.settings
-                let password = store.password
                 isSyncingReadingTime = true
                 readingTimeStatus = nil
                 Task {
                     defer { isSyncingReadingTime = false }
-                    do {
-                        try await readingPlan.syncReadingTime(settings: settings, password: password)
-                        if store.settings == settings { readingTimeStatus = "阅读时长已同步" }
-                    } catch {
-                        if store.settings == settings { readingTimeStatus = "同步失败：\(error.localizedDescription)" }
-                    }
+                    let result = await ReaderSyncCoordinator.shared.syncReadingPlanNow(force: true)
+                    guard store.settings == settings else { return }
+                    readingTimeStatus = result.success
+                        ? "阅读计划已同步（\(readingPlan.dailyGoalMinutes) 分钟）"
+                        : result.message
                 }
             }
             .disabled(!store.settings.isConfigured || isSyncingReadingTime)
             if let readingTimeStatus {
-                Text(readingTimeStatus).font(.footnote).foregroundStyle(.secondary)
+                Text(readingTimeStatus)
+                    .font(.footnote)
+                    .foregroundStyle(readingTimeStatus.hasPrefix("阅读计划已") ? Color.secondary : Color.red)
             }
         } header: {
             Text("阅读计划")
         } footer: {
-            Text("这是每日阅读目标。首页右上角的圆环显示「今日已读分钟 / 每日目标」的完成进度，跨天自动从零开始。")
+            Text("每日目标与按天阅读时长保存在服务器 `.bookself/reading-plan.json`：目标按修改时间取最新，每天每台设备取最大值。退出阅读或 App 进后台会立即上传本次时长；失败保存在本机，下一轮自动同步重试。")
         }
     }
 
@@ -404,6 +467,40 @@ struct SettingsView: View {
     }
 
     // MARK: Actions
+
+    /// 设置页两个同步入口（立即同步 / 从服务器刷新书库）共用这一条链路。
+    private func runFullSync() {
+        guard store.settings.isConfigured else {
+            folderMessage = "请先配置服务器"
+            folderMessageIsError = true
+            return
+        }
+        Task {
+            let report = await ReaderSyncCoordinator.shared.fullSync(library: library)
+            if report.isBusy {
+                folderMessage = "正在同步，请稍候"
+                folderMessageIsError = false
+            } else if report.succeeded {
+                folderMessage = "全量同步完成：\(report.summary)"
+                folderMessageIsError = false
+            } else {
+                // 只有全部步骤成功才是「完成」：计划 / 首页 / 记录 / 收藏夹
+                // 任一失败都逐条报出来，不能拿 `libraryError` 一条挡掉全部。
+                folderMessage = "全量同步未完成：\(report.failureSummary)"
+                folderMessageIsError = true
+            }
+        }
+    }
+
+    /// 目标任务防抖：用户在 Stepper 上连续点时只上传最终值。
+    private func schedulePlanSyncAfterGoalEdit() {
+        planSyncDebounce?.cancel()
+        guard store.settings.isConfigured else { return }
+        planSyncDebounce = Task {
+            do { try await Task.sleep(nanoseconds: 800_000_000) } catch { return }
+            _ = await ReaderSyncCoordinator.shared.syncReadingPlanNow(force: true)
+        }
+    }
 
     private func selectFolder(_ picked: String) {
         store.settings.folderPath = picked

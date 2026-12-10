@@ -176,10 +176,7 @@ struct ReaderCustomThemeView: View {
         }
         .padding(20)
         .frame(maxWidth: 1000, maxHeight: cardMaxHeight)
-        .background(
-            .regularMaterial,
-            in: RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
-        )
+        .modifier(OfficialGlassPanel(cornerRadius: cardCorner))
         .onAppear {
             normalizeStoredValues()
             refreshInstalledFonts()

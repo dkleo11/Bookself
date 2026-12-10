@@ -248,6 +248,11 @@ struct LibraryView: View {
                     sync.configurationChanged()
                     reloadCollections(clear: true)
                 }
+                // 设置页「立即同步」/「从服务器刷新书库」跑完整链路后，收藏夹文件
+                // 可能已经在服务器上换成最新版本；书库页还活着就重读一次。
+                .onReceive(NotificationCenter.default.publisher(for: LibrarySyncChange.notification)) { _ in
+                    reloadCollections()
+                }
             }
             .scrollIndicators(.hidden)
             // iOS 26 的悬浮 tab 条浮在内容之上；contentMargins 在当前布局里没有
@@ -716,7 +721,7 @@ private struct LibraryGridCell: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             NavigationLink(value: book) {
-                BookCover(book: book)
+                BookCover(book: book, maxPixel: 384)
                     .aspectRatio(1 / BooksTheme.Metric.coverAspect, contentMode: .fit)
                     .contentShape(Rectangle())
             }
@@ -805,7 +810,7 @@ private struct LibraryListRow: View {
         HStack(spacing: 12) {
             NavigationLink(value: book) {
                 HStack(spacing: 14) {
-                    BookCover(book: book)
+                    BookCover(book: book, maxPixel: 192)
                         .frame(width: 52, height: 78)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(book.title)

@@ -60,24 +60,211 @@ enum BooksTheme {
     }
 }
 
-/// 缓存 `Documents/Covers` 里的真实封面。命中文件才进内存，最多留 64 张。
+/// 缓存 `Documents/Covers` 里的真实封面缩略图。
+///
+/// 旧实现每次 `body` 都对每个可见封面做一次 `fileExists`，并在主线程
+/// `UIImage(contentsOfFile:)` 读整张 1400px JPEG（一张 10–30ms），且缓存满 64 张
+/// 就整体清空，滚动时反复读盘 + 反复解码 —— 首页进入/滚动的最大卡顿来源之一。
+///
+/// 现在：按「显示所需像素」在后台用 ImageIO 直接解码成缩略图（不在主线程解整张），
+/// 命中与否只查内存字典；缓存按 64MB 上限做 LRU 淘汰，不再整批清空。
 @MainActor
-final class CoverImageCache {
+final class CoverImageCache: ObservableObject {
     static let shared = CoverImageCache()
 
-    private var images: [String: UIImage] = [:]
-
-    func image(for coverName: String?) -> UIImage? {
-        guard let coverName, !coverName.isEmpty, CoverStore.coverFileExists(coverName) else { return nil }
-        if let cached = images[coverName] { return cached }
-        guard let image = UIImage(contentsOfFile: CoverStore.fileURL(forCoverNamed: coverName).path) else { return nil }
-        if images.count >= 64 { images.removeAll() }
-        images[coverName] = image
-        return image
+    private struct Key: Hashable {
+        let name: String
+        let maxPixel: Int
     }
 
+    private struct Entry {
+        let image: UIImage
+        let cost: Int
+    }
+
+    /// 64MB 上限：384px 货架缩略图约 0.6MB，1400px 详情图约 11MB。
+    private let costLimit = 64 * 1024 * 1024
+    private var images: [Key: Entry] = [:]
+    private var order: [Key] = []
+    /// 每个封面名的「代数」：`invalidate` 递增。后台解码回来时代数已变，说明
+    /// 文件在解码期间被重写/删除，这份结果必须丢弃——否则旧图会盖掉新封面，
+    /// 而 `BookCover.task(id:)` 的 id 没变也不会再解一次，封面会长期停在旧图。
+    private var generations: [String: Int] = [:]
+    /// 封面文件是否存在（首次 stat 后记住，避免每次 body 都读盘）。
+    private var knownExistence: [String: Bool] = [:]
+    private var totalCost = 0
+    /// 新缩略图落位时自增，`BookCover` 观察它重绘（只影响可见的十来个 tile）。
+    @Published private(set) var revision = 0
+    /// 只在「封面文件被重写 / 缓存被清空」时自增；`BookCover.task(id:)` 带上它，
+    /// 失效后可见 tile 会重新发起一次解码，而不是永远停在占位图。
+    @Published private(set) var invalidationRevision = 0
+
+    #if DEBUG
+    /// 测试用：让后台解码延迟返回，才能稳定复现「解码期间 invalidate / 取消」。
+    nonisolated(unsafe) static var testDecodeDelay: TimeInterval = 0
+    #endif
+
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.removeAllImages()
+            }
+        }
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    /// 同步查询（只查内存）：命中返回缩略图，未命中返回 nil，由 `prefetch` 后台加载。
+    func thumbnail(for coverName: String?, maxPixel: Int) -> UIImage? {
+        guard let key = key(for: coverName, maxPixel: maxPixel),
+              let entry = images[key] else { return nil }
+        touch(key)
+        return entry.image
+    }
+
+    /// 封面文件是否存在。首次 stat 后缓存结果；封面被删/重建时由 `invalidate` 清掉。
+    func hasCoverFile(_ coverName: String?) -> Bool {
+        guard let name = normalizedName(coverName) else { return false }
+        if let known = knownExistence[name] { return known }
+        let exists = CoverStore.coverFileExists(name)
+        knownExistence[name] = exists
+        return exists
+    }
+
+    /// 与 `CoverStore.existingCoverName(for:)` 等价，但不重复读盘。
+    func existingCoverName(_ coverName: String?) -> String? {
+        guard let name = normalizedName(coverName), hasCoverFile(name) else { return nil }
+        return name
+    }
+
+    /// 后台解码并放入缓存。由 `BookCover.task(id:)` 在 tile 出现时调用。
+    ///
+    /// 可取消：`.task` 在 tile 滚出视口 / id 变化时会被 SwiftUI 取消，取消会转给
+    /// 后台解码任务；已取消或「解码期间封面被重写」的结果都不进缓存。
+    func prefetch(coverName: String?, maxPixel: Int) async {
+        guard let key = key(for: coverName, maxPixel: maxPixel) else { return }
+        guard images[key] == nil, hasCoverFile(key.name) else { return }
+
+        let generation = generationFor(key.name)
+        let url = CoverStore.fileURL(forCoverNamed: key.name)
+        let pixels = key.maxPixel
+        let decode = Task.detached(priority: .userInitiated) {
+            Self.downsample(at: url, maxPixel: pixels)
+        }
+        let image = await withTaskCancellationHandler {
+            await decode.value
+        } onCancel: {
+            decode.cancel()
+        }
+
+        // 取消：tile 已经不在屏幕上，解码结果没有人要，不进缓存（也不改存在性判断）。
+        guard !Task.isCancelled else { return }
+        // 解码期间 `invalidate` 过了（封面文件被重写/删除）：这份是旧图，丢弃。
+        guard generationFor(key.name) == generation else { return }
+
+        guard let image else {
+            // 文件在但解码失败：当作没有封面，避免每次 body 反复尝试。
+            knownExistence[key.name] = false
+            return
+        }
+        store(image, for: key)
+    }
+
+    /// 封面文件被重写 / 删除后调用：清掉内存图与存在性判断，并推进代数与
+    /// `invalidationRevision`——在途解码据此丢弃结果，可见 tile 重新解码。
     func invalidate(_ coverName: String) {
-        images[coverName] = nil
+        guard let name = normalizedName(coverName) else { return }
+        knownExistence[name] = nil
+        generations[name, default: 0] += 1
+        let keys = images.keys.filter { $0.name == name }
+        for key in keys { removeEntry(key) }
+        invalidationRevision &+= 1
+        revision &+= 1
+    }
+
+    private func generationFor(_ name: String) -> Int {
+        generations[name] ?? 0
+    }
+
+    private func key(for coverName: String?, maxPixel: Int) -> Key? {
+        guard let name = normalizedName(coverName) else { return nil }
+        return Key(name: name, maxPixel: max(maxPixel, 32))
+    }
+
+    private func normalizedName(_ coverName: String?) -> String? {
+        guard let coverName else { return nil }
+        let trimmed = coverName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func store(_ image: UIImage, for key: Key) {
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        if images[key] == nil { order.append(key) }
+        totalCost -= images[key]?.cost ?? 0
+        images[key] = Entry(image: image, cost: cost)
+        totalCost += cost
+        trim()
+        revision &+= 1
+    }
+
+    private func touch(_ key: Key) {
+        guard let index = order.firstIndex(of: key) else { return }
+        order.remove(at: index)
+        order.append(key)
+    }
+
+    private func removeEntry(_ key: Key) {
+        guard let entry = images.removeValue(forKey: key) else { return }
+        totalCost -= entry.cost
+        order.removeAll { $0 == key }
+    }
+
+    private func trim() {
+        while totalCost > costLimit, order.count > 1 {
+            removeEntry(order[0])
+        }
+    }
+
+    private func removeAllImages() {
+        images.removeAll()
+        order.removeAll()
+        totalCost = 0
+        revision &+= 1
+        // 缓存被整批清空（内存警告）：可见 tile 必须重新解码，否则会一直停在占位图。
+        invalidationRevision &+= 1
+    }
+
+    /// 用 ImageIO 直接生成缩略图：解码发生在调用线程（后台），主线程不碰整张图。
+    private nonisolated static func downsample(at url: URL, maxPixel: Int) -> UIImage? {
+        #if DEBUG
+        // 测试钩子：模拟一张需要较长时间解码的大图。
+        if Self.testDecodeDelay > 0 {
+            Thread.sleep(forTimeInterval: Self.testDecodeDelay)
+            if Task.isCancelled { return nil }
+        }
+        #endif
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
     }
 }
 
@@ -85,28 +272,44 @@ final class CoverImageCache {
 /// 没下载/没提取封面的 PDF 在渐变封面上叠「PDF」占位标识，一眼能看出这是 PDF 且未下载。
 struct BookCover: View {
     let book: Book
+    /// 需要的最大像素边长：首页货架 384（112pt@3x = 336，仍有余量），详情页默认 1400
+    /// 与封面文件体积一致，不降低大图清晰度。
+    var maxPixel: Int = 1400
+    @ObservedObject private var cache = CoverImageCache.shared
 
     var body: some View {
-        if let image = CoverImageCache.shared.image(for: book.coverName) {
-            Color.clear
-                .overlay(
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
+        Group {
+            if let image = cache.thumbnail(for: book.coverName, maxPixel: maxPixel) {
+                Color.clear
+                    .overlay(
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    )
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: BooksTheme.Metric.coverCornerRadius, style: .continuous))
+                    .shadow(color: .black.opacity(0.18), radius: 8, x: 0, y: 4)
+            } else {
+                // coverName 还在但封面文件被清掉时等同于没有封面：PDF 也应显示占位。
+                GeneratedCover(
+                    title: book.title,
+                    author: book.author,
+                    format: book.format,
+                    coverName: cache.existingCoverName(book.coverName)
                 )
-                .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: BooksTheme.Metric.coverCornerRadius, style: .continuous))
-                .shadow(color: .black.opacity(0.18), radius: 8, x: 0, y: 4)
-        } else {
-            // coverName 还在但封面文件被清掉时等同于没有封面：PDF 也应显示占位。
-            GeneratedCover(
-                title: book.title,
-                author: book.author,
-                format: book.format,
-                coverName: CoverStore.existingCoverName(for: book)
-            )
+            }
+        }
+        .task(id: CoverTaskID(name: book.coverName, maxPixel: maxPixel, invalidation: cache.invalidationRevision)) {
+            await cache.prefetch(coverName: book.coverName, maxPixel: maxPixel)
         }
     }
+}
+
+private struct CoverTaskID: Hashable {
+    let name: String?
+    let maxPixel: Int
+    /// 封面文件被重写 / 缓存被清空后自增：让 `.task` 重新发起一次解码。
+    let invalidation: Int
 }
 
 // MARK: - Cover placeholder
