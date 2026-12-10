@@ -9,6 +9,17 @@
   "featuredApps": [
     "com.leo.bookself"
   ],
+  "news": [
+    {
+      "title": "Bookself 1.1.0",
+      "identifier": "bookself-1-1-release",
+      "caption": "Apple Pencil 直接在正文划线即可高亮，阅读记录退出即上传、前台每 3 分钟自动同步。",
+      "date": "2026-12-10",
+      "notify": true,
+      "appID": "com.leo.bookself",
+      "url": "https://github.com/dkleo11/Bookself/releases/tag/v1.1.0"
+    }
+  ],
   "apps": [
     {
       "name": "Bookself",
@@ -26,6 +37,15 @@
         }
       },
       "versions": [
+        {
+          "version": "1.1.0",
+          "buildVersion": "4",
+          "date": "2026-12-10",
+          "downloadURL": "https://github.com/dkleo11/Bookself/releases/download/v1.1.0/Bookself-1.1.0.ipa",
+          "size": 17851817,
+          "localizedDescription": "Apple Pencil 划线高亮：直接在正文上划线即生成高亮，画圈/打勾/越界不误判；阅读记录同步重构：退出阅读页或切后台立即上传进度与时长，前台每 3 分钟自动拉取，设置里新增「立即同步」与上次同步结果；目录改为等宽独立分段控件，选中段实心胶囊；章标题按链接样式显示为蓝色；去掉图片下方多余的图片号；跳转后的返回钮移到阅读页左下角，改字号或旋转后仍落回同一段文字；首页启动与滚动卡顿修复（分区只算一次、封面后台解码缓存）。",
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.0.2",
           "buildVersion": "3",
@@ -53,7 +73,53 @@
           "localizedDescription": "Bookself 1.0 首个正式版：本地书库 + SMB 家庭服务器 + EPUB/PDF 阅读、阅读记录同步、更新提示。",
           "minOSVersion": "17.0"
         }
-      ]
+      ],
+      "screenshots": {
+        "iphone": [
+          {
+            "imageURL": "https://dkleo11.github.io/Bookself/screenshots-1.1/iphone-00.png",
+            "width": 1206,
+            "height": 2622
+          },
+          {
+            "imageURL": "https://dkleo11.github.io/Bookself/screenshots-1.1/iphone-01.png",
+            "width": 1206,
+            "height": 2622
+          },
+          {
+            "imageURL": "https://dkleo11.github.io/Bookself/screenshots-1.1/iphone-02.png",
+            "width": 1206,
+            "height": 2622
+          },
+          {
+            "imageURL": "https://dkleo11.github.io/Bookself/screenshots-1.1/iphone-03.png",
+            "width": 1206,
+            "height": 2622
+          }
+        ],
+        "ipad": [
+          {
+            "imageURL": "https://dkleo11.github.io/Bookself/screenshots-1.1/ipad-00.png",
+            "width": 2064,
+            "height": 2752
+          },
+          {
+            "imageURL": "https://dkleo11.github.io/Bookself/screenshots-1.1/ipad-01.png",
+            "width": 2064,
+            "height": 2752
+          },
+          {
+            "imageURL": "https://dkleo11.github.io/Bookself/screenshots-1.1/ipad-02.png",
+            "width": 2064,
+            "height": 2752
+          },
+          {
+            "imageURL": "https://dkleo11.github.io/Bookself/screenshots-1.1/ipad-03.png",
+            "width": 2064,
+            "height": 2752
+          }
+        ]
+      }
     }
   ]
 }

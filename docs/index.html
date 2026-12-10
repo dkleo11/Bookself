@@ -35,7 +35,7 @@
   <img src="icon.png" alt="Bookself 图标">
   <div>
     <h1>Bookself</h1>
-    <p class="subtitle">本地书库 · 家庭服务器 · EPUB / PDF 阅读</p>
+    <p class="subtitle">本地书库 · 家庭服务器 · EPUB / PDF 阅读 · 1.1.0</p>
   </div>
 </header>
 
@@ -52,14 +52,27 @@
   <p>也可以直接下载 IPA：<a href="https://github.com/dkleo11/Bookself/releases">GitHub Releases</a></p>
 </div>
 
-<h2>本次更新 · 1.0（首个正式版）</h2>
+<h2>本次更新 · 1.1.0</h2>
 <ul>
-  <li>书库：导入 EPUB / PDF、封面网格、排序、搜索、筛选、自建收藏夹</li>
-  <li>家庭服务器（SMB）：直接在共享文件夹里读书，支持下载缓存（10MB–2GB，LRU）</li>
-  <li>阅读器：分页、iPad 横屏双页、字号 / 行距 / 主题色、目录、书签、高亮与笔记、阅读时长</li>
-  <li>阅读记录：<code>.bookself/records/</code> 跨设备同步，冲突提示合并，离线自动重试</li>
-  <li>首页：继续阅读、待读、已读完、每日阅读目标圆环</li>
+  <li><strong>Apple Pencil 划线高亮</strong>：直接在正文上划线即生成高亮；画圈、打勾、竖线、短点按与越界笔迹都不误判，跨行划线自动合并，图片所在行不参与行高判定</li>
+  <li><strong>阅读记录同步重构</strong>：退出阅读页或切到后台立即上传进度与阅读时长；前台每 3 分钟自动拉取记录、阅读计划与书架；设置里新增「立即同步」、上次同步时间与结果摘要</li>
+  <li><strong>目录分段</strong>：章节 / 高亮 / 笔记 / 书签改为等宽独立分段控件，选中段实心胶囊</li>
+  <li><strong>章标题蓝色</strong>：正文页章标题按链接样式显示，与 Apple Books 一致</li>
+  <li><strong>图片号消失</strong>：去掉图片下方多余的题注编号</li>
+  <li><strong>返回钮左下</strong>：跳转后的返回钮移到阅读页左下角，改字号或旋转后仍回到同一段文字</li>
+  <li><strong>流畅度</strong>：首页分区与书架只计算一次，封面在后台解码并按尺寸缓存，启动与滚动不再卡顿</li>
 </ul>
+
+<h2>截图</h2>
+<p>
+  <img src="screenshots-1.1/iphone-00.png" alt="首页" style="width:30%;border-radius:10px;margin:4px 1%;">
+  <img src="screenshots-1.1/iphone-01.png" alt="书库" style="width:30%;border-radius:10px;margin:4px 1%;">
+  <img src="screenshots-1.1/iphone-02.png" alt="阅读器" style="width:30%;border-radius:10px;margin:4px 1%;">
+</p>
+<p>
+  <img src="screenshots-1.1/ipad-00.png" alt="iPad 首页" style="width:46%;border-radius:10px;margin:4px 1%;">
+  <img src="screenshots-1.1/ipad-02.png" alt="iPad 阅读器" style="width:46%;border-radius:10px;margin:4px 1%;">
+</p>
 
 <h2>主要功能与隐私</h2>
 <ul>
