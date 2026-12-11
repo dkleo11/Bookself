@@ -622,13 +622,17 @@ struct ReaderView: View {
             #endif
             // 用户选的字体需要导入本机文件、而文件已被删除/从未导入：明确提示回退，
             // 不静默伪装。导入入口在「自订主题 → 字体」或「设置 → 阅读字体」。
+            // 已下线的旧固定槽位（retiredTokens：旧 id / 别名）也要纳入：本机没有
+            // 对应文件时同样给一次通用提示，且文案里不出现具体字体名。
+            let retired = ReaderFontCatalog.retiredTokens(for: customFontRaw) != nil
             if ReaderFontCatalog.option(id: customFontRaw)?.supportsImport == true
-                || ReaderFontCatalog.isImportedFontId(customFontRaw) {
+                || ReaderFontCatalog.isImportedFontId(customFontRaw)
+                || retired {
                 let resolution = ReaderFontLibrary.shared.resolve(
                     familyKey: customFontRaw, bold: customBold, size: fontSize
                 )
                 if let reason = resolution.fallbackReason {
-                    showToast(reason + " · 可在设置 → 阅读字体中导入")
+                    showToast(retired ? reason : reason + " · 可在设置 → 阅读字体中导入")
                 }
             }
         }

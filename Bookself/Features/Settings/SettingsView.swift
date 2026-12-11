@@ -940,12 +940,11 @@ private struct ReaderFontSettingsView: View {
         return systemOptions + importedOptions
     }
 
-    /// 已导入字体（含固定槽位的仓耳今楷04）统一在管理区展示，便于删除。
+    /// 已导入字体统一在管理区展示，便于删除。
+    /// 目录里目前没有任何固定导入槽位（`supportsImport` 恒 false），所以只有
+    /// 通用导入的字体需要管理；旧版的 catalogImports 分支已确认不可达并删除。
     private var managedImportedOptions: [ReaderFontOption] {
-        let catalogImports = ReaderFontCatalog.options.filter {
-            $0.supportsImport && ReaderFontLibrary.shared.isInstalled(optionId: $0.id)
-        }
-        return catalogImports + importedOptions
+        importedOptions
     }
 
     private var selectedResolution: ReaderFontLibrary.Resolution {
@@ -1028,8 +1027,10 @@ private struct ReaderFontSettingsView: View {
 
     private func detail(for option: ReaderFontOption) -> String {
         if option.supportsImport {
+            // 目录里暂无固定导入槽位；若将来恢复，也只用通用文案，绝不回显字体族名。
             let faces = ReaderFontLibrary.shared.installedFonts(optionId: option.id)
-            return faces.isEmpty ? "未导入（会回退系统字体）" : "已导入：\(faces.map { $0.info.displayName }.joined(separator: "、"))"
+            return faces.isEmpty ? "未导入（会回退系统字体）"
+                : "已导入字体文件（\(faces.count) 个文件）"
         }
         if ReaderFontCatalog.isImportedFontId(option.id) {
             let faces = ReaderFontLibrary.shared.installedFonts(optionId: option.id)
@@ -1130,7 +1131,7 @@ private struct ReaderFontSettingsView: View {
                     .lineSpacing(5)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Text("实际使用：\(selectedResolution.faceName)（\(selectedResolution.source.label)）")
+                Text(previewStatusText)
                     .font(.caption)
                     .foregroundStyle(selectedResolution.isFallback ? Color.red : Color.secondary)
             }
@@ -1140,6 +1141,17 @@ private struct ReaderFontSettingsView: View {
         } footer: {
             Text("预览与正文使用同一字体；字体本身缺少的字形由系统自动回退补齐。")
         }
+    }
+
+    /// 预览区状态行：导入字体只显示通用名称，真实族名不进任何 UI 文案。
+    private var previewStatusText: String {
+        if let reason = selectedResolution.fallbackReason {
+            return "实际使用：\(reason)"
+        }
+        if selectedResolution.source == .importedFile {
+            return "实际使用：导入字体（已导入）"
+        }
+        return "实际使用：\(selectedResolution.faceName)（\(selectedResolution.source.label)）"
     }
 
     private var previewFont: Font {
@@ -1178,7 +1190,8 @@ private struct ReaderFontSettingsView: View {
                     case .success(let face):
                         refresh()
                         selectedFontId = face.optionId
-                        status = "已导入：\(face.info.displayName)（\(face.fileName)）"
+                        // 真实族名 / 文件名只进日志，不进 UI 状态行。
+                        status = "已导入字体文件，已设为当前阅读字体"
                         statusIsError = false
                         UISelectionFeedbackGenerator().selectionChanged()
                     case .failure(let error):
@@ -1208,12 +1221,11 @@ private struct ReaderFontSettingsView: View {
         importedOptions = ReaderFontLibrary.shared.importedFontOptions()
     }
 
-    /// 旧版本 / Android 别名（serif、sans-serif 等）落到目录里的标准 id；
-    /// 导入字体 id 保留原样，等文件被删除时再明确回退系统字体。
+    /// 旧版本 / Android 别名与已下线固定槽位的存值都交给字体库统一迁移：
+    /// 已导入的字体保留（文件被删时界面会明确提示回退），旧槽位尽量接回本机同款字，
+    /// 其他未知值回退系统默认。字号 / 行距等其它偏好不受影响。
     private func normalizeSelection() {
-        guard ReaderFontCatalog.option(id: selectedFontId) == nil,
-              !ReaderFontCatalog.isImportedFontId(selectedFontId) else { return }
-        selectedFontId = ReaderFontCatalog.normalize(id: selectedFontId)
+        selectedFontId = ReaderFontLibrary.shared.normalizeSelection(selectedFontId)
     }
 
     private static let acceptedFontTypes: [UTType] = {

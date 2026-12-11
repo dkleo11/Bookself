@@ -3,12 +3,12 @@ import UIKit
 import CoreText
 @testable import Bookself
 
-/// 字体导入 / 注册 / 回退的回归测试。
+/// 字体目录 / 导入 / 注册 / 回退的回归测试。
 ///
 /// 真字体取证：用随包的 OFL 楷体（霞鹜文楷）读 name 表；再复制一份改名成
-/// `BSFontTestA`（测试专用 fixture，OFL 允许修改），走**与导入仓耳今楷04 完全相同的**
-/// 核对 → 落盘 → CoreText 注册 → 取字体 → 删除注销流程。这样不依赖用户未授权的
-/// 商业字体文件，也能证明这条路径真的把字装上并画得出来。
+/// `BSFontTestA`（测试专用 fixture，OFL 允许修改），走**与通用导入完全相同的**
+/// 核对 → 落盘 → CoreText 注册 → 取字体 → 删除注销流程。这样不依赖任何商业字体
+/// 文件，也能证明这条路径真的把字装上并画得出来。
 final class ReaderFontLibraryTests: XCTestCase {
     private var directory: URL!
     private var library: ReaderFontLibrary!
@@ -23,7 +23,6 @@ final class ReaderFontLibraryTests: XCTestCase {
 
     override func tearDownWithError() throws {
         _ = library.removeImported(optionId: testSlot)
-        _ = library.removeImported(optionId: ReaderFontCatalog.cangerJinkai04Id)
         try? FileManager.default.removeItem(at: directory)
     }
 
@@ -44,7 +43,7 @@ final class ReaderFontLibraryTests: XCTestCase {
         let resources = Bundle.main.urls(forResourcesWithExtension: nil, subdirectory: nil) ?? []
         let names = resources.map { $0.lastPathComponent.lowercased() }
         XCTAssertFalse(names.contains { $0.contains("tsanger") || $0.contains("仓耳") },
-                       "仓耳今楷04 未获分发授权，不能随包提供")
+                       "商业授权字体未获分发授权，不能随包提供")
     }
 
     func testRejectsInvalidFontBytes() {
@@ -63,61 +62,187 @@ final class ReaderFontLibraryTests: XCTestCase {
         }
     }
 
-    // MARK: - 仓耳今楷04 的 family / 型号核对
+    // MARK: - 目录：固定项已移除，通用入口仍在
 
-    func testJinkai04AcceptsFamilyWeightsAndRejectsOtherModels() {
-        let slot = ReaderFontCatalog.cangerJinkai04Id
-        // Android 已实测的 W02 以及同家族合法字重。
-        for name in ["TsangerJinKai04 W02", "TsangerJinKai04-W02", "TsangerJinKai04 W03",
-                     "TsangerJinKai04-W04", "Tsanger JinKai 04", "仓耳今楷04", "仓耳今楷 04 W02"] {
-            XCTAssertTrue(ReaderFontCatalog.matchesTargetFamily(optionId: slot, fontNames: [name]),
-                          "\(name) 应被认成仓耳今楷04")
+    func testCatalogNoLongerContainsRetiredFixedFont() {
+        let retiredId = ReaderFontCatalog.cangerJinkai04Id
+        XCTAssertNil(ReaderFontCatalog.option(id: retiredId), "已下线的固定项不能再出现在目录里")
+        XCTAssertFalse(ReaderFontCatalog.options.contains { $0.id == retiredId })
+        // 菜单 / 设置页直接迭代 options，因此这里不允许再出现任何固定商业字体名文案。
+        for option in ReaderFontCatalog.options {
+            XCTAssertFalse(option.label.contains("仓耳"))
+            XCTAssertFalse(option.menuLabel.contains("仓耳"))
+            XCTAssertFalse(option.detail.contains("仓耳"))
+            XCTAssertFalse(option.label.lowercased().contains("tsanger"))
+            XCTAssertFalse(option.menuLabel.lowercased().contains("tsanger"))
         }
-        // 别的型号 / 别的字体一律拒绝。
-        for name in ["TsangerJinKai05 W02", "LXGW WenKai", "仓耳今楷05", "Songti SC"] {
-            XCTAssertFalse(ReaderFontCatalog.matchesTargetFamily(optionId: slot, fontNames: [name]),
-                           "\(name) 不应被认成仓耳今楷04")
-        }
+        XCTAssertTrue(ReaderFontCatalog.options.allSatisfy { !$0.supportsImport },
+                      "目录里不应再有固定导入槽位；导入统一走通用入口")
+        XCTAssertFalse(ReaderFontCatalog.matchesTargetFamily(
+            optionId: retiredId, fontNames: ["TsangerJinKai04 W02"]
+        ), "已下线的固定项不应再参与导入校验")
     }
 
-    func testLegacyAndAndroidAliases() {
-        XCTAssertEqual(ReaderFontCatalog.normalize(id: "tsangerjinkai04-w02"),
-                       ReaderFontCatalog.cangerJinkai04Id)
-        XCTAssertEqual(ReaderFontCatalog.normalize(id: "cangerJinkai04"),
-                       ReaderFontCatalog.cangerJinkai04Id)
+    func testLegacyAliasesStillMapExistingOptions() {
+        XCTAssertEqual(ReaderFontCatalog.normalize(id: "serif"), ReaderFontCatalog.songtiId)
         XCTAssertEqual(ReaderFontCatalog.normalize(id: "sans-serif"), ReaderFontCatalog.systemId)
+        XCTAssertEqual(ReaderFontCatalog.normalize(id: "kaishu"), ReaderFontCatalog.kaitiId)
+        XCTAssertEqual(ReaderFontCatalog.normalize(id: "songti"), ReaderFontCatalog.songtiId)
         XCTAssertEqual(ReaderFontCatalog.normalize(id: "bogus"), ReaderFontCatalog.systemId)
         XCTAssertEqual(ReaderFontCatalog.normalize(id: nil), ReaderFontCatalog.systemId)
     }
 
-    func testUnimportedJinkai04FallsBackToSystemWithReason() {
-        let option = ReaderFontCatalog.option(id: ReaderFontCatalog.cangerJinkai04Id)
-        XCTAssertNotNil(option)
-        let resolution = library.resolve(familyKey: ReaderFontCatalog.cangerJinkai04Id,
-                                         bold: false, size: 20)
-        XCTAssertTrue(resolution.isFallback, "没导入文件不能假装可用")
-        XCTAssertEqual(resolution.resolvedId, ReaderFontCatalog.cangerJinkai04Id)
+    func testSongtiAndYuantiRemainSelectableBuiltIns() throws {
+        let songti = try XCTUnwrap(ReaderFontCatalog.option(id: ReaderFontCatalog.songtiId))
+        let yuanti = try XCTUnwrap(ReaderFontCatalog.option(id: ReaderFontCatalog.yuantiId))
+        XCTAssertEqual(songti.label, "宋体")
+        XCTAssertEqual(yuanti.label, "圆体")
+        XCTAssertTrue(songti.regularNames.contains("STSongti-SC-Regular"))
+        XCTAssertTrue(yuanti.regularNames.contains("STYuanti-SC-Regular"))
+        XCTAssertFalse(songti.bundledInBuild, "宋体是系统字体，不需要随包字体文件")
+        XCTAssertFalse(yuanti.bundledInBuild, "圆体是系统字体，不需要随包字体文件")
+
+        // 模拟器 runtime 的字体集可能被裁剪（iOS 26.3.1 上就没有 Songti / Yuanti）。
+        // 探测依据用 CoreText 的真实可用 PostScript 名：iOS 26 的 `UIFont(name:)`
+        // 在字体不存在时会返回占位字体，不能拿来判断「本机有没有这款字」。
+        let available = Self.availableSystemPostScriptNames()
+        let hasSongti = songti.regularNames.contains {
+            available.contains(ReaderFontCatalog.normalizedToken($0))
+        }
+        let hasYuanti = yuanti.regularNames.contains {
+            available.contains(ReaderFontCatalog.normalizedToken($0))
+        }
+
+        // 解析链：有字体时必须拿到真正的系统字形，而不是回退系统默认。
+        let songtiResolution = library.resolve(familyKey: ReaderFontCatalog.songtiId,
+                                               bold: false, size: 20)
+        if hasSongti {
+            XCTAssertFalse(songtiResolution.isFallback, "本机应有 Songti SC：\(songtiResolution)")
+            XCTAssertEqual(songtiResolution.source, .systemFamily)
+            XCTAssertEqual(songtiResolution.resolvedId, ReaderFontCatalog.songtiId)
+        } else {
+            // 环境限制：本机没有这款系统字体。此时只要求明确回退（带原因、不崩），
+            // 有字体时才断言正向结果，避免把环境差异当成产品回归。
+            XCTAssertTrue(songtiResolution.isFallback, "本机没有 Songti SC 时必须明确回退：\(songtiResolution)")
+            XCTAssertEqual(songtiResolution.source, .systemDefault)
+            XCTAssertEqual(songtiResolution.resolvedId, ReaderFontCatalog.songtiId)
+            XCTAssertEqual(songtiResolution.font.fontName, UIFont.systemFont(ofSize: 20).fontName)
+            let reason = try XCTUnwrap(songtiResolution.fallbackReason)
+            XCTAssertTrue(reason.contains("系统字体"), "回退原因要明确：\(reason)")
+        }
+
+        let yuantiResolution = library.resolve(familyKey: ReaderFontCatalog.yuantiId,
+                                               bold: false, size: 20)
+        if hasYuanti {
+            XCTAssertFalse(yuantiResolution.isFallback, "本机应有 Yuanti SC：\(yuantiResolution)")
+            XCTAssertEqual(yuantiResolution.source, .systemFamily)
+            XCTAssertEqual(yuantiResolution.resolvedId, ReaderFontCatalog.yuantiId)
+        } else {
+            XCTAssertTrue(yuantiResolution.isFallback, "本机没有 Yuanti SC 时必须明确回退：\(yuantiResolution)")
+            XCTAssertEqual(yuantiResolution.source, .systemDefault)
+            XCTAssertEqual(yuantiResolution.resolvedId, ReaderFontCatalog.yuantiId)
+            XCTAssertEqual(yuantiResolution.font.fontName, UIFont.systemFont(ofSize: 20).fontName)
+            let reason = try XCTUnwrap(yuantiResolution.fallbackReason)
+            XCTAssertTrue(reason.contains("系统字体"), "回退原因要明确：\(reason)")
+        }
+
+        if !hasSongti || !hasYuanti {
+            throw XCTSkip("本机 runtime 无 Songti SC / Yuanti SC，属环境限制（已验证 resolve 明确回退）")
+        }
+    }
+
+    // MARK: - 老用户存值迁移
+
+    func testRetiredFixedFontStoredValueFallsBackToSystemDefault() {
+        // 旧版本 / Android 存过的各种写法都必须安全落地，不能崩、不能指向不存在的选项。
+        for raw in ["tsangerJinKai04", "TsangerJinKai04", "tsangerjinkai04-w02",
+                    "tsangerjinkai04-w04", "cangerJinkai04", "canger"] {
+            XCTAssertEqual(ReaderFontCatalog.normalize(id: raw), ReaderFontCatalog.systemId,
+                           "\(raw) 应回退系统默认")
+            XCTAssertEqual(library.normalizeSelection(raw), ReaderFontCatalog.systemId,
+                           "\(raw) 迁移后应是系统默认")
+        }
+
+        // 渲染层同样不能崩：明确回退，且原因里不出现旧固定项的名字。
+        let resolution = library.resolve(familyKey: "tsangerJinKai04", bold: false, size: 20)
+        XCTAssertTrue(resolution.isFallback)
+        XCTAssertEqual(resolution.resolvedId, ReaderFontCatalog.systemId)
         XCTAssertEqual(resolution.source, .systemDefault)
-        XCTAssertTrue(resolution.fallbackReason?.contains("仓耳今楷04") == true)
-        XCTAssertFalse(library.isAvailable(familyKey: ReaderFontCatalog.cangerJinkai04Id))
-        // 回退时画出来的确实是系统字体，而不是别的字体冒充。
-        XCTAssertEqual(resolution.font.fontName,
-                       UIFont.systemFont(ofSize: 20).fontName)
+        XCTAssertFalse(resolution.fallbackReason?.contains("仓耳") == true)
+        XCTAssertFalse(resolution.fallbackReason?.lowercased().contains("tsanger") == true)
+        XCTAssertEqual(resolution.font.fontName, UIFont.systemFont(ofSize: 20).fontName)
+    }
+
+    func testRetiredSlotTokensCanStillAdoptLegacyImportedFile() throws {
+        // 旧槽位下线后，老用户之前导入的文件会在重扫时变成通用导入字体。
+        // 迁移靠旧槽位的特征词在字体 name 表里认出它，而不是写死展示名。
+        let tokens = try XCTUnwrap(ReaderFontCatalog.retiredTokens(for: "tsangerJinKai04"))
+        let target = ReaderFontLibrary.ImportTarget(optionId: "legacySlot", label: "旧槽位",
+                                                    tokens: tokens)
+        for name in ["TsangerJinKai04 W02", "TsangerJinKai04-W04", "仓耳今楷04"] {
+            XCTAssertTrue(target.matches(fontNames: [name]), "\(name) 应能接回旧槽位")
+        }
+        for name in ["TsangerJinKai05 W02", "LXGW WenKai", "Songti SC"] {
+            XCTAssertFalse(target.matches(fontNames: [name]), "\(name) 不应被旧槽位认领")
+        }
+        XCTAssertNil(ReaderFontCatalog.retiredTokens(for: "songti"))
+    }
+
+    // MARK: - 导入字体项的通用命名
+
+    func testImportedFontOptionsUseGenericNames() throws {
+        // 纯目录层：单款显示「导入字体」，多款带序号；标题与说明行都不出现字体族名。
+        let single = ReaderFontCatalog.importedOption(
+            id: "imported:fonta", faceCount: 1
+        )
+        XCTAssertEqual(single.label, "导入字体")
+        XCTAssertFalse(single.label.contains("SomeFontFamily"))
+        XCTAssertFalse(single.label.lowercased().contains("tsanger"))
+        XCTAssertTrue(single.menuLabel.contains("导入字体"))
+        XCTAssertEqual(single.detail, "本机导入字体文件",
+                       "说明行只能是通用文案，不得回显真实族名")
+
+        let first = ReaderFontCatalog.importedOption(
+            id: "imported:fonta", faceCount: 2, index: 0, total: 2
+        )
+        let second = ReaderFontCatalog.importedOption(
+            id: "imported:fontb", faceCount: 1, index: 1, total: 2
+        )
+        XCTAssertEqual(first.label, "导入字体 1")
+        XCTAssertEqual(second.label, "导入字体 2")
+        XCTAssertEqual(first.detail, "本机导入字体文件（2 个文件）")
+        XCTAssertEqual(second.detail, "本机导入字体文件")
+
+        // 真实导入路径：任意字体文件经通用入口导入后，菜单项也只是「导入字体」，
+        // 真实族名只进日志，不进 label / menuLabel / detail。
+        let source = try writeScratch(
+            try renamedFontData(psName: "BSFontTest-Regular", family: "BSFontTestA"),
+            name: "bsfont.ttf")
+        let face = try library.importFont(from: source)
+        defer { _ = library.removeImported(optionId: face.optionId) }
+        let options = library.importedFontOptions()
+        let option = try XCTUnwrap(options.first { $0.id == face.optionId })
+        XCTAssertEqual(options.count, 1)
+        XCTAssertEqual(option.label, "导入字体")
+        XCTAssertFalse(option.label.contains("BSFontTestA"), "标题不写死字体族名")
+        XCTAssertFalse(option.detail.contains("BSFontTestA"),
+                       "说明行不得出现字体文件里的真实族名")
+        XCTAssertTrue(option.detail.contains("本机导入字体文件"))
     }
 
     // MARK: - 导入：核对 → 落盘 → 注册
 
-    func testImportRejectsDifferentFontForJinkai04() throws {
+    func testTargetedImportRejectsDifferentFamily() throws {
         let source = try writeScratch(try bundledFontData(), name: "plain.ttf")
-        XCTAssertThrowsError(try library.importFont(from: source, optionId: ReaderFontCatalog.cangerJinkai04Id)) {
+        XCTAssertThrowsError(try library.importFont(from: source, target: makeTestTarget())) {
             error in
             guard case ReaderFontLibrary.ImportError.wrongFamily(let actual, let expected) = error else {
                 return XCTFail("期望 wrongFamily，实际 \(error)")
             }
             XCTAssertTrue(actual.contains("LXGW WenKai"), "应报出文件里的真实字体名：\(actual)")
-            XCTAssertEqual(expected, "仓耳今楷04")
+            XCTAssertEqual(expected, "测试字体")
         }
-        XCTAssertTrue(library.installedFonts(optionId: ReaderFontCatalog.cangerJinkai04Id).isEmpty)
+        XCTAssertTrue(library.installedFonts(optionId: testSlot).isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath:
             ReaderFontLibrary.defaultDirectory.appendingPathComponent("LXGWWenKai-Regular.ttf").path),
             "被拒绝的文件不能落到正式目录")
@@ -229,7 +354,9 @@ final class ReaderFontLibraryTests: XCTestCase {
         // 启动重扫路径（新进程）仍归到同一个导入槽位，菜单里能再次选到。
         library.registerInstalledFonts()
         XCTAssertEqual(library.installedFonts(optionId: optionId).count, 1)
-        XCTAssertTrue(library.importedFontOptions().contains { $0.id == optionId })
+        let options = library.importedFontOptions()
+        XCTAssertTrue(options.contains { $0.id == optionId })
+        XCTAssertTrue(options.contains { $0.label == "导入字体" })
         XCTAssertFalse(library.resolve(familyKey: optionId, bold: false, size: 20).isFallback)
     }
 
@@ -275,6 +402,14 @@ final class ReaderFontLibraryTests: XCTestCase {
     }
 
     // MARK: - fixture
+
+    /// 本机 CoreText 真实可用的 PostScript 名（归一化后比较）。
+    /// 注意不能用 `UIFont(name:) != nil` 探测：缺字体时它也会返回占位字体。
+    private static func availableSystemPostScriptNames() -> Set<String> {
+        let raw = CTFontManagerCopyAvailablePostScriptNames() as NSArray
+        let names = raw.compactMap { $0 as? String }
+        return Set(names.map(ReaderFontCatalog.normalizedToken))
+    }
 
     private func makeTestTarget() -> ReaderFontLibrary.ImportTarget {
         ReaderFontLibrary.ImportTarget(optionId: testSlot, label: "测试字体",
