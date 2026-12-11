@@ -698,11 +698,16 @@ final class ReaderSyncCoordinator: ObservableObject {
         mutate(&local)
         local.updatedAt = Date()
         local.deviceName = SidecarStore.deviceName
-        meta.writePending(
+        let staged = meta.writePending(
             key,
             PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: Date())
         )
-        onPendingStaged()
+        if staged {
+            onPendingStaged()
+        } else {
+            // 磁盘写失败时不能回调「已暂存在本机」：UI 会谎报这次改动保住了（P2-5'）。
+            NSLog("Bookself: 阅读器保存暂存本机失败（磁盘不可写？）：《\(title)》")
+        }
 
         // 二阶段：读远端合并（失败不影响已落盘的 pending）。
         if let remote = try? await loadRemote(), remote != local {
@@ -716,10 +721,17 @@ final class ReaderSyncCoordinator: ObservableObject {
             // 否则远端那条本机这次没加载到的条目会被并集合并复活。
             mutate(&local)
             if local.updatedAt < scalars.updatedAt { local.updatedAt = scalars.updatedAt }
-            meta.writePending(
+            let restaged = meta.writePending(
                 key,
                 PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: Date())
             )
+            if restaged {
+                onPendingStaged()
+            } else {
+                // 合并后的那份没落盘：一阶段已成功落盘的那份 pending 仍在（若有），
+                // 但不能因为这次失败就谎报一次新的暂存成功（P2-5'）。
+                NSLog("Bookself: 阅读器保存合并后暂存本机失败（磁盘不可写？）：《\(title)》")
+            }
         }
 
         // 写远端之前 pending 已在磁盘上：App 在读 / 写途中被杀也能重放。
@@ -801,13 +813,15 @@ final class ReaderSyncCoordinator: ObservableObject {
 
             if BookRecordSyncer.isScalarless(existing) {
                 // 服务器上有文件但没有任何可信阅读位置（历史版本在无本机快照时 push 过
-                // progress 0 / page nil 的空记录）。不能把它写进 baseline，也不能当权威
-                // 返回：否则 performReaderSave 的底稿标量是空的，本机有效进度会在下一次
-                // 保存后消失。按「服务器无记录」处理：先用本机 baseline（若有），集合仍并集。
-                if let baseline = meta.readBaseline(key), !BookRecordSyncer.isScalarless(baseline) {
-                    return SidecarStore.openingRecord(local: baseline, remote: existing)
-                }
-                return nil
+                // progress 0 / page nil 的空记录）。不能把它写进 baseline，也不能拿空标量
+                // 当权威：否则 performReaderSave 的底稿标量是空的，本机有效进度会在下一次
+                // 保存后消失。但**不能连集合一起丢掉**：服务器记录若带书签 / 笔记 / 标注，
+                // 必须返回给界面，否则重开书书签列表为空、标注不恢复，直到下一次写页号
+                //（P2-新）。只有「无标量且无集合」才按「服务器没有记录」处理。
+                return SidecarStore.openingRecordForScalarlessServer(
+                    existing,
+                    baseline: meta.readBaseline(key)
+                )
             }
 
             // 没有待重试副本：把刚读到的服务器记录记为「上次成功同步的基线」。
@@ -1396,6 +1410,8 @@ final class ReaderSyncCoordinator: ObservableObject {
                     return nil
                 }
                 guard let anchor = BookRecordSyncPlanner.manualSyncRemoteSeed(remote) else {
+                    // 本机没有快照，服务器上也只有 nil / 「无标量且无集合」的空记录：
+                    // 这时才提示。服务器有书签 / 标注的记录同样能建 baseline（P2-2'）。
                     self.states[key] = .notSynced
                     self.alert = SyncAlert(
                         title: "没有可同步的阅读记录",
@@ -1403,6 +1419,9 @@ final class ReaderSyncCoordinator: ObservableObject {
                     )
                     return nil
                 }
+                // 服务器记录有效：拿它当底稿。planner 会判 `.upToDate` / `.pull` →
+                // `commitSynced(wroteRemote: false)`，顺带把本机 baseline 建起来（旧实现
+                // 就是这个结果）。没有本机改动要推，不会写服务器。
                 local = anchor
             }
             if local.relativePath.isEmpty { local.relativePath = book.remotePath ?? "" }

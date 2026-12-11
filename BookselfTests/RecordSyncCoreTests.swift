@@ -450,6 +450,48 @@ final class RecordSyncCoreTests: XCTestCase {
                        "合并后的 pending 才是重放用的那一份")
     }
 
+    /// P2-5'：磁盘写 pending 失败时不能回调 `onPendingStaged()`——UI 会据此说
+    /// 「已暂存在本机」，而这次改动其实没有落盘。
+    @MainActor
+    func testReaderSaveDoesNotClaimPendingStagedWhenDiskWriteFails() async {
+        let blocked = MemMeta()
+        blocked.failWrites = true
+        var blockedCallbacks = 0
+        let outcome = await ReaderSyncCoordinator.performReaderSave(
+            key: "k",
+            relativePath: "/书.epub",
+            title: "书",
+            meta: blocked,
+            mutate: { record in
+                record.page = 7
+                record.progress = 0.07
+            },
+            loadRemote: { nil },
+            onPendingStaged: { blockedCallbacks += 1 },
+            sync: { _ in .failed(reason: "本机暂存失败") }
+        )
+
+        XCTAssertEqual(blockedCallbacks, 0, "磁盘写失败不能谎报「已暂存在本机」")
+        XCTAssertNil(blocked.readPending("k"), "失败时不该有任何 pending 落盘")
+        XCTAssertEqual(outcome.state, .failed)
+
+        // 写成功时才回调（一次），确认没有把回调整个删掉。
+        let writable = MemMeta()
+        var writableCallbacks = 0
+        _ = await ReaderSyncCoordinator.performReaderSave(
+            key: "k",
+            relativePath: "/书.epub",
+            title: "书",
+            meta: writable,
+            mutate: { $0.page = 7 },
+            loadRemote: { nil },
+            onPendingStaged: { writableCallbacks += 1 },
+            sync: { .synchronized(record: $0, wroteRemote: false) }
+        )
+        XCTAssertEqual(writableCallbacks, 1)
+        XCTAssertEqual(writable.readPending("k")?.record.page, 7)
+    }
+
     // MARK: - P1-5 只有服务器身份变化才清串行链
 
     /// 改缓存上限 / 改显示名不该让「每本书串行」作废；换服务器 / 换目录才作废。
@@ -585,6 +627,114 @@ final class RecordSyncCoreTests: XCTestCase {
         )
         let chapterFive = record(key: "key", progress: 0.5, page: 25, locator: "ep:ch5:0")
         XCTAssertEqual(BookRecordSyncPlanner.manualSyncRemoteSeed(chapterFive)?.page, 25)
+    }
+
+    /// P2-新：服务器记录没有可信阅读位置（`isScalarless`）、本机又没有 pending / 有效
+    /// baseline 时，不能把整条记录当作「没有记录」返回 nil——服务器上的书签 / 笔记 /
+    /// 标注必须能显示在界面里。只有「无标量且无集合」才是真的空记录。
+    func testOpeningScalarlessServerRecordStillShowsItsCollections() {
+        let serverBookmark = bookmark(UUID(), page: 1)
+        let serverNoteID = UUID()
+        let serverHighlightID = UUID()
+        var server = record(
+            progress: 0, page: nil, locator: nil,
+            bookmarks: [serverBookmark],
+            notes: [note(serverNoteID)],
+            updatedAt: Date(timeIntervalSince1970: 300)
+        )
+        server.highlights = [
+            BookHighlight(id: serverHighlightID, locator: "ep:c:1:2:x", text: "标注",
+                          createdAt: Date(timeIntervalSince1970: 100))
+        ]
+
+        guard let opened = SidecarStore.openingRecordForScalarlessServer(server, baseline: nil) else {
+            return XCTFail("无进度但有书签 / 标注的服务器记录不能被当成「没有记录」")
+        }
+        XCTAssertTrue(BookRecordSyncer.isScalarless(opened), "返回记录仍没有可信阅读位置")
+        XCTAssertNil(opened.page)
+        XCTAssertEqual(opened.bookmarks.map(\.id), [serverBookmark.id], "书签必须能显示")
+        XCTAssertEqual(opened.notes.map(\.id), [serverNoteID], "笔记必须能显示")
+        XCTAssertEqual(opened.highlights.map(\.id), [serverHighlightID], "标注必须能显示")
+
+        // 本机 baseline 也是「无标量但有集合」时，两边的集合都要保留。
+        let localBookmark = bookmark(UUID(), page: 2)
+        let localBaseline = record(progress: 0, page: nil, locator: nil, bookmarks: [localBookmark])
+        let merged = SidecarStore.openingRecordForScalarlessServer(server, baseline: localBaseline)
+        XCTAssertEqual(
+            Set(merged?.bookmarks.map(\.id) ?? []),
+            Set([serverBookmark.id, localBookmark.id]),
+            "本机与服务器的书签必须并集"
+        )
+
+        // 真正「无标量且无集合」才按服务器没有记录处理。
+        let empty = record(progress: 0, page: nil, locator: nil)
+        XCTAssertNil(SidecarStore.openingRecordForScalarlessServer(empty, baseline: nil))
+    }
+
+    /// P2-2'：本机无快照、服务器记录无进度但带书签 / 标注时，它是有效记录，
+    /// 手动同步必须能拿它建 baseline，而不是弹「没有可同步的阅读记录」。
+    func testManualSyncRemoteSeedAcceptsRecordWithoutProgressButWithCollections() {
+        let serverBookmark = bookmark(UUID(), page: 1)
+        let server = record(progress: 0, page: nil, locator: nil, bookmarks: [serverBookmark])
+        let seed = BookRecordSyncPlanner.manualSyncRemoteSeed(server)
+        XCTAssertNotNil(seed, "无进度但有书签的服务器记录不能被拒绝")
+        XCTAssertEqual(seed?.bookmarks.map(\.id), [serverBookmark.id])
+        XCTAssertTrue(BookRecordSyncer.isScalarless(seed ?? server), "标量本来就是空的")
+    }
+
+    /// P2-2'：`syncNow` 的「本机无快照」分支把服务器记录交给 syncer 后，应走
+    /// `.pull` → `commitSynced(wroteRemote: false)`：baseline 建起来、不写服务器。
+    func testManualSyncAdoptsServerRecordAsBaselineWithoutLocalSnapshot() async {
+        let serverBookmark = bookmark(UUID(), page: 1)
+        let server = record(
+            progress: 0, page: nil, locator: nil,
+            bookmarks: [serverBookmark],
+            updatedAt: Date(timeIntervalSince1970: 300)
+        )
+        let remote = FakeRemote(current: server)
+        let meta = MemMeta()
+        let syncer = makeSyncer(remote, meta)
+        guard let seed = BookRecordSyncPlanner.manualSyncRemoteSeed(server) else {
+            return XCTFail("有效服务器记录不能被 manualSyncRemoteSeed 拒绝")
+        }
+
+        let outcome = await syncer.sync(bookKey: "key", local: seed)
+        guard case .synchronized(let record, let wroteRemote) = outcome else {
+            return XCTFail("以服务器记录建 baseline 应返回 synchronized，实际：\(outcome)")
+        }
+        XCTAssertFalse(wroteRemote, "本机没有改动，只建 baseline，不写服务器")
+        XCTAssertEqual(record.bookmarks.map(\.id), [serverBookmark.id])
+        XCTAssertEqual(meta.readBaseline("key")?.bookmarks.map(\.id), [serverBookmark.id],
+                       "手动同步必须顺带把服务器记录写成 baseline")
+        let saveCount = await remote.saveCount
+        XCTAssertEqual(saveCount, 0, "没有本机改动时不能写服务器")
+    }
+
+    /// P2-1'：本机 baseline 自身是「无标量且无集合」的空毒记录、服务器也没有记录时，
+    /// 不推空记录；但只有集合的合法记录仍要能推上去。
+    func testEmptyPoisonRecordIsNotPushedWhenServerHasNoRecord() async {
+        let empty = record(progress: 0, page: nil, locator: nil)
+        guard case .notSyncable = BookRecordSyncPlanner.plan(local: empty, remote: nil, base: nil) else {
+            return XCTFail("空毒记录 + 服务器无记录不能判 push")
+        }
+
+        let remote = FakeRemote(current: nil)
+        let meta = MemMeta()
+        meta.bases["key"] = empty
+        let syncer = makeSyncer(remote, meta)
+        let outcome = await syncer.sync(bookKey: "key", local: empty)
+        XCTAssertEqual(outcome.state, .notSyncable)
+        let saveCount = await remote.saveCount
+        XCTAssertEqual(saveCount, 0, "空毒记录不能推到服务器")
+
+        // 无标量但有书签的记录不是空记录：仍按正常首推写服务器。
+        let bookmarkOnly = record(bookmarks: [bookmark(UUID(), page: 2)])
+        let pushRemote = FakeRemote(current: nil)
+        let pushSyncer = makeSyncer(pushRemote, MemMeta())
+        let pushOutcome = await pushSyncer.sync(bookKey: "key", local: bookmarkOnly)
+        guard case .synchronized(_, let wroteRemote) = pushOutcome, wroteRemote else {
+            return XCTFail("只有书签、没有页号的记录仍要能首推，实际：\(pushOutcome)")
+        }
     }
 
     /// 打开书时的迁移写回以服务器记录为 `base`：只加标注，不改服务器页号 / 进度。

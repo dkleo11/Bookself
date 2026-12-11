@@ -1079,6 +1079,27 @@ actor SidecarStore: SidecarRemote {
         return BookRecordSyncPlanner.withScalars(union, scalarFrom: remote)
     }
 
+    /// 打开书时服务器记录存在但 `isScalarless`（没有可信阅读位置）、本机又没有 pending：
+    /// 决定返回给界面的记录。返回 `nil` 表示两端都没有任何可显示内容。
+    ///
+    /// 关键：服务器记录里的书签 / 笔记 / 标注必须返回。旧实现在
+    /// 「progress 0 / page nil / locator nil」时不看集合直接返回 nil，重开书时书签列表为空、
+    /// 标注不恢复，直到下一次写页号才重新出现（P2-新）。
+    /// 只有「无标量且无集合」的记录才真正没有内容，才能按「服务器没有记录」处理。
+    static func openingRecordForScalarlessServer(
+        _ remote: BookRecord,
+        baseline: BookRecord?
+    ) -> BookRecord? {
+        if let baseline,
+           !BookRecordSyncer.isScalarless(baseline) || !BookRecordSyncer.hasNoCollections(baseline) {
+            // 本机 baseline 还有内容（标量或集合）：服务器没有可信位置，标量取 baseline，
+            // 集合仍与服务器并集。
+            return openingRecord(local: baseline, remote: remote)
+        }
+        guard !BookRecordSyncer.hasNoCollections(remote) else { return nil }
+        return openingRecord(local: nil, remote: remote)
+    }
+
     /// 冲突合并：标量字段取服务器（较新）版本，集合字段按 id 并集，
     /// 删除墓碑按 id 取最晚一次并压掉被删条目（不会把删除复活）。
     static func merged(local: BookRecord, remote: BookRecord) -> BookRecord {
@@ -1903,6 +1924,9 @@ enum SyncPlan {
     case push(BookRecord)
     case pull(BookRecord)
     case conflict(local: BookRecord, remote: BookRecord)
+    /// 本机这条记录没有任何可保留的内容（无标量、无集合），服务器也没有记录：
+    /// 不推送空记录，直接判「不可同步」（P2-1'）。
+    case notSyncable(reason: String)
 }
 
 /// 执行结果，`state` 映射 UI 状态。
@@ -1948,17 +1972,28 @@ enum BookRecordSyncPlanner {
 
     /// 本机完全没有快照时读到的服务器记录，能不能当底稿？
     ///
-    /// 没有记录（nil）或只有空 / 毒记录（`isScalarless`，历史版本 push 上去的
-    /// progress 0 / page nil）都返回 nil：`syncNow` 据此提示用户，而不是凭空
-    /// 构造一条空记录 push 到服务器（P2-6）。空记录一旦留在服务器上，其它设备
-    /// 打开这本书会把它当权威，清掉本机有效进度（P1-2 的源头）。
+    /// 没有记录（nil）或「无标量且无集合」的空记录才返回 nil：`syncNow` 据此提示
+    /// 「没有可同步的阅读记录」，而不是凭空构造一条空记录 push 到服务器（P2-6）。
+    /// 无标量但有书签 / 笔记 / 标注的记录是**有效**记录：它现在已经能显示在打开的书里
+    /// （P2-新），手动同步必须能把它记成 baseline，否则弹错误提示（P2-2'）。
     static func manualSyncRemoteSeed(_ remote: BookRecord?) -> BookRecord? {
-        guard let remote, !BookRecordSyncer.isScalarless(remote) else { return nil }
+        guard let remote else { return nil }
+        if BookRecordSyncer.isScalarless(remote), BookRecordSyncer.hasNoCollections(remote) {
+            return nil
+        }
         return remote
     }
 
     static func plan(local: BookRecord, remote: BookRecord?, base: BookRecord?) -> SyncPlan {
-        guard let remote else { return .push(local) }
+        guard let remote else {
+            // 本机这条记录本身是空毒记录（老版本遗留的空 baseline / 空 pending）：推上去
+            // 只会污染服务器，让其它设备打开这本书时把空标量当权威、清掉有效进度
+            //（P1-2 的源头）。没有内容可保留就不推（P2-1'）。
+            if BookRecordSyncer.isScalarless(local), BookRecordSyncer.hasNoCollections(local) {
+                return .notSyncable(reason: "本机这条阅读记录没有进度，也没有书签 / 标注，不需要同步。")
+            }
+            return .push(local)
+        }
 
         guard let base else {
             let chosen = isBodyNewer(local, remote)
@@ -2212,6 +2247,10 @@ actor BookRecordSyncer {
             conflicts[bookKey] = SyncConflict(local: local, remote: remote)
             remember(bookKey, .conflict)
             return .conflict(local: local, remote: remote)
+
+        case .notSyncable(let reason):
+            remember(bookKey, .notSyncable)
+            return .notSyncable(reason: reason)
         }
     }
 

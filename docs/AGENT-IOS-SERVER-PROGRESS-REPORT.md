@@ -234,3 +234,74 @@ xcodebuild -project Bookself.xcodeproj -scheme Bookself -configuration Debug \
 结果：`exit=0`，`** TEST BUILD SUCCEEDED **`（app + BookselfTests 均编译通过）。
 按任务约束**未执行** `xcodebuild test`（另一个代理正在使用模拟器），新增单测只完成编译，
 未在模拟器上运行。
+
+## 9. 复检后修复（P2 回归，`docs/RECHECK-IOS-SYNC-FIX.md` 清单）
+
+依据复检报告的 remaining 清单，在同一分支补修以下用户可感知回归；只改白名单文件。
+
+### 9.1 P2-新：服务器记录无进度但有书签 / 标注时不再丢界面集合
+
+`loadReadingRecord` 原来在「服务器记录 `isScalarless` + 本机无 pending + baseline 为空 /
+也是空记录」时直接 `return nil`，`ReaderView` 因此不调 `applyRecord`、改走旧的
+`loadBookmarks()`：重开书书签列表为空、标注不恢复，直到下一次写页号才出现。
+
+修复：新增纯函数 `SidecarStore.openingRecordForScalarlessServer(_:baseline:)`，该分支改为：
+
+- 本机 baseline 还有内容（有标量，或有书签 / 笔记 / 标注 / 墓碑）→
+  `openingRecord(local: baseline, remote: existing)`，标量回退 baseline、集合并集；
+- 否则服务器记录只要还有集合 → 返回 `openingRecord(local: nil, remote: existing)`（即 `existing`）；
+- 只有 `isScalarless && hasNoCollections` 的「真空白记录」才返回 `nil`，仍按「服务器没有记录」处理。
+
+服务器记录依然不写进 baseline（避免 `performReaderSave` 拿空标量当底稿）。数据本来就没丢
+（push 时写前并集会保住服务器集合），本次修的是界面看不到的问题。
+
+### 9.2 P2-2'：本机无快照 + 服务器有记录时手动同步建 baseline，不再误报
+
+`manualSyncRemoteSeed` 原来对所有 `isScalarless` 的服务器记录返回 nil，于是一条「无进度但
+有书签 / 标注」的有效记录会让 `syncNow` 弹「没有可同步的阅读记录」并把状态写成 `.notSynced`。
+
+修复：`manualSyncRemoteSeed` 只在「nil 或 `isScalarless && hasNoCollections`」时返回 nil；
+无进度但有集合的记录照常返回。`syncNow` 的该分支仍以服务器记录当 `local`，planner 判
+`.upToDate` / `.pull` → `commitSynced(wroteRemote: false)`，顺带把 baseline 建起来（与旧实现
+一致），不写服务器。只有两端都真的空时才提示。
+
+### 9.3 P2-1'：本机空毒记录不再被 push
+
+`SyncPlan` 新增 `notSyncable(reason:)`；`BookRecordSyncPlanner.plan` 在 `remote == nil` 且
+`local` 是 `isScalarless && hasNoCollections` 的空毒记录（老版本遗留的空 baseline / 空 pending）
+时返回 `.notSyncable`，`execute` 映射为 `.notSyncable` 状态，不调用保存。
+无标量但有书签 / 标注的记录不属于空记录，仍按正常首推写服务器。
+
+### 9.4 P2-5'：`writePending` 失败不再谎报「已暂存在本机」
+
+`performReaderSave` 两处 `meta.writePending`（一阶段 / 合并后二阶段）改为捕获 `Bool`：
+仅写成功时调用 `onPendingStaged()`；失败时 NSLog（含书名），不回调。二阶段失败不会撤销
+一阶段已成功落盘的 pending，但也不会为这次失败再报一次「暂存成功」。
+
+### 9.5 新增单测
+
+`BookselfTests/RecordSyncCoreTests.swift` 新增 5 条：
+
+1. `testOpeningScalarlessServerRecordStillShowsItsCollections`
+   服务器无进度但有书签 / 笔记 / 标注 + 本机无 pending、无 baseline → 返回记录包含全部集合；
+   本机 baseline 也是「无标量但有集合」时两边并集；真空白记录仍返回 nil。
+2. `testManualSyncRemoteSeedAcceptsRecordWithoutProgressButWithCollections`
+   无进度但有书签的服务器记录不再被 `manualSyncRemoteSeed` 拒绝。
+3. `testManualSyncAdoptsServerRecordAsBaselineWithoutLocalSnapshot`
+   以服务器记录当底稿 → `.synchronized(wroteRemote: false)`、baseline 写入、服务器 saveCount == 0。
+4. `testEmptyPoisonRecordIsNotPushedWhenServerHasNoRecord`
+   `plan(empty, remote: nil, base: nil)` → `.notSyncable`，syncer 不保存；只有书签的记录仍能首推。
+5. `testReaderSaveDoesNotClaimPendingStagedWhenDiskWriteFails`
+   `MemMeta.failWrites = true` 时 `onPendingStaged` 调用 0 次、无 pending 落盘；可写时调用 1 次。
+
+### 9.6 验证
+
+```bash
+xcodebuild -project Bookself.xcodeproj -scheme Bookself -configuration Debug \
+  -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath /tmp/dd-ios-progress-fix3 build-for-testing CODE_SIGNING_ALLOWED=NO
+```
+
+结果：`exit=0`，`** TEST BUILD SUCCEEDED **`（app + BookselfTests 均编译通过）。
+按任务约束**只跑 build-for-testing，未执行** `xcodebuild test`（模拟器留给其它任务），
+新增单测完成编译、未在模拟器上运行。
