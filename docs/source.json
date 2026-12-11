@@ -11,6 +11,15 @@
   ],
   "news": [
     {
+      "title": "Bookself 1.1.1",
+      "identifier": "bookself-1-1-1-release",
+      "caption": "PDF 改为原版式真渲染阅读器（单页/连续、缩放、预览质感界面、文字+自由划线）；跨设备阅读位置改用章节锚点精确落页；修复 PDF 记录打开即被覆盖、划线跨端不同步；已读完重读自动恢复。",
+      "date": "2026-12-11",
+      "notify": true,
+      "appID": "com.leo.bookself",
+      "url": "https://github.com/dkleo11/Bookself/releases/tag/v1.1.1"
+    },
+    {
       "title": "Bookself 1.1.0",
       "identifier": "bookself-1-1-release",
       "caption": "Apple Pencil 直接在正文划线即可高亮，阅读记录退出即上传、前台每 3 分钟自动同步。",
@@ -37,6 +46,15 @@
         }
       },
       "versions": [
+        {
+          "version": "1.1.1",
+          "buildVersion": "5",
+          "date": "2026-12-11",
+          "downloadURL": "https://github.com/dkleo11/Bookself/releases/download/v1.1.1/Bookself-1.1.1.ipa",
+          "size": 44659632,
+          "localizedDescription": "PDF 改为真正的 PDF 阅读器：按原书版式整页渲染，单页翻页与竖向连续滚动可切换，支持捏合缩放与双击放大，界面按 iOS「预览」质感重做（点一下阅读区隐藏工具栏）；顶栏分「文字划线」（选中文字高亮）与「自由划线」（任意手写，扫描件可用）两个工具，橡皮点按删除，每一笔立即保存；跨设备阅读位置改用「章节 + 章内字符位置」锚点恢复，同一进度在 iPhone 与 iPad 落在同一段文字；修复 PDF 打开即把服务器记录从第 46 页覆盖成第 1 页的竞态，PDF 划线改为按条合并并加跨端删除墓碑（一端新增另一端可见、删掉的不复活）；已读完的书重新阅读从旧进度继续并自动取消「已读完」；详情页新增文件大小与位置；书库选中家庭服务器时导入的书籍自动上传到该服务器并创建阅读记录；详情页玻璃按钮整块可点。",
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.1.0",
           "buildVersion": "4",
