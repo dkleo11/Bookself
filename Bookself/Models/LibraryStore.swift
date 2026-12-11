@@ -1251,7 +1251,8 @@ final class LibraryStore: ObservableObject {
     /// 只按 id upsert 会多出一条「同名、进度 0」的副本，而进度 / 书签 / 已读完状态
     /// （记录也按旧 id 存）全留在旧条目上。所以 id 匹配不上时再按「存储文件名尾缀 +
     /// 字节数 + 内容指纹」认一次旧条目，命中就把新副本并回旧 id（见 `legacyDuplicateBook`）。
-    func upsertImported(_ imported: Book) {
+    @discardableResult
+    func upsertImported(_ imported: Book) -> Book {
         var book = imported
         book.origin = .local
         book.remotePath = nil
@@ -1274,6 +1275,82 @@ final class LibraryStore: ObservableObject {
         }
         save()
         extractCover(for: finalBook)
+        return finalBook
+    }
+
+    /// 上传成功后把「本机导入条目」替换成同一路径的服务器书。
+    ///
+    /// - 保留本机导入时间 / 已提取封面 / 阅读状态（重导同一本时不至于清零）；
+    /// - 同一 remotePath 的服务器书已存在时保留它更完整的阅读状态；
+    /// - 删掉 `Documents/Books` 里的导入副本：内容已上传并进 `BookCache`，
+    ///   服务器书的 `fileName` 必须为 nil，否则会留一份永远不会再读的本地文件。
+    @discardableResult
+    func replaceImportedWithServerBook(localBook: Book, serverBook: Book) -> Book {
+        var converted = serverBook
+        let local = books.first(where: { $0.id == localBook.id }) ?? localBook
+        if local.progress > 0 || local.lastOpened != nil || local.isFinished {
+            converted.progress = local.progress
+            converted.progressBeforeFinish = local.progressBeforeFinish
+            converted.isFinished = local.isFinished
+            converted.lastOpened = local.lastOpened
+            converted.pageCount = local.pageCount
+            converted.currentPage = local.currentPage
+        }
+        if converted.coverName == nil { converted.coverName = local.coverName }
+        converted.dateAdded = local.dateAdded
+
+        books.removeAll { $0.id == localBook.id }
+        if let index = books.firstIndex(where: { $0.id == converted.id }) {
+            let existing = books[index]
+            if existing.progress > converted.progress || existing.lastOpened != nil {
+                converted.progress = existing.progress
+                converted.progressBeforeFinish = existing.progressBeforeFinish
+                converted.isFinished = existing.isFinished
+                converted.lastOpened = existing.lastOpened
+                converted.pageCount = existing.pageCount
+                converted.currentPage = existing.currentPage
+            }
+            if converted.coverName == nil { converted.coverName = existing.coverName }
+            converted.dateAdded = min(existing.dateAdded, converted.dateAdded)
+            books[index] = converted
+        } else {
+            books.insert(converted, at: 0)
+        }
+        save()
+        Self.removeStoredFile(local.fileName, keeping: nil)
+        // 服务器首页记录跟上（refreshRemoteLibrary 也会做一次，这里兜底）。
+        scheduleHomeSync(delay: 0.5)
+        return converted
+    }
+
+    /// 导入文件 → 服务器书 的纯改写：id / 路径 / 来源 / 大小一次写全。
+    ///
+    /// id 与 `remoteBook` 使用同一个公式（服务器身份 + `\0` + 远端路径的 SHA-256
+    /// 前 16 字节），另一台设备刷新书库时会算出同一个 id，进度与标注才会落在同一条上。
+    nonisolated static func serverBook(
+        forImported imported: Book,
+        remotePath: String,
+        remoteSize: Int64,
+        shelfIdentity: String,
+        coverName: String? = nil
+    ) -> Book {
+        var book = Book(title: imported.title, author: imported.author)
+        book.id = stableRemoteID(for: shelfIdentity + "\u{0}" + remotePath)
+        book.format = imported.format
+        book.fileName = nil
+        book.remotePath = remotePath
+        book.remoteSize = remoteSize
+        book.remoteShelfIdentity = shelfIdentity
+        book.coverName = coverName ?? imported.coverName
+        book.progress = imported.progress
+        book.pageCount = imported.pageCount
+        book.currentPage = imported.currentPage
+        book.lastOpened = imported.lastOpened
+        book.dateAdded = imported.dateAdded
+        book.isFinished = imported.isFinished
+        book.progressBeforeFinish = imported.progressBeforeFinish
+        book.origin = .server
+        return book
     }
 
     /// 新导入的书覆盖旧条目时保留的阅读状态（导入只换文件与元数据，不重置阅读）。
@@ -1625,7 +1702,7 @@ final class LibraryStore: ObservableObject {
 
     /// Stable across shelf refreshes and devices: the same remote path always
     /// maps to the same book id, so local bookmark/highlight keys don't reset.
-    private static func stableRemoteID(for path: String) -> UUID {
+    nonisolated private static func stableRemoteID(for path: String) -> UUID {
         let digest = SHA256.hash(data: Data(path.utf8))
         let bytes = Array(digest.prefix(16))
         return UUID(uuid: (
