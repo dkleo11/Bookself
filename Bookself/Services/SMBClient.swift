@@ -32,6 +32,13 @@ struct RemoteEntry: Identifiable, Hashable {
     }
 }
 
+/// `attributesOfItem` 的最小投影：墓碑探测只关心「是不是空文件」与「什么时候写的」。
+/// 不直接暴露 `[URLResourceKey: Any]`，避免 Sendable 与调用方的类型耦合。
+struct RemoteFileAttributes: Equatable {
+    let byteCount: Int64
+    let modifiedAt: Date?
+}
+
 enum SMBClientError: LocalizedError {
     case notConfigured
     case connectionFailed(String)
@@ -462,19 +469,32 @@ actor SMBClient {
         }
     }
 
-    /// 远端文件大小（列表里拿不到时补一次）。
-    func fileSize(_ path: String) async throws -> Int64 {
+    /// 远端文件大小 + 最后修改时间（整记录墓碑探测用）。
+    ///
+    /// 单独抽 `fileAttributes` 而不是让调用方先 `fileSize` 再 `list`：墓碑判定要看
+    /// 「文件不存在 / 空文件 / 完整记录」三态，一次 `attributesOfItem` 同时拿到字节数
+    /// 与 mtime，既省一次 SMB 往返，也避免两次调用之间文件被另一台设备改写。
+    /// 文件不存在时抛 `SMBClientError.notFound`，由调用方区分「缺失」与「墓碑」。
+    func fileAttributes(_ path: String) async throws -> RemoteFileAttributes {
         let target = Self.normalizedPath(path)
         do {
             let attributes = try await withManager { manager in
                 try await manager.attributesOfItem(atPath: target)
             }
-            return attributes.fileSize ?? 0
+            return RemoteFileAttributes(
+                byteCount: attributes.fileSize ?? 0,
+                modifiedAt: attributes.contentModificationDate
+            )
         } catch let error as SMBClientError {
             throw error
         } catch {
             throw Self.mapFile(error, path: target)
         }
+    }
+
+    /// 远端文件大小（列表里拿不到时补一次）。
+    func fileSize(_ path: String) async throws -> Int64 {
+        try await fileAttributes(path).byteCount
     }
 
     func write(_ data: Data, to path: String) async throws {

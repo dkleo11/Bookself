@@ -1254,6 +1254,14 @@ struct ReaderView: View {
                 applyRecord(record)
             } else {
                 loadBookmarks()
+                // 服务器记录被删除（墓碑）或本机还没有记录：本机 UserDefaults 里可能
+                // 残留删除前的旧标注。把标注基线设成「当前值」，确保只是打开、没改
+                // 标注时，退出 flush 不会把删除前的标注 / 旧进度重放回服务器；用户
+                // 真的新增或删除标注时签名变化，仍会正常保存（删除后重读可重建）。
+                let legacy = LegacyRecordSeed.legacyAnnotations(bookID: book.id)
+                annotationBaselineHighlights = Set(legacy.highlights.map(\.id))
+                annotationBaselineNotes = Set(legacy.notes.map(\.id))
+                lastAnnotationSignature = annotationSignature()
                 if let legacy = LegacyRecordSeed.legacyPageIndex(bookID: book.id) {
                     recordPageNumber = legacy + 1
                 }

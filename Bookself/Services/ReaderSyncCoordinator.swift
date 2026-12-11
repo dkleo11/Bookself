@@ -813,8 +813,34 @@ final class ReaderSyncCoordinator: ObservableObject {
             }
 
             guard let existing = remote else {
-                // 服务器上没有这本书记录：本机 pending 是唯一副本，按现状直接使用。
-                return meta.readPending(key)?.record
+                // 服务器上没有这本书记录：可能是从未同步过（本机 pending 是唯一副本，
+                // 可以直接用），也可能是 deleteRecord 写下的空文件墓碑。
+                //
+                // 墓碑绝不能直接返回本机 pending：阅读器会拿删除前的旧进度显示，下一次
+                // 保存 / 自动重放再把它推回服务器，等于复活一条已删除的记录。
+                // 探测报错时按「拿不到证据」保守处理（不复活删除），pending 保留在本机。
+                let probe: RecordTombstoneProbe?
+                do {
+                    probe = try await target.store.recordTombstone(bookKey: key)
+                } catch {
+                    NSLog("Bookself: 打开书时墓碑探测失败，保守不恢复本机副本：《\(book.title)》\(error.localizedDescription)")
+                    probe = nil
+                }
+                let opened = Self.openRecordWhenRemoteMissing(
+                    pending: meta.readPending(key)?.record,
+                    tombstone: probe
+                )
+                if opened == nil, case .tombstone? = probe {
+                    // 墓碑压制：本机 pending / baseline 是删除前的旧副本。iOS 的
+                    // `performReaderSave` 会把 pending 当底稿并把 updatedAt 盖成 now，
+                    // 下一次保存 / 标注就会把旧进度推回服务器、顶掉墓碑。删除即删除：
+                    // 旧副本直接清掉，之后用户重新阅读产生的新进度从空记录开始重建。
+                    meta.clearPending(key)
+                    meta.clearBaseline(key)
+                    meta.clearServerStamp(key)
+                    NSLog("Bookself: 打开书发现服务器记录已删除（墓碑），已清本机旧副本：《\(book.title)》")
+                }
+                return opened
             }
 
             if let pending = meta.readPending(key) {
@@ -868,6 +894,74 @@ final class ReaderSyncCoordinator: ObservableObject {
         let record = try await task.value
         guard let record else { return nil }
         return await migratedOnLoad(record, book: book, key: key)
+    }
+
+    /// 打开书时服务器上没有记录：区分「从未同步过」与「删除墓碑」，决定要不要把
+    /// 本机 pending 交给阅读器。
+    ///
+    /// - 文件缺失（`.absent`）：本机是唯一副本，沿用本机记录（首次推送由同步层做）。
+    /// - 墓碑（`.tombstone`）：默认**不返回**本机旧副本。阅读器一旦拿旧进度恢复页码，
+    ///   下一次退出 / 标注保存就会把已删除的记录推回服务器，等于复活。只有本机内容的
+    ///   `updatedAt` 明显晚于墓碑 mtime（删除后重新阅读）才允许交给阅读器；后续保存
+    ///   由推送闸门按同一个 ±2s 窗口放行重建。
+    /// - 探测失败（nil）：拿不到证据，按墓碑保守处理；pending 原样留在磁盘，
+    ///   下次探测成功且本机确有更新时再放行。
+    /// - 文件存在但读不出（`.alive` + `loadRecord` nil）：损坏记录不是删除，维持旧行为。
+    nonisolated static func openRecordWhenRemoteMissing(
+        pending: BookRecord?,
+        tombstone: RecordTombstoneProbe?
+    ) -> BookRecord? {
+        switch tombstone {
+        case .none:
+            return nil
+        case .some(.absent), .some(.alive):
+            return pending
+        case .some(.tombstone(let modifiedAt)):
+            guard let pending, let modifiedAt else { return nil }
+            return BookRecordSyncer.allowsTombstoneRebuild(pending, tombstoneAt: modifiedAt)
+                ? pending
+                : nil
+        }
+    }
+
+    // MARK: - 删除整条阅读记录
+
+    /// 删除这本书的阅读记录：先写服务器墓碑，**确认成功后才清本机副本**。
+    ///
+    /// 本机要清四份东西，缺一份都会让删除在下一轮同步里被复活：
+    /// - `pending` / `baseline`（`RecordDeletionCore`）：还没上传的旧进度与上次同步快照；
+    /// - 拉取指纹：否则下一轮会把刚写的墓碑当「服务器又变了」再拉一次；
+    /// - 服务器不可达时退回本机暂存的记录（`LocalRecordStore`，按 `book.id` 存）。
+    ///
+    /// 墓碑写失败时本机副本必须原样保留——否则既没有删除标记，也丢了唯一一份进度。
+    /// 此时返回 `false`，状态回到「未同步」，用户联网后可以重试。
+    @discardableResult
+    func deleteRecord(book: Book, library: LibraryStore? = nil) async -> Bool {
+        guard let key = bookKey(for: book), let target = makeTarget() else { return false }
+        states[key] = .inProgress
+        let deleted = await serializedValue(key) {
+            guard self.matchesCurrentConfiguration(target.identity) else { return false }
+            let meta = self.metaStore(for: target)
+            let wroteTombstone = await RecordDeletionCore.delete(
+                bookKey: key, remote: target.store, meta: meta
+            )
+            guard wroteTombstone else { return false }
+            meta.clearServerStamp(key)
+            // 退回本机暂存的那份（按 book.id）：留着就是删除前的旧进度，下次服务器
+            // 可达时会被阅读器当作本机记录再推上去。
+            try? await LocalRecordStore.shared.delete(key: book.id.uuidString)
+            return true
+        }
+        if deleted {
+            pendingKeys.remove(key)
+            UserDefaults.standard.set(false, forKey: Self.failureFlagKey(bookID: book.id))
+            states[key] = .notSynced
+            // 记录已经删掉，书架卡片不能继续显示删除前的进度 / 已读完状态。
+            library?.clearReadingState(for: book.id)
+        } else if matchesCurrentConfiguration(target.identity) {
+            states[key] = .notSynced
+        }
+        return deleted
     }
 
     // MARK: - 旧标注偏移迁移（U+FFFC 图标占位符）
@@ -1310,6 +1404,16 @@ final class ReaderSyncCoordinator: ObservableObject {
                 }
                 do {
                     guard let remote = try await target.store.loadRecord(bookKey: key) else {
+                        // 服务器上没有记录：可能是 deleteRecord 写下的墓碑（空文件），
+                        // 也可能是文件缺失。两者都不能应用回书架（把墓碑应用回本机
+                        // 等于把删除又复活）。顺手清掉拉取指纹，否则
+                        // `needsPull(server:baseline:)` 对「无记录」每轮都为 true，
+                        // 每轮白读一次（P2-2）。明确是墓碑（字节数 0）时本机 baseline
+                        // 也失去意义，一并清掉，避免它在下一次同步里当旧改动底稿。
+                        meta.clearServerStamp(key)
+                        if RecordPullGate.isTombstone(serverStamp) {
+                            meta.clearBaseline(key)
+                        }
                         return PullResult(record: nil, applied: false, failed: false)
                     }
                     // 不再用 `remote.updatedAt < baseline.updatedAt` 挡：文件指纹已经

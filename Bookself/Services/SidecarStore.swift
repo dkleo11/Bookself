@@ -500,6 +500,18 @@ enum RecordPullGate {
         guard let baseline else { return true }
         return server.differs(from: baseline)
     }
+
+    /// 服务器上的记录文件是否是删除墓碑（零字节）。
+    ///
+    /// 拉取时 `loadRecord` 把「文件缺失」和「空文件墓碑」都折成 nil；两者的本机处置
+    /// 不同：墓碑代表别的设备**明确删除**了这条记录，本机 baseline 已经没有意义
+    /// （留着会在下一次同步里被当成旧改动底稿）；文件缺失只说明服务器上没有这份
+    /// 记录，baseline 是否保留由调用方决定。指纹拿不到（目录列表失败）按「不是
+    /// 墓碑」处理，保守保留本机副本。
+    static func isTombstone(_ server: RemoteFileStamp?) -> Bool {
+        guard let server else { return false }
+        return server.byteCount == 0
+    }
 }
 
 /// 阅读计划写入的纯决策层：SMB 不可单测，把「写前合并 / 回读确认」抽出来锁定。
@@ -783,6 +795,28 @@ struct CorruptSidecarError: LocalizedError, Equatable {
         "服务器上的记录文件已损坏（\(path)）：\(reason)"
     }
 }
+
+/// 远端整记录文件的三态探测结果。
+///
+/// `SidecarStore.loadRecord` 对「文件不存在」与「空文件墓碑」都返回 nil，两者语义却完全
+/// 相反：缺失可以首推本机记录，墓碑代表**别的设备删除了这条记录**，推上去就等于复活。
+/// 墓碑还需要 mtime 判断「本机进度是不是删除后重新读出来的新内容」（一次性压制）。
+enum RecordTombstoneProbe: Equatable {
+    /// 文件不存在：不是墓碑（新书 / 从未同步过）。
+    case absent
+    /// 完整记录。
+    case alive
+    /// 空文件墓碑；`modifiedAt` 是服务器给的删除写入时间（拿不到时为 nil，保守压制）。
+    case tombstone(modifiedAt: Date?)
+}
+
+/// 墓碑「一次性压制」的重建容忍窗口（秒），与 Android
+/// `TOMBSTONE_REBUILD_TOLERANCE_MS = 2_000L` 同值。
+///
+/// 本机 pending 的 `updatedAt` 与服务器文件的 mtime 来自两个时钟，2 秒只吸收正常 NTP
+/// 抖动：本机进度晚于 `mtime + 2s` 才认为用户是删除之后重新阅读，允许覆盖重建；
+/// 否则继续压制（删除即删除，旧副本不得复活）。
+let tombstoneRebuildTolerance: TimeInterval = 2
 
 /// Reads/writes records over SMB. Records live in the books folder so that
 /// other devices pointing at the same folder see the same progress/notes.
@@ -1194,17 +1228,40 @@ actor SidecarStore: SidecarRemote {
         return tieBreak(a) >= tieBreak(b) ? a : b
     }
 
+    /// 探测 records/<bookKey>.json 的三态。一次 `attributesOfItem` 同时拿到字节数与
+    /// mtime：`loadRecord` 已经读过内容，但「空文件」到底是删除墓碑还是从未有过记录，
+    /// 必须靠「文件是否存在」区分。
+    ///
+    /// IO 失败（连不上 / 权限）原样抛出，让调用方按「拿不到证据」保守压制；只有
+    /// 文件不存在才返回 `.absent`。
+    func recordTombstone(bookKey: String) async throws -> RecordTombstoneProbe {
+        do {
+            let attributes = try await client.fileAttributes(recordPath(for: bookKey))
+            return attributes.byteCount == 0
+                ? .tombstone(modifiedAt: attributes.modifiedAt)
+                : .alive
+        } catch let error as SMBClientError {
+            if case .notFound = error { return .absent }
+            throw error
+        }
+    }
+
     /// SMBClient 没有删除 API，所以这里写一个空文件当墓碑：`loadRecord` 见到空数据
-    /// 就返回 nil，等价于“没有记录”。尽力而为——离线、没权限都不往外抛，
-    /// 调用方不需要为删除失败兜底（下次保存会重新写回完整记录）。
-    func deleteRecord(bookKey: String) async throws {
+    /// 就返回 nil，等价于“没有记录”。
+    ///
+    /// @return true 仅当远端确认写入。调用方（`RecordDeletionCore` / 协调器）**只能**
+    /// 在 true 时清本机镜像 / pending / baseline：墓碑没写上还清本机副本，等于既没有
+    /// 删除标记、也丢了唯一一份进度。
+    @discardableResult
+    func deleteRecord(bookKey: String) async -> Bool {
         do {
             // 空文件也走原子写：半份墓碑会让别的设备读到损坏内容而不是「已删除」。
             try await client.writeAtomically(Data(), to: recordPath(for: bookKey))
+            return true
         } catch {
-            // 尽力而为：墓碑写不上不阻塞调用方（下次保存会重新写回完整记录），
-            // 但留下日志，避免「删了又回来」完全无线索。
+            // 异常不抛给 UI：删除失败时本机副本原样保留，下次可以重试；只留日志。
             NSLog("Bookself: 记录墓碑写入失败：\(error.localizedDescription)")
+            return false
         }
     }
 
@@ -1898,11 +1955,51 @@ protocol SidecarRemote: Sendable {
     ///
     /// 默认实现回落到 `saveRecord`，内存 fake 无需重写（与 Android `SidecarRemote` 同构）。
     func saveRecordPreferScalars(_ record: BookRecord) async throws
+
+    /// 探测整记录文件：缺失 / 完整记录 / 空文件墓碑（附 mtime）。
+    ///
+    /// 默认 `.absent`：内存 fake 没有文件系统，旧行为「缺失可首推」保持不变。
+    /// 真实实现必须区分三态——把墓碑当缺失会让已删除的记录被本机旧副本推回去复活。
+    func recordTombstone(bookKey: String) async throws -> RecordTombstoneProbe
+
+    /// 写整记录删除墓碑（空文件）。@return true 仅当远端确认写入。
+    ///
+    /// 默认 false：fake / 只读远端不删。调用方**只能在 true 时**清本机副本，
+    /// 否则既没有墓碑、也没有本机唯一一份进度。
+    func deleteRecord(bookKey: String) async -> Bool
 }
 
 extension SidecarRemote {
     func saveRecordPreferScalars(_ record: BookRecord) async throws {
         try await saveRecord(record)
+    }
+
+    func recordTombstone(bookKey: String) async throws -> RecordTombstoneProbe { .absent }
+
+    func deleteRecord(bookKey: String) async -> Bool { false }
+}
+
+/// 删除整条阅读记录的纯逻辑（可单测）：先写远端墓碑，**确认成功后才清本机副本**。
+///
+/// 为什么必须清本机镜像 / pending / baseline：只写墓碑的话，删除前最后一页还留在
+/// baseline / pending 里，下一轮同步看到 `remote == nil` 会把它当成「删除后重新读出的
+/// 新进度」，在墓碑 mtime 之后覆盖重建——删除等于没删（Android `deleteRecord` 同源）。
+///
+/// 墓碑写失败时本机副本必须原样保留：否则既没有删除标记，也丢了唯一一份进度。
+enum RecordDeletionCore {
+    @discardableResult
+    static func delete(
+        bookKey: String,
+        remote: any SidecarRemote,
+        meta: any SyncMetaStore
+    ) async -> Bool {
+        guard await remote.deleteRecord(bookKey: bookKey) else {
+            NSLog("Bookself: 删除阅读记录：远端墓碑写入失败，本机副本保留：\(bookKey)")
+            return false
+        }
+        meta.clearPending(bookKey)
+        meta.clearBaseline(bookKey)
+        return true
     }
 }
 
@@ -2224,6 +2321,33 @@ actor BookRecordSyncer {
         return await execute(bookKey, plan, remoteNow)
     }
 
+    /// 墓碑压制时返回的固定原因（任务契约要求 `.notSyncable("记录已删除")`）。
+    static let tombstoneSuppressedReason = "记录已删除"
+
+    /// 墓碑「一次性压制」判据：本机**内容时间**是否晚于墓碑 mtime + 容忍窗口。
+    ///
+    /// 必须在 `execute` 把 `updatedAt` 改成「写入时刻（now）」之前判断：pending 的
+    /// `updatedAt` 是用户最后一次读这份内容的时间，也是区分「删除前旧副本」与
+    /// 「删除后重新阅读」的唯一证据；用 now() 比会把所有旧副本都判成新内容。
+    /// mtime 不可用 → false（保守压制：没有证据就不复活删除）。
+    static func allowsTombstoneRebuild(_ record: BookRecord, tombstoneAt: Date?) -> Bool {
+        guard let tombstoneAt else { return false }
+        return record.updatedAt > tombstoneAt.addingTimeInterval(tombstoneRebuildTolerance)
+    }
+
+    /// 远端墓碑探测（只在 `remoteNow == nil` 的 push 决策点调用）。
+    ///
+    /// 探测报错 → 保守压制：读不到墓碑状态时继续写远端，可能把另一台设备刚删除的
+    /// 记录用本机旧副本复活。返回 nil 表示压制。
+    private func tombstoneProbe(_ bookKey: String) async -> RecordTombstoneProbe? {
+        do {
+            return try await remote.recordTombstone(bookKey: bookKey)
+        } catch {
+            NSLog("Bookself: 墓碑探测失败，保守压制本次推送（不复活删除）：\(bookKey) \(error.localizedDescription)")
+            return nil
+        }
+    }
+
     private func execute(_ bookKey: String, _ plan: SyncPlan, _ remoteNow: BookRecord?) async -> SyncOutcome {
         switch plan {
         case .upToDate(let record), .pull(let record):
@@ -2231,6 +2355,26 @@ actor BookRecordSyncer {
 
         case .push(let record):
             var toWrite = Self.cleanedForWrite(record)
+            // 墓碑闸门：`loadRecord` 对「文件缺失」与「空文件墓碑」都返回 nil，planner
+            // 对 remote == nil 一律 Push，guardedSave 也因读不到记录而放行——所有推送
+            // 路径（阅读器保存 / 手动同步 / pending 重放）都会把已删除的记录推回去复活。
+            // 只认墓碑空文件：缺失文件 `.absent` 仍按首推（新书不能一律当墓碑）。
+            if remoteNow == nil {
+                guard let probe = await tombstoneProbe(bookKey) else {
+                    remember(bookKey, .notSyncable)
+                    return .notSyncable(reason: Self.tombstoneSuppressedReason)
+                }
+                if case .tombstone(let modifiedAt) = probe {
+                    guard Self.allowsTombstoneRebuild(toWrite, tombstoneAt: modifiedAt) else {
+                        NSLog("Bookself: 服务器上这本书的记录已删除（墓碑），本机副本不晚于墓碑 mtime，本次不推送：\(bookKey)")
+                        // 不写远端、不 commitSynced、不推进 baseline；pending 原样保留，
+                        // 下次用户真的读到更晚的进度时再按 mtime 放行重建。
+                        remember(bookKey, .notSyncable)
+                        return .notSyncable(reason: Self.tombstoneSuppressedReason)
+                    }
+                    NSLog("Bookself: 本机进度晚于墓碑 mtime（删除后重新阅读），允许覆盖重建：\(bookKey)")
+                }
+            }
             toWrite.updatedAt = now()
             if toWrite.deviceName.isEmpty { toWrite.deviceName = deviceName() }
             switch await guardedSave(bookKey, toWrite, expected: remoteNow) {

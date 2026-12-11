@@ -164,7 +164,9 @@ struct ServerRecordStore: RecordBackend {
     }
 
     func delete(key: String) async throws {
-        try await store.deleteRecord(bookKey: key)
+        // SMB 没有删除 API，写零字节墓碑即「已删除」；返回值仅供协调器确认是否落盘，
+        // 这个通用后端删除入口没有调用方需要结果，吞掉即可。
+        _ = await store.deleteRecord(bookKey: key)
     }
 }
 

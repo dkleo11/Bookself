@@ -602,6 +602,28 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    /// 删除一本书的阅读记录后，把书架上的阅读状态一并清空。
+    ///
+    /// 记录已经从服务器（墓碑）和本机（pending / baseline / 退回记录）删掉，卡片不能
+    /// 继续显示删除前的进度 / 最近打开 / 已读完：否则用户看到的还是「读到 80%」，
+    /// 而且下一次「已读完」切换会把旧进度当成 `progressBeforeFinish` 又写回 home.json。
+    ///
+    /// 只清本机展示状态，不写服务器；`deleteRecord` 确认墓碑写成功后才调用。
+    func clearReadingState(for bookID: UUID) {
+        guard let idx = books.firstIndex(where: { $0.id == bookID }) else { return }
+        books[idx].progress = 0
+        books[idx].currentPage = 0
+        books[idx].lastOpened = nil
+        books[idx].isFinished = false
+        books[idx].progressBeforeFinish = nil
+        clearFinishedStateDate(bookID)
+        save()
+        if books[idx].originResolved == .server {
+            Task { [weak self] in await self?.publishLocalHomeIndexChange() }
+            scheduleHomeSync()
+        }
+    }
+
     // MARK: - Finished-state timestamp (per book)
 
     /// 每本书「已读完状态」的最后修改时间。iOS 的 `Book` 模型（不在本次改动
@@ -630,6 +652,15 @@ final class LibraryStore: ObservableObject {
     private func setFinishedStateDate(_ id: UUID, _ date: Date) {
         var map = finishedStateMap()
         map[id.uuidString] = date.timeIntervalSince1970
+        finishedStateStore = map
+        defaults.set(map, forKey: finishedStateKey)
+        finishedRevision &+= 1
+    }
+
+    /// 删除一本书的「已读完状态」时间戳（记录删除时调用）。
+    private func clearFinishedStateDate(_ id: UUID) {
+        var map = finishedStateMap()
+        guard map.removeValue(forKey: id.uuidString) != nil else { return }
         finishedStateStore = map
         defaults.set(map, forKey: finishedStateKey)
         finishedRevision &+= 1
