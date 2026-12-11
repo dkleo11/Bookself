@@ -281,6 +281,24 @@ final class ServerSettingsStore: ObservableObject {
         profiles.first(where: { $0.id == id })
     }
 
+    // MARK: - Display names
+
+    /// 服务器身份 → 服务器显示名；找不到（服务器已删除 / 老书没有身份）返回 nil。
+    func displayName(forShelfIdentity identity: String?) -> String? {
+        guard let identity = identity?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !identity.isEmpty else { return nil }
+        return profiles.first {
+            ReaderSyncCoordinator.identity(for: $0) == identity
+        }?.displayName
+    }
+
+    /// 书的作者栏来源名：本机书固定「本机」；服务器书按 `remoteShelfIdentity`
+    /// 找回对应 profile 的显示名，找不到（服务器已删除 / 无身份老书）回退「服务器」。
+    func sourceDisplayName(for book: Book) -> String {
+        if book.originResolved == .local { return "本机" }
+        return displayName(forShelfIdentity: book.remoteShelfIdentity) ?? "服务器"
+    }
+
     // MARK: - Persistence
 
     private func persistActiveSettings() {
