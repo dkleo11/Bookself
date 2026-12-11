@@ -71,12 +71,12 @@ enum ReaderPageLogic {
         let safeProgress = progress.isFinite ? min(max(progress, 0), 1) : 0
         let primary = restorePosition(pageNumber: pageNumber, progress: safeProgress, pageCount: count)
         guard let locatorPage, locatorPage >= 0, locatorPage < count else { return primary }
-        // progress 缺失：locator 是唯一精确来源（上一版可能只写 `page:`，
-        // 也可能只写了 locator），此时必须按字符落页，不能退回第一页。
-        if safeProgress <= 0 { return locatorPage }
-        let tolerance = max(2, Int((Double(count) * locatorProgressTolerance).rounded()))
-        if abs(locatorPage - primary) <= tolerance { return locatorPage }
-        return primary
+        // locator 是「章节 key + 章内字符偏移」，与排版无关，是跨设备唯一精确锚点。
+        // progress 是「页数比例」，不同排版的页数分布不均（起章另起页、插图页），
+        // 实测同一 46% 在 iPad 落到「第五章 1/14」、iPhone 落到「第六章 5/14」，
+        // 差一整章。所以只要 locator 解析成功（quote 校验通过、锚点逐页），
+        // 就以它为准；progress / page 只在 locator 缺失、解析失败或越界时兜底。
+        return locatorPage
     }
 
     /// progress = 已读页数 / 总页数（页脚、书库卡片与记录都用这个口径）。

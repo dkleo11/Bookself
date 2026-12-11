@@ -967,7 +967,10 @@ final class LibraryStore: ObservableObject {
     /// 阅读位置只接受「比本机更晚打开」的条目，本机刚读过的书不会被另一台设备的
     /// 旧记录盖回去；已读完状态独立决胜，只接受「比本机已知状态修改时间更新」的
     /// 条目，所以取消已读也能跨端生效，且普通翻页不会把远端更新的完成状态冲掉。
-    private func applyHomeIndex(_ index: HomeIndex, identity: String) {
+    ///
+    /// internal 而非 private：进度方向（home 镜像不倒退本机已确定进度）要能被
+    /// `ReaderProgressRestoreTests` 直接锁定，避免再靠 UI 复现。
+    func applyHomeIndex(_ index: HomeIndex, identity: String) {
         var changed = false
         // 按 remotePath 建一次索引：原实现对每条记录都 `firstIndex(where:)` 扫全库，
         // 274 条记录 × 279 本书 ≈ 7.6 万次字符串比较，且每条记录新建 ISO8601 解析器。
