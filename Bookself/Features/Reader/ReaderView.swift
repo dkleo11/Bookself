@@ -762,6 +762,8 @@ struct ReaderView: View {
                     .foregroundStyle(.white)
                     .frame(width: 140, height: 44)
                     .background(BooksTheme.accent, in: Capsule())
+                    // 命中区 = 整块实心胶囊，不只是「返回」两个字。
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .padding(.top, 6)
@@ -1174,6 +1176,7 @@ struct ReaderView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .frame(width: 30, height: 30)
                             .background(.quaternary, in: Circle())
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -2601,8 +2604,9 @@ struct ReaderView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(tint)
                 .frame(width: 44, height: 44)
-                .contentShape(Circle())
                 .modifier(OfficialGlassCircle())
+                // 命中区必须写在玻璃之后：整块玻璃圆都要可点，不能只有符号本身。
+                .glassHitArea(.circle)
         }
         .buttonStyle(.plain)
     }
@@ -2613,8 +2617,8 @@ struct ReaderView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.primary)
                 .frame(width: ReaderFooterLayout.buttonSize, height: ReaderFooterLayout.buttonSize)
-                .contentShape(Circle())
                 .modifier(OfficialGlassCircle())
+                .glassHitArea(.circle)
         }
         .buttonStyle(.plain)
     }
@@ -3336,6 +3340,8 @@ struct ReaderMenuPopover: View {
                     .font(.system(size: 13))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 每个格子整块可点：只靠图标/文字的字形框会让格子四周变死区。
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)
@@ -3449,6 +3455,8 @@ struct ReaderSettingsPanel: View {
                     Text("小")
                         .font(.system(size: 16))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        // 半块胶囊整片可点，而不是只有「小」字本身。
+                        .contentShape(Rectangle())
                 }
                 Rectangle()
                     .fill(.primary.opacity(0.15))
@@ -3460,6 +3468,7 @@ struct ReaderSettingsPanel: View {
                     Text("大")
                         .font(.system(size: 24))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
                 }
             }
             .frame(height: 40)
@@ -3478,6 +3487,8 @@ struct ReaderSettingsPanel: View {
                     Image(systemName: "rectangle.portrait.and.arrow.right")
                         .font(.system(size: 16))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        // 半个胶囊都是命中区，不是只有图标本身。
+                        .contentShape(Rectangle())
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
@@ -3503,6 +3514,7 @@ struct ReaderSettingsPanel: View {
             Image(systemName: "circle.lefthalf.filled")
                 .font(.system(size: 16))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)
@@ -3515,6 +3527,7 @@ struct ReaderSettingsPanel: View {
             Image(systemName: symbol)
                 .font(.system(size: 16))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)
@@ -3598,6 +3611,8 @@ struct ReaderSettingsPanel: View {
             .frame(maxWidth: isRegular ? 380 : .infinity)
             .frame(height: 48)
             .background(.quaternary, in: Capsule())
+            // 整条胶囊可点：Text/Image 的字形框之外也是命中区。
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)

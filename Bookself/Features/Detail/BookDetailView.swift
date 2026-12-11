@@ -228,7 +228,8 @@ struct BookDetailView: View {
                 .foregroundStyle(tint)
                 .frame(width: BooksTheme.Metric.headerCircle, height: BooksTheme.Metric.headerCircle)
                 .modifier(OfficialGlassCircle())
-                .contentShape(Circle())
+                // 命中区 = 整块玻璃圆；只靠 Image 时只有符号本身能点。
+                .glassHitArea(.circle)
         }
         .buttonStyle(.plain)
         // 纯图标按钮：VoiceOver 只会读符号名，必须显式给出语义。
@@ -248,6 +249,9 @@ struct BookDetailView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
                 .modifier(OfficialGlassTintedCapsule(tint: BooksTheme.accent))
+                // 命中区 = 整块玻璃胶囊。以前缺这一行：label 只有 Text，
+                // 命中测试只落在「继续阅读」四个字的字形框上，胶囊其余部分全是死区。
+                .glassHitArea(.capsule)
         }
         .buttonStyle(.plain)
         .disabled(isPreparing || isDownloading)
@@ -276,7 +280,7 @@ struct BookDetailView: View {
             .frame(maxWidth: .infinity)
             .frame(height: 46)
             .modifier(OfficialGlassCapsule(interactive: true))
-            .contentShape(Capsule())
+            .glassHitArea(.capsule)
         }
         .buttonStyle(.plain)
         .disabled(isDownloading)
@@ -311,7 +315,7 @@ struct BookDetailView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 46)
                 .modifier(OfficialGlassCapsule(interactive: true))
-                .contentShape(Capsule())
+                .glassHitArea(.capsule)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("标记为已读完")

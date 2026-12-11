@@ -708,7 +708,8 @@ private struct LibraryCircleButton: View {
             .frame(width: BooksTheme.Metric.headerCircle, height: BooksTheme.Metric.headerCircle)
             // 顶部圆钮 = 页面 chrome：官方玻璃圆钮（iOS 26 系统 Liquid Glass，旧系统 system material）。
             .modifier(OfficialGlassCircle())
-            .contentShape(Circle())
+            // 整块玻璃圆可点：Menu / Picker / Button 都靠 label 自己的 contentShape 定命中区。
+            .glassHitArea(.circle)
     }
 }
 
@@ -995,6 +996,8 @@ private struct LibraryEmptyShelf: View {
                             .frame(minWidth: 120, minHeight: 44)
                             // 主行动钮走官方「强调色 tint 玻璃胶囊」，不画实心色块。
                             .modifier(OfficialGlassTintedCapsule(tint: BooksTheme.accent))
+                            // 命中区 = 整块胶囊：空书库的「重新载入」以前也只有文字能点。
+                            .glassHitArea(.capsule)
                     }
                     .buttonStyle(.plain)
                     .padding(.top, 4)
@@ -1204,6 +1207,8 @@ private struct LibraryCollectionsSheet: View {
                         .frame(width: 32, height: 32)
                         // 关sheet的圆钮也是 chrome：官方玻璃圆钮，保持 32pt 热区不变。
                         .modifier(OfficialGlassCircle())
+                        // 32pt 圆里只有 13pt 的 × 是字形区，补上整圆命中区。
+                        .glassHitArea(.circle)
                 }
                 .buttonStyle(.plain)
             }

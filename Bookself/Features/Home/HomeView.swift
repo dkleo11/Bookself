@@ -558,6 +558,8 @@ private struct HomeEmptyShelf: View {
                         .foregroundStyle(BooksTheme.accent)
                         .frame(minWidth: 120, minHeight: 44)
                         .background(BooksTheme.accent.opacity(0.10), in: Capsule())
+                        // 命中区 = 整块胶囊，不只是文字。
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 4)
