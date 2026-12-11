@@ -1,4 +1,5 @@
 import Foundation
+import CoreText
 
 /// 字体文件自身的 `name` / `OS/2` 表读取结果。
 ///
@@ -243,5 +244,158 @@ enum FontNameTable {
         guard offset >= 0, offset + 3 < data.count else { return 0 }
         return Int(data[offset]) << 24 | Int(data[offset + 1]) << 16
             | Int(data[offset + 2]) << 8 | Int(data[offset + 3])
+    }
+}
+
+// MARK: - 随包字体登记
+
+/// 一份随包字体资源：文件、实测 PostScript 名、真实族名与许可证文本。
+///
+/// 所有名字都来自字体文件自身的 `name` 表（2026-12 用 fontTools 实测），
+/// 不按文件名猜：
+/// - `NotoSerifCJKsc-Regular.otf` → family「Noto Serif CJK SC」，
+///   PostScript「NotoSerifCJKsc-Regular」，OS/2 fsType=0，许可 SIL OFL 1.1。
+/// - `ChillRoundGothic-Regular.ttf` → family「Chill Round Gothic」/「寒蝉圆黑体」/
+///   「寒蟬圓黑體」，PostScript「ChillRoundGothic_Regular」（下划线，不是连字符），
+///   OS/2 fsType=0，许可 SIL OFL 1.1。
+/// - `LXGWWenKai-Regular.ttf` → family「LXGW WenKai」，PostScript
+///   「LXGWWenKai-Regular」，OS/2 fsType=0，许可 SIL OFL 1.1。
+struct BundledFontAsset: Equatable, Sendable {
+    let optionId: String
+    let fileName: String
+    let postScriptName: String
+    /// 族名候选（英文 + 中文），登记后用它们核对取到的是不是这份文件里的字。
+    let familyNames: [String]
+    let licenseFileName: String
+
+    var resourceBaseName: String { (fileName as NSString).deletingPathExtension }
+    var resourceExtension: String { (fileName as NSString).pathExtension }
+}
+
+/// 随包字体文件的登记（与 `BookselfApp.BundledFonts` 的 LXGW 登记同一口径，
+/// 额外覆盖宋体 / 圆体）。登记失败不抛错、不崩：返回原因，让解析链回退系统字体。
+enum BundledFontRegistry {
+    struct Registration: Equatable, Sendable {
+        let asset: BundledFontAsset
+        let url: URL?
+        let isRegistered: Bool
+        /// 不可用时的明确原因（日志 / 测试据此说明为什么回退）。
+        let failureReason: String?
+    }
+
+    static let assets: [BundledFontAsset] = [
+        BundledFontAsset(
+            optionId: ReaderFontCatalog.kaitiId,
+            fileName: "LXGWWenKai-Regular.ttf",
+            postScriptName: "LXGWWenKai-Regular",
+            familyNames: ["LXGW WenKai", "霞鹜文楷", "霞鶩文楷"],
+            licenseFileName: "OFL-LXGWWenKai.txt"
+        ),
+        BundledFontAsset(
+            optionId: ReaderFontCatalog.songtiId,
+            fileName: "NotoSerifCJKsc-Regular.otf",
+            postScriptName: "NotoSerifCJKsc-Regular",
+            familyNames: ["Noto Serif CJK SC", "思源宋体", "思源宋體"],
+            licenseFileName: "OFL-NotoSerifCJKsc.txt"
+        ),
+        BundledFontAsset(
+            optionId: ReaderFontCatalog.yuantiId,
+            fileName: "ChillRoundGothic-Regular.ttf",
+            postScriptName: "ChillRoundGothic_Regular",
+            familyNames: ["Chill Round Gothic", "寒蝉圆黑体", "寒蟬圓黑體"],
+            licenseFileName: "ChillRoundGothic-OFL.txt"
+        ),
+    ]
+
+    private static let lock = NSLock()
+    private static var cached: [Registration]?
+
+    /// 目录 / 菜单第一次访问时调用：每个进程只登记一次，重复调用直接复用结果。
+    @discardableResult
+    static func ensureRegistered(bundle: Bundle = .main) -> [Registration] {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached { return cached }
+        let results = registerAll(bundle: bundle)
+        cached = results
+        return results
+    }
+
+    /// 逐份登记并核对：返回的 `isRegistered` 以「按 PostScript 名能取到真字形」为准，
+    /// 不只信 `CTFontManagerRegisterFontsForURL` 的返回值（重复注册是正常重扫）。
+    @discardableResult
+    static func registerAll(bundle: Bundle = .main) -> [Registration] {
+        assets.map { register($0, bundle: bundle) }
+    }
+
+    static func asset(forOptionId optionId: String) -> BundledFontAsset? {
+        assets.first { $0.optionId == optionId }
+    }
+
+    static func registration(forOptionId optionId: String,
+                             bundle: Bundle = .main) -> Registration? {
+        ensureRegistered(bundle: bundle).first { $0.asset.optionId == optionId }
+    }
+
+    static func resourceURL(forFileNamed fileName: String, in bundle: Bundle = .main) -> URL? {
+        let base = (fileName as NSString).deletingPathExtension
+        let ext = (fileName as NSString).pathExtension
+        if let url = bundle.url(forResource: base, withExtension: ext) { return url }
+        return bundle.url(forResource: base, withExtension: ext, subdirectory: "Fonts")
+    }
+
+    static func licenseURL(for asset: BundledFontAsset, bundle: Bundle = .main) -> URL? {
+        resourceURL(forFileNamed: asset.licenseFileName, in: bundle)
+    }
+
+    /// 单份字体：定位资源 → 注册 → 按 PostScript 名核对真字形。任何一步失败都返回原因。
+    static func register(_ asset: BundledFontAsset, bundle: Bundle = .main) -> Registration {
+        guard let url = resourceURL(forFileNamed: asset.fileName, in: bundle) else {
+            let reason = "App 包内缺少 \(asset.fileName)（资源没有打进构建）"
+            NSLog("Bookself: 随包字体登记失败 \(asset.fileName)：\(reason)")
+            return Registration(asset: asset, url: nil, isRegistered: false,
+                                failureReason: reason)
+        }
+
+        var error: Unmanaged<CFError>?
+        _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
+        // 重复登记（105 / 305）是正常重扫，不算失败；真正能否用由下面的字形核对决定。
+        var registrationNote: String?
+        if let cfError = error?.takeRetainedValue() {
+            let nsError = cfError as Error as NSError
+            let tolerated = nsError.code == CTFontManagerError.alreadyRegistered.rawValue
+                || nsError.code == 305
+            if !tolerated {
+                registrationNote = "\(nsError.domain) \(nsError.code)"
+            }
+        }
+
+        if let failure = verificationFailure(for: asset) {
+            let reason = registrationNote.map { "\(failure)；注册返回：\($0)" } ?? failure
+            NSLog("Bookself: 随包字体登记失败 \(asset.fileName)：\(reason)")
+            return Registration(asset: asset, url: url, isRegistered: false,
+                                failureReason: reason)
+        }
+        return Registration(asset: asset, url: url, isRegistered: true, failureReason: nil)
+    }
+
+    /// 登记核对：必须拿到 PostScript 名严格一致的字体，且族名属于文件声明的族。
+    /// 缺字体时 CoreText 会返回一个占位 / 回退字体，这两项都能把它拆穿。
+    private static func verificationFailure(for asset: BundledFontAsset) -> String? {
+        let probe = CTFontCreateWithName(asset.postScriptName as CFString, 12, nil)
+        let actualPostScript = CTFontCopyPostScriptName(probe) as String
+        let expected = ReaderFontCatalog.normalizedToken(asset.postScriptName)
+        guard ReaderFontCatalog.normalizedToken(actualPostScript) == expected else {
+            return "按 PostScript 名取不到真字形（期望 \(asset.postScriptName)，实际 \(actualPostScript)）"
+        }
+
+        let actualFamily = CTFontCopyFamilyName(probe) as String
+        let familyToken = ReaderFontCatalog.normalizedToken(actualFamily)
+        let expectedFamilies = asset.familyNames.map(ReaderFontCatalog.normalizedToken)
+        // 要求族名严格命中（占位字体的族名就是被请求的 PostScript 名，会多出 Regular 尾巴）。
+        guard expectedFamilies.contains(where: { !$0.isEmpty && $0 == familyToken }) else {
+            return "登记后的族名与文件不符（期望 \(asset.familyNames.joined(separator: " / "))，实际 \(actualFamily)）"
+        }
+        return nil
     }
 }

@@ -20,7 +20,7 @@ struct ReaderFontOption: Identifiable, Equatable, Sendable {
     /// `ReaderFontLibrary.importFont(from:)`，不经过这里的特征词，
     /// 因此不会再写死某一个商业字体名。
     let importTokens: [String]
-    /// 是否随构建内置（目前只有 OFL 楷体）。
+    /// 是否随构建内置（宋体 / 圆体 / 楷体均为随包 OFL 字体文件）。
     let bundledInBuild: Bool
     /// 面板上的一句话说明（实际用的是哪一款字）。
     let detail: String
@@ -119,7 +119,11 @@ enum ReaderFontCatalog {
         return retiredSlotTokens[canonical.lowercased()]
     }
 
-    static let options: [ReaderFontOption] = [
+    static let options: [ReaderFontOption] = {
+        // 随包字体（宋体 / 圆体 / 楷体）在这里登记一次：目录是启动扫描、字体菜单、
+        // 测试共同的最早入口，BookselfApp 只管历史上的 LXGW 登记；登记本身幂等。
+        BundledFontRegistry.ensureRegistered()
+        return [
         ReaderFontOption(
             id: systemId,
             label: "系统默认",
@@ -133,12 +137,14 @@ enum ReaderFontCatalog {
         ReaderFontOption(
             id: songtiId,
             label: "宋体",
-            menuLabel: "宋体（Songti SC）",
-            regularNames: ["STSongti-SC-Regular", "SongtiSC-Regular"],
-            boldNames: ["STSongti-SC-Bold", "SongtiSC-Bold"],
+            menuLabel: "宋体（思源宋体 SC）",
+            // 首选随包思源宋体（OFL 1.1），系统 Songti SC 只作额外 fallback：
+            // 模拟器 / 未预装字体的设备也必须能画出真实宋体字形。
+            regularNames: ["NotoSerifCJKsc-Regular", "STSongti-SC-Regular", "SongtiSC-Regular"],
+            boldNames: ["STSongti-SC-Bold", "SongtiSC-Bold", "NotoSerifCJKsc-Regular"],
             importTokens: [],
-            bundledInBuild: false,
-            detail: "系统衬线体 Songti SC"
+            bundledInBuild: true,
+            detail: "内置思源宋体 SC（OFL 1.1）"
         ),
         ReaderFontOption(
             id: pingfangId,
@@ -153,12 +159,14 @@ enum ReaderFontCatalog {
         ReaderFontOption(
             id: yuantiId,
             label: "圆体",
-            menuLabel: "圆体（Yuanti SC）",
-            regularNames: ["STYuanti-SC-Regular", "YuantiSC-Regular"],
-            boldNames: ["STYuanti-SC-Bold", "YuantiSC-Bold"],
+            menuLabel: "圆体（寒蝉圆体）",
+            // 首选随包寒蝉圆体（OFL 1.1），系统 Yuanti SC 只作额外 fallback。
+            // 注意实测 PostScript 名是下划线形式 `ChillRoundGothic_Regular`。
+            regularNames: ["ChillRoundGothic_Regular", "STYuanti-SC-Regular", "YuantiSC-Regular"],
+            boldNames: ["STYuanti-SC-Bold", "YuantiSC-Bold", "ChillRoundGothic_Regular"],
             importTokens: [],
-            bundledInBuild: false,
-            detail: "系统圆体 Yuanti SC"
+            bundledInBuild: true,
+            detail: "内置寒蝉圆体（OFL 1.1）"
         ),
         ReaderFontOption(
             id: kaitiId,
@@ -189,7 +197,8 @@ enum ReaderFontCatalog {
             boldNames: ["Palatino-Bold", "Palatino-Roman"],
             importTokens: [], bundledInBuild: false, detail: "系统字体 Palatino"
         ),
-    ]
+        ]
+    }()
 
     static func option(id: String?) -> ReaderFontOption? {
         let key = id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
