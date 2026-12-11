@@ -1836,6 +1836,7 @@ enum RecordSyncFormat {
         if !record.bookmarks.isEmpty { parts.append("\(record.bookmarks.count) 个书签") }
         if !record.notes.isEmpty { parts.append("\(record.notes.count) 条笔记") }
         if !record.highlights.isEmpty { parts.append("\(record.highlights.count) 处标注") }
+        if let marks = record.pdfMarks, !marks.isEmpty { parts.append("\(marks.count) 处 PDF 划线") }
         return parts.isEmpty ? "没有书签或笔记" : parts.joined(separator: " · ")
     }
 }

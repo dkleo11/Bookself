@@ -7,6 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		C1F110030000000000000001 /* PDFMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F110020000000000000001 /* PDFMark.swift */; };
+		C1F110030000000000000002 /* PDFReaderController.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F110020000000000000002 /* PDFReaderController.swift */; };
+		C1F110030000000000000003 /* PDFKitStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F110020000000000000003 /* PDFKitStage.swift */; };
+		C1F110030000000000000004 /* PDFReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F110020000000000000004 /* PDFReaderView.swift */; };
+		C1F110030000000000000005 /* PDFMarkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F110020000000000000005 /* PDFMarkTests.swift */; };
 		0550ECF1668E07A28FD383CB /* ReaderFontLibraryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DC55526EF91C40A876BF91C /* ReaderFontLibraryTests.swift */; };
 		0734CC23AB0F60689D06A088 /* OFL-LXGWWenKai.txt in Resources */ = {isa = PBXBuildFile; fileRef = 5C7C10096D7A9FDD743B11CE /* OFL-LXGWWenKai.txt */; };
 		09AD2B1F620B1DB12FED5DE0 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 05BB8DA51872AD63224EC2EF /* Assets.xcassets */; };
@@ -111,6 +116,11 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		C1F110020000000000000001 /* PDFMark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFMark.swift; sourceTree = "<group>"; };
+		C1F110020000000000000002 /* PDFReaderController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFReaderController.swift; sourceTree = "<group>"; };
+		C1F110020000000000000003 /* PDFKitStage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFKitStage.swift; sourceTree = "<group>"; };
+		C1F110020000000000000004 /* PDFReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFReaderView.swift; sourceTree = "<group>"; };
+		C1F110020000000000000005 /* PDFMarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFMarkTests.swift; sourceTree = "<group>"; };
 		01853CAC7F23A497EFFCD6AD /* 04_blue_bg_blue.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = 04_blue_bg_blue.png; sourceTree = "<group>"; };
 		031229130E4C47BE406D8C41 /* ServerSharePickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerSharePickerView.swift; sourceTree = "<group>"; };
 		0414C5CBEF0AA681DAB025EB /* AppIconModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIconModel.swift; sourceTree = "<group>"; };
@@ -353,9 +363,20 @@
 			children = (
 				4FD67EFCE3315CFF32B4D76A /* Book.swift */,
 				2A092FFBCAE3115A408B930A /* LibraryStore.swift */,
+				C1F110020000000000000001 /* PDFMark.swift */,
 				64B69BEB70776790D6A3CF71 /* ServerSettings.swift */,
 			);
 			path = Models;
+			sourceTree = "<group>";
+		};
+		C1F110040000000000000001 /* PDF */ = {
+			isa = PBXGroup;
+			children = (
+				C1F110020000000000000003 /* PDFKitStage.swift */,
+				C1F110020000000000000002 /* PDFReaderController.swift */,
+				C1F110020000000000000004 /* PDFReaderView.swift */,
+			);
+			path = PDF;
 			sourceTree = "<group>";
 		};
 		DC3BFF78C5D8F2351FAFDC99 /* Features */ = {
@@ -364,6 +385,7 @@
 				F012975FF5944932017C6A12 /* Detail */,
 				C0E314035D8654024EF0991A /* Home */,
 				FA7FE8B3E9A0E0BADCF03F72 /* Library */,
+				C1F110040000000000000001 /* PDF */,
 				8D730862052D6DBE02E32A87 /* Reader */,
 				70700F2217C822CE9CB1996B /* Search */,
 				1BAAA9380DD736884847DF20 /* Settings */,
@@ -383,6 +405,7 @@
 				DDA22F62593B48F48B20BB66 /* IOSHomeP2Tests.swift */,
 				47911B14C2A767F3F7C31D3C /* IsolatedSMBTests.swift */,
 				F7392B4B9A80E6C971E1A377 /* MergeConvergenceTests.swift */,
+				C1F110020000000000000005 /* PDFMarkTests.swift */,
 				070B6F92D8C1272870C06486 /* PencilP1RegressionTests.swift */,
 				99DF19551F7B4B04B2C41DCF /* ReaderContentsTabTests.swift */,
 				5DC55526EF91C40A876BF91C /* ReaderFontLibraryTests.swift */,
@@ -524,6 +547,10 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C1F110030000000000000003 /* PDFKitStage.swift in Sources */,
+				C1F110030000000000000001 /* PDFMark.swift in Sources */,
+				C1F110030000000000000002 /* PDFReaderController.swift in Sources */,
+				C1F110030000000000000004 /* PDFReaderView.swift in Sources */,
 				6E05E6BE91BB664673172737 /* AppIconModel.swift in Sources */,
 				CCA62C114588C1F1E5F58658 /* AppIconPicker.swift in Sources */,
 				29C953385BFFA7D812D8664E /* ApplePencilInput.swift in Sources */,
@@ -576,6 +603,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C1F110030000000000000005 /* PDFMarkTests.swift in Sources */,
 				F1264BD60B6123BF476E0893 /* AuthorDisplayTests.swift in Sources */,
 				7C4247819D231297E3D07146 /* CoverExtractorTests.swift in Sources */,
 				4BD7A01D45A1B02109F0F8B3 /* FolderRouteTests.swift in Sources */,
