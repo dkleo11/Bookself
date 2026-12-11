@@ -37,8 +37,15 @@ struct PDFMarkRect: Codable, Hashable, Sendable {
     var clamped: PDFMarkRect {
         let cx = PDFMarkGeometry.unit(x)
         let cy = PDFMarkGeometry.unit(y)
-        let cw = min(max(w.isFinite ? w : 0, 0), 1 - cx)
-        let ch = min(max(h.isFinite ? h : 0, 0), 1 - cy)
+        let sourceW = w.isFinite ? w : 0
+        let sourceH = h.isFinite ? h : 0
+        // 矩形完全落在页面外（含贴在边界之外）时没有可见面积：x/y 夹进单位正方形，
+        // 宽高归零，`sanitized` 会直接丢掉这条标注。
+        guard x < 1, y < 1, x + sourceW > 0, y + sourceH > 0 else {
+            return PDFMarkRect(x: cx, y: cy, w: 0, h: 0)
+        }
+        let cw = min(max(sourceW, 0), 1 - cx)
+        let ch = min(max(sourceH, 0), 1 - cy)
         return PDFMarkRect(x: cx, y: cy, w: cw, h: ch)
     }
 }
