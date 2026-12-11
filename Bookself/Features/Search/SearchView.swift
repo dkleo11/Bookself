@@ -180,7 +180,11 @@ struct SearchView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 40)
-        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        // 搜索框容器 = 页面 chrome：官方玻璃面板。
+        // iOS 26+ `.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))`，
+        // iOS 17–18 系统 `.regularMaterial`；不自建填充/描边/高光/阴影。
+        // TextField 仍是普通可输入控件，焦点、清除按钮与键盘行为不变。
+        .modifier(OfficialGlassPanel(cornerRadius: 12))
     }
 
     // MARK: Recent
