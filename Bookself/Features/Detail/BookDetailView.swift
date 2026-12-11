@@ -513,6 +513,10 @@ struct BookDetailView: View {
         VStack(spacing: 0) {
             metaRow("格式", current.format == .epub ? "EPUB" : "PDF")
             Divider().padding(.leading, 16)
+            metaRow("文件大小", fileSizeText)
+            Divider().padding(.leading, 16)
+            metaRow("位置", locationText)
+            Divider().padding(.leading, 16)
             metaRow("进度", current.progressText)
             Divider().padding(.leading, 16)
             metaRow("加入日期", current.dateAdded.formatted(date: .abbreviated, time: .omitted))
@@ -533,6 +537,37 @@ struct BookDetailView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    /// 「文件大小」：本机书读磁盘上的真实文件；服务器书用同步元数据里的
+    /// `remoteSize`；两处都拿不到时显示「—」，绝不猜一个看起来合理的数字。
+    private var fileSizeText: String {
+        BookFileSizeFormatter.string(bytes: resolvedFileSizeBytes)
+    }
+
+    private var resolvedFileSizeBytes: Int? {
+        if current.originResolved == .local,
+           let url = BookFileLocator.localFileURL(for: current),
+           let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attributes[.size] as? NSNumber {
+            return size.intValue
+        }
+        return current.remoteSize.map { Int($0) }
+    }
+
+    /// 「位置」：本机书显示「本机」；服务器书按 `remoteShelfIdentity`
+    /// 找回配置里的友好名（如「家庭服务器」），匹配不到回退「服务器」。
+    private var locationText: String {
+        BookLocationFormatter.string(
+            origin: current.originResolved,
+            shelfIdentity: current.remoteShelfIdentity,
+            servers: serverSettings.profiles.map {
+                BookLocationFormatter.ServerEntry(
+                    identity: ReaderSyncCoordinator.identity(for: $0),
+                    displayName: $0.displayName
+                )
+            }
+        )
     }
 }
 
