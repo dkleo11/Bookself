@@ -351,6 +351,9 @@ enum PDFReaderTool: String, CaseIterable, Identifiable, Hashable {
 enum PDFMarkPalette {
     static let defaultHex = "#FFD54F"
     static let inkLineWidth = 0.004
+    /// 手划线宽三档（归一到页面宽度）：细 / 标准 / 粗。
+    /// 中间档与旧默认值一致，历史标注的 lineWidth 仍然能正常渲染。
+    static let inkLineWidths: [Double] = [0.0025, 0.004, 0.008]
     static let hexes = ["#FFD54F", "#A5D6A7", "#90CAF9", "#F48FB1"]
 
     static func uiColor(hex: String) -> UIColor {
