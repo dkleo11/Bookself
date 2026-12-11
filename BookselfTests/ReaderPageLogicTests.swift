@@ -582,8 +582,8 @@ final class ReaderPageLogicTests: XCTestCase {
                                     "页脚宽度必须放得下 147–148 / 340 这类范围文案")
         XCTAssertFalse(spread.scrubHitRect.intersects(spread.textRect),
                        "双页命中区规则不变：不得侵入正文")
-        XCTAssertFalse(spread.scrubHitRect.intersects(spread.leadingButtonRect))
-        XCTAssertFalse(spread.scrubHitRect.intersects(spread.trailingButtonRect))
+        XCTAssertFalse(spread.scrubHitRects.contains { $0.intersects(spread.leadingButtonRect) })
+        XCTAssertFalse(spread.scrubHitRects.contains { $0.intersects(spread.trailingButtonRect) })
     }
 
     // MARK: - 版心几何：正文 / 页眉 / 页脚 / 进度条 / 页码 / 命中区互不遮挡
@@ -607,8 +607,80 @@ final class ReaderPageLogicTests: XCTestCase {
         XCTAssertLessThanOrEqual(box.labelRect.maxY, box.footerBand.maxY, "页码不得越出按钮带")
         XCTAssertGreaterThanOrEqual(box.labelRect.minY, box.trackRect.maxY, "页码不得压到进度条")
         XCTAssertFalse(box.scrubHitRect.intersects(box.textRect), "拖动命中区不得侵入正文")
-        XCTAssertFalse(box.scrubHitRect.intersects(box.leadingButtonRect))
-        XCTAssertFalse(box.scrubHitRect.intersects(box.trailingButtonRect))
+        XCTAssertFalse(box.scrubHitRects.contains { $0.intersects(box.leadingButtonRect) })
+        XCTAssertFalse(box.scrubHitRects.contains { $0.intersects(box.trailingButtonRect) })
+    }
+
+    /// 新命中区（48pt / 整页宽）：手指左右滑出 210pt 轨道仍在命中带里；
+    /// 整页宽矩形不许碰正文、不许越出内容底边，可起手分段不许压住左右按钮。
+    /// 竖屏、小屏、iPad 双页、铺满安全区四条路径逐项断言。
+    func testScrubHitAreaSpansPageAndAvoidsTextAndButtons() {
+        let boxes: [ReaderPageLayout.Box] = [
+            ReaderPageLayout.Box(pageSize: CGSize(width: 393, height: 852),
+                                 horizontalInset: inset(393, 0.02), lineHeight: lineHeight),
+            ReaderPageLayout.Box(pageSize: CGSize(width: 320, height: 568),
+                                 horizontalInset: inset(320, 0.02), lineHeight: lineHeight),
+            ReaderPageLayout.Box(pageSize: CGSize(width: 1180, height: 820),
+                                 horizontalInset: inset(1180, 0.02), lineHeight: lineHeight),
+            ReaderPageLayout.Box(pageSize: CGSize(width: 393, height: 852),
+                                 horizontalInset: inset(393, 0.02), lineHeight: lineHeight,
+                                 safeArea: ReaderPageLayout.SafeArea(top: 59, bottom: 34,
+                                                                     contentOriginInWindow: 0))
+        ]
+        for box in boxes {
+            XCTAssertTrue(box.violations.isEmpty,
+                          "\(Int(box.pageSize.width))×\(Int(box.pageSize.height)) 版心自相遮挡：\(box.violations)")
+            XCTAssertEqual(box.scrubHitLayerRect.minX, 0, accuracy: 0.001,
+                           "命中层必须从页面左边缘起手")
+            XCTAssertEqual(box.scrubHitLayerRect.width, box.pageSize.width, accuracy: 0.001,
+                           "命中层必须铺满整页宽")
+            XCTAssertEqual(box.scrubHitLayerRect.height, ReaderPageLayout.scrubHitHeight, accuracy: 0.001)
+            XCTAssertFalse(box.scrubHitRect.intersects(box.textRect),
+                           "核心命中矩形不得侵入正文")
+            XCTAssertFalse(box.scrubHitRect.intersects(box.leadingButtonRect))
+            XCTAssertFalse(box.scrubHitRect.intersects(box.trailingButtonRect))
+            XCTAssertGreaterThanOrEqual(ReaderPageLayout.scrubHitHeight, 44,
+                                        "命中高度不得低于 44pt 触控基线")
+            XCTAssertFalse(box.scrubHitLayerRect.intersects(box.textRect),
+                           "整页宽命中带不得侵入正文")
+            XCTAssertGreaterThanOrEqual(box.scrubHitLayerRect.minY, box.textRect.maxY + 8 - 0.001,
+                                        "命中带顶边与正文末行至少留 8pt")
+            XCTAssertLessThanOrEqual(box.scrubHitLayerRect.maxY, box.bottomAnchor - 4 + 0.001,
+                                     "命中带底边不得越出内容底边")
+            for rect in box.scrubHitRects {
+                XCTAssertFalse(rect.intersects(box.leadingButtonRect), "可起手分段不得压左按钮")
+                XCTAssertFalse(rect.intersects(box.trailingButtonRect), "可起手分段不得压右按钮")
+            }
+            if let first = box.scrubHitRects.first {
+                XCTAssertEqual(first.minX, 0, accuracy: 0.001,
+                               "分段必须覆盖页面左边缘，左右滑出轨道仍可拖动")
+            }
+            if let last = box.scrubHitRects.last {
+                XCTAssertEqual(last.maxX, box.pageSize.width, accuracy: 0.001,
+                               "分段必须覆盖页面右边缘")
+            }
+        }
+    }
+
+    /// 翻页手势与进度拖动会话互斥：scrubSessionActive 或已建立 scrubFraction
+    /// 时 pageDeck 必须完全拒绝拖动（不得 beginTurn 置 isTurning/isSettling）；
+    /// 只有普通翻页（无会话、无预览）才允许。
+    func testPageDeckDragIsBlockedWhileScrubSessionIsActive() {
+        XCTAssertTrue(ReaderPageLogic.pageDeckDragAllowed(
+            scrubSessionActive: false, scrubFraction: nil
+        ), "普通翻页不能被误伤")
+        XCTAssertFalse(ReaderPageLogic.pageDeckDragAllowed(
+            scrubSessionActive: true, scrubFraction: nil
+        ), "scrub 会话期间翻页手势必须完全不动作")
+        XCTAssertFalse(ReaderPageLogic.pageDeckDragAllowed(
+            scrubSessionActive: false, scrubFraction: 0.42
+        ), "已有拖动预览时翻页手势必须完全不动作")
+        XCTAssertFalse(ReaderPageLogic.pageDeckDragAllowed(
+            scrubSessionActive: true, scrubFraction: 0
+        ), "会话与预览同时在场也必须互斥")
+        XCTAssertFalse(ReaderPageLogic.pageDeckDragAllowed(
+            scrubSessionActive: false, scrubFraction: 1
+        ), "预览在轨道末端同样是 scrub 会话")
     }
 
     /// 铺满屏幕（ignoresSafeArea）的呈现路径：必须补真实安全区，第一行不钻灵动岛、页码不压 Home 条。

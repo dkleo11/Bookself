@@ -125,3 +125,65 @@ xcodebuild -project Bookself.xcodeproj -scheme Bookself -configuration Debug \
 - 仍是视图接线，纯逻辑测试锁不住 `handleScrubChanged` 是否真的每帧写 `scrubPreviewTarget`；需在真机 / 模拟器上拖一次确认页脚页码与松手落页严格一致（预期预览 299 → 提交 299）。
 - 预览页与松手页现在强绑定：手指在最后一帧后大幅移动（超过 0.5% 轨道宽）也不会改变提交页。这是「所见即所得」的产品取舍；若未来希望松手位置优先，需要重新引入明确的松手重算路径并单独验收。
 
+## 进度条拖动会话互斥与命中区扩大（第三次，基线 `a89b2b6`）
+
+### 根因
+
+1. **两个手势同时识别，scrub 被翻页状态卡死。** 页脚命中层的 `DragGesture(minimumDistance: 8)`
+   与 `pageDeck` 的 `.simultaneousGesture(DragGesture(minimumDistance: 12))` 会同时进入识别：
+   横向超过 12pt 后 `handleDragChanged` 调 `beginTurn`，把 `isTurning` / `isSettling` 置位；
+   `handleScrubChanged` 开头的 `guard !isTurning, !isSettling` 从此每帧直接 return，
+   预览停止、松手提交失败——用户感受就是「拖着拖着自动松开」。
+2. **命中层太窄。** 透明层只有 30pt 高、宽度等于 210pt 轨道；手指向上进入正文或左右滑出
+   轨道后离开命中层，正文 `UITextView` 的手势链还可能抢走触摸，拖动随即中断。
+
+### 改动
+
+1. `ReaderView.swift`
+   - 新增 `@State private var scrubSessionActive`：`handleScrubChanged` 在 `shouldBeginScrub`
+     通过、写 `scrubFraction` 的同一帧置 true；`handleScrubEnded` 入口立即置 false；
+     0 宽轨道防御分支也清零。
+   - `handleDragChanged` / `handleDragEnded` 开头走
+     `ReaderPageLogic.pageDeckDragAllowed(scrubSessionActive:scrubFraction:)`，会话或预览存在时
+     翻页手势完全不动作，不 `beginTurn`、不置 `isTurning` / `isSettling`。
+   - 另加「起点在进度条命中带内」guard，覆盖 scrub 尚未到 12pt、pageDeck 已到 12pt 的同一帧竞态。
+   - 页脚命中层改用 `scrubHitLayerRect`（整页宽）与 `scrubHitRects` 分段形状；落点仍由
+     `scrubFraction(locationX:trackMinX:trackWidth:)` 换算并 clamp `0...1`。
+   - `handleTap` 增加页脚带 guard：整页宽命中带内的轻点不再触发 1/6 翻页或切工具栏，
+     避免点进度条 / 页脚空白误翻页；回跳与更多按钮仍由上层按钮处理。
+2. `ReaderPageLogic.swift`
+   - `scrubHitHeight` 30 → 48（高于 44pt 触控基线）。
+   - `scrubHitRect` 保留为与轨道同宽的核心矩形，继续受 `textRect.maxY + 8` 与
+     `bottomAnchor - 4` 约束，供 `violations` 与独立校验脚本直接断言。
+   - 新增 `scrubHitLayerRect`（x=0、width=`pageSize.width`）与 `scrubHitRects`
+     （整页宽扣掉左右两个 44pt 按钮竖条的三段），实际命中层用分段形状，
+     不盖住回跳 / 更多按钮。
+   - 新增纯函数 `pageDeckDragAllowed(scrubSessionActive:scrubFraction:)`。
+3. `SelectableReaderText.swift`
+   - 新增 `interactionEnabled: Bool = true`；`makeUIView` / `updateUIView` 设置
+     `textView.isUserInteractionEnabled = interactionEnabled`。
+   - `ReaderView.pageText` 传入 `scrubFraction == nil && !scrubSessionActive`：只在拖动期间
+     关闭正文触摸，松手立即恢复；非拖动时长按选字 / 标注 / 链接路径不变。
+
+### 测试与编译验证
+
+- `ReaderPageLogicTests` 新增：
+  - `testScrubHitAreaSpansPageAndAvoidsTextAndButtons`：iPhone 竖屏、iPhone SE、iPad 双页、
+    铺满安全区四种版式，断言命中层整页宽 / 48pt、不侵入正文、不越出内容底边、
+    分段不压左右按钮、`violations` 为空。
+  - `testPageDeckDragIsBlockedWhileScrubSessionIsActive`：纯逻辑锁定会话 / 预览存在时
+    翻页手势一律拒绝，普通翻页不受影响。
+- `./ReaderLogicVerify/run.sh`：`ALL PASS (149 checks)`。
+- 编译：
+  `xcodebuild … -destination 'generic/platform=iOS Simulator' -derivedDataPath /tmp/dd-ios-scrub-fix3 build-for-testing CODE_SIGNING_ALLOWED=NO`
+  → `** TEST BUILD SUCCEEDED **`（App 与 `BookselfTests` 均编译通过）。
+- 按约定未执行 `xcodebuild test`（模拟器正被用户占用），新增 XCTest 只完成编译；
+  iPhone 竖屏 / iPad 横屏双页的手拖验收仍需用户空闲时补做。
+
+### 已知边界
+
+- 48pt 命中带受 `textRect.maxY + 8` 约束，常见版式里主要向轨道下方扩展；手指继续向上进入
+  正文时的连续性由「拖动期间关闭正文交互 + 翻页手势互斥」保证，命中带本身不压正文。
+- 整页宽命中层在按钮处留空：按钮点击优先级与视觉位置不变。
+- 真机手势识别顺序仍建议手拖确认：轨道任意位置起手可拖、向上移入正文不断、松手只跳一次预览页。
+
