@@ -254,10 +254,15 @@ struct PassiveWakeThrottle: Equatable {
 final class ReaderSyncCoordinator: ObservableObject {
     static let shared = ReaderSyncCoordinator()
 
-    /// bookKey → 当前状态。未登记的服务器书默认 `.notSynced`（还没同步过）。
+    /// bookKey → 当前状态。未登记 / 从未同步过的服务器书默认 `.notSynced`。
+    /// 冷启动会先从 `SyncStateLedger` hydrate 上次拉取结果，见 `refreshConfiguration`。
     @Published private(set) var states: [String: SyncState] = [:]
     /// 当前服务器身份下有待重试记录的 bookKey（重启后从磁盘扫描重建）。
     @Published private(set) var pendingKeys: Set<String> = []
+    /// 当前身份下已有成功同步基线的 bookKey（冷启动判断「同步过」的持久证据）。
+    private var baselineKeys: Set<String> = []
+    /// 同步状态快照的防抖写盘任务（阅读器连续翻页时合并成一次写）。
+    private var statePersistTask: Task<Void, Never>?
     @Published var alert: SyncAlert?
     @Published var conflict: SyncConflictPrompt?
 
@@ -486,6 +491,50 @@ final class ReaderSyncCoordinator: ObservableObject {
         )
     }
 
+    /// 扫一遍当前身份的 baseline 目录，重建「同步过」的持久证据。
+    private static func scanBaselines(identity: String) -> Set<String> {
+        guard !identity.isEmpty else { return [] }
+        let directory = metaRoot
+            .appendingPathComponent(directoryName(for: identity), isDirectory: true)
+            .appendingPathComponent("base", isDirectory: true)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return Set(names.compactMap { name in
+            guard name.hasSuffix(".json") else { return nil }
+            return String(name.dropLast(5))
+        })
+    }
+
+    private static func ledger(identity: String) -> SyncStateLedger? {
+        guard !identity.isEmpty else { return nil }
+        return SyncStateLedger(
+            directory: metaRoot.appendingPathComponent(directoryName(for: identity), isDirectory: true)
+        )
+    }
+
+    /// 冷启动时恢复上次拉取写入的状态快照。
+    private static func loadStates(identity: String) -> [String: SyncState] {
+        ledger(identity: identity)?.load() ?? [:]
+    }
+
+    /// 把当前状态快照落盘（失败只影响冷启动显示，不影响同步本身）。
+    private func persistStates(identity: String? = nil) {
+        let identity = identity ?? currentIdentity
+        guard !identity.isEmpty, identity == currentIdentity else { return }
+        Self.ledger(identity: identity)?.save(states)
+    }
+
+    /// 防抖写盘：阅读器每翻一页都会更新状态，合并到最后一次改动后 0.8s。
+    private func scheduleStatePersist(identity: String? = nil) {
+        let identity = identity ?? currentIdentity
+        guard !identity.isEmpty else { return }
+        statePersistTask?.cancel()
+        statePersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled, let self, self.currentIdentity == identity else { return }
+            self.persistStates(identity: identity)
+        }
+    }
+
     /// 扫一遍当前身份的 pending 目录，重建内存里的待重试集合。
     private static func scanPending(identity: String) -> Set<String> {
         guard !identity.isEmpty else { return [] }
@@ -538,9 +587,12 @@ final class ReaderSyncCoordinator: ObservableObject {
         let identity = identity ?? Self.identity(for: ServerSettingsStore.shared.settings)
         if identity != currentIdentity {
             currentIdentity = identity
-            states = [:]
+            // 冷启动 / 换服务器：先恢复上次拉取写入的状态快照，而不是清空回到
+            // 全部 `.notSynced`。下一次拉取会按实际内容修正过期的条目。
+            states = Self.loadStates(identity: identity)
             syncers = [:]
             cachedTarget = nil
+            baselineKeys = Self.scanBaselines(identity: identity)
         }
         pendingKeys = Self.scanPending(identity: identity)
     }
@@ -609,8 +661,18 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     func state(for book: Book) -> SyncState {
         guard let key = bookKey(for: book) else { return .notSyncable }
+        // 冲突 / 正在同步是用户眼前正在发生的事，优先于磁盘上的 pending。
+        if let state = states[key], state == .conflict || state == .inProgress {
+            return state
+        }
+        // 磁盘上的 pending 比内存里的旧快照可信：阅读器刚写入未推送的改动，
+        // 不能被冷启动 hydrate 的 `.upToDate` 盖成「已同步」。
+        if pendingKeys.contains(key) { return .pending }
         if let state = states[key] { return state }
-        return pendingKeys.contains(key) ? .pending : .notSynced
+        // 有成功基线的书 = 至少同步成功过一次；冷启动没有状态快照时用它兜底，
+        // 不再把整库显示成「未同步」。
+        if baselineKeys.contains(key) { return .upToDate }
+        return .notSynced
     }
 
     func canSyncManually(_ book: Book) -> Bool {
@@ -1206,6 +1268,10 @@ final class ReaderSyncCoordinator: ObservableObject {
 
         report.finishedAt = Date()
         finish(report)
+        // 全量同步结束：无论这次有没有真的拉到新内容（`pullRecords` 里状态快照
+        // 可能与上次一致、`@Published` 没有变化），都显式发一次变更，保证书库
+        // 卡片上的同步图标按本次判定结果重绘，而不是停在旧的「未同步」。
+        objectWillChange.send()
         if report.libraryError == nil { LibrarySyncChange.post() }
         return report
     }
@@ -1256,11 +1322,16 @@ final class ReaderSyncCoordinator: ObservableObject {
         return (pushed, conflicts, pendingKeys.count)
     }
 
-    /// 拉服务器记录并写回书架进度。
+    /// 拉服务器记录并写回书架进度，并为**本次扫描到的每本书**判定同步状态。
     ///
     /// 只更新进度，不动首页 `lastOpened`（首页由 home.json 管）；本机有 pending
     /// 的书直接跳过——那是尚未上传的改动，拉了会用服务器旧副本把它盖回去。
     /// 走同一 per-bookKey 串行链：与阅读器保存不会出现「写基线时记录正在改」的交错。
+    ///
+    /// 状态判定不跟「有没有真的读到」绑定：指纹未变被增量跳过的书、服务器上没有
+    /// 记录的书也要按实际内容写成 `.upToDate` / `.pending` / `.failed`，不能因为
+    /// 没逐本读就保留默认 `.notSynced`（否则「全量同步完成」后图标仍是「未同步」）。
+    /// 所有状态在出循环后一次性发布 + 落盘，只触发一次 UI 刷新。
     private func pullRecords(books: [Book], library: LibraryStore) async -> (pulled: Int, failed: Int) {
         guard let target = makeTarget() else { return (0, 0) }
         // 一次列目录拿到服务器上每份记录的指纹（mtime + 字节数）：与**上次成功拉取
@@ -1277,6 +1348,8 @@ final class ReaderSyncCoordinator: ObservableObject {
             var stamp: RemoteFileStamp?
         }
         var applied: [AppliedPull] = []
+        /// 本次扫描的每本书的状态。最后一次性并入 `states`，只发一次 UI 刷新。
+        var scanStates: [String: SyncState] = [:]
         // 逐本 `update` → `save()` 会对整库 JSON 重新 encode（12–13ms/本）：274 本
         // 全是数秒主线程工作，分布在 await 之间 = 连续掉帧。这里只标脏，出循环后
         // 一次 encode；内存里的 `books` 仍然每本即时更新，卡片进度照旧立刻变。
@@ -1285,52 +1358,88 @@ final class ReaderSyncCoordinator: ObservableObject {
         defer { if batchOpen { library.endBatchUpdate() } }
         for book in books {
             guard let key = bookKey(for: book) else { continue }
-            if meta.readPending(key) != nil { continue }
+
+            // 本机有未推送改动：不拉（会盖掉本机），但状态必须是 pending，
+            // 不能因为这里的 `continue` 让卡片一直显示默认的「未同步」。
+            if let pending = meta.readPending(key) {
+                scanStates[key] = RecordSyncStateResolver.state(local: pending.record, remote: nil)
+                continue
+            }
+
             let serverStamp = stamps[key]
             // 只比服务器文件指纹，绝不拿记录内部的 `updatedAt`（写入设备的本地时钟）
             // 和 NAS mtime 比较：跨时钟会把「时钟略慢的那台设备刚写的记录」永久判旧。
-            guard RecordPullGate.needsPull(
+            let needsPull = RecordPullGate.needsPull(
                 server: serverStamp,
                 baseline: meta.readServerStamp(key)
-            ) else { continue }
+            )
+            if !needsPull {
+                // 指纹与上次成功拉取一致 = 服务器这份就是上次接受的 baseline。
+                // 增量跳过的书同样要对齐状态：服务器有记录 → 已同步。
+                scanStates[key] = .upToDate
+                continue
+            }
 
+            let baseline = meta.readBaseline(key)
             struct PullResult {
                 var record: BookRecord?
                 var applied: Bool
                 var failed: Bool
+                /// 排队等待期间阅读器写入了新的 pending：本轮没拉，但不是失败。
+                var pendingAppeared: Bool
             }
             let result: PullResult = await serializedValue(key) {
                 guard self.matchesCurrentConfiguration(target.identity) else {
-                    return PullResult(record: nil, applied: false, failed: true)
+                    return PullResult(record: nil, applied: false, failed: true, pendingAppeared: false)
                 }
                 let meta = self.metaStore(for: target)
                 // 排队等待期间阅读器又写入了未同步改动：这一轮不能拉。
                 if meta.readPending(key) != nil {
-                    return PullResult(record: nil, applied: false, failed: false)
+                    return PullResult(record: nil, applied: false, failed: false, pendingAppeared: true)
                 }
                 do {
                     guard let remote = try await target.store.loadRecord(bookKey: key) else {
-                        return PullResult(record: nil, applied: false, failed: false)
+                        return PullResult(record: nil, applied: false, failed: false, pendingAppeared: false)
                     }
                     // 不再用 `remote.updatedAt < baseline.updatedAt` 挡：文件指纹已经
                     // 证明服务器这份在「我们上次接受的那份」之后被改过；再比内部
                     // 时间只会在设备时钟不一致时把真实更新挡掉（永久漏拉）。
-                    return PullResult(record: remote, applied: true, failed: false)
+                    return PullResult(record: remote, applied: true, failed: false, pendingAppeared: false)
                 } catch {
                     NSLog("Bookself: 拉取阅读记录失败（\(key)）：\(error.localizedDescription)")
-                    return PullResult(record: nil, applied: false, failed: true)
+                    return PullResult(record: nil, applied: false, failed: true, pendingAppeared: false)
                 }
             }
 
+            // 等链期间换了服务器：后面的结果都属于旧服务器，不再写状态 / 计数。
+            guard matchesCurrentConfiguration(target.identity) else {
+                batchOpen = false
+                library.endBatchUpdate()
+                return (pulled, failed)
+            }
             if result.failed {
                 failed += 1
+                scanStates[key] = .failed
                 continue
             }
-            guard let record = result.record, result.applied else { continue }
+            if result.pendingAppeared {
+                scanStates[key] = .pending
+                continue
+            }
+            guard let record = result.record, result.applied else {
+                // 服务器上没有这本书记录：本机也没有 → 无记录（隐藏）；本机有
+                // baseline → 这份记录还没推上去（pending）。
+                scanStates[key] = RecordSyncStateResolver.state(local: baseline, remote: nil)
+                continue
+            }
             // 先写回书架（apply 成功才记基线）：书不在当前书库（列表刷新窗口）就
             // 不推进基线，下一轮同一份服务器内容还会被拉一次，不会永久漏。
-            guard RecordSyncUI.apply(record, bookID: book.id, library: library) else { continue }
-            states[key] = .upToDate
+            // 状态仍按刚读到的那份算（书不在书库时图标也看不到，不影响界面）。
+            guard RecordSyncUI.apply(record, bookID: book.id, library: library) else {
+                scanStates[key] = RecordSyncStateResolver.state(local: baseline, remote: record)
+                continue
+            }
+            scanStates[key] = .upToDate
             pulled += 1
             applied.append(AppliedPull(key: key, record: record, stamp: serverStamp))
         }
@@ -1342,6 +1451,8 @@ final class ReaderSyncCoordinator: ObservableObject {
         for item in applied {
             if !meta.writeBaseline(item.key, item.record) {
                 NSLog("Bookself: 拉取记录后写 baseline 失败（磁盘不可写？）：\(item.key)")
+            } else {
+                baselineKeys.insert(item.key)
             }
             // 基线指纹必须是**本次枚举**看到的那个值：回读后再 stat 会把枚举之后
             // 别的设备新写的内容记成「已看过」，下一轮就漏掉。
@@ -1350,6 +1461,18 @@ final class ReaderSyncCoordinator: ObservableObject {
             } else {
                 meta.clearServerStamp(item.key)
             }
+        }
+
+        // 一次性发布：`states` 是 @Published，书库卡片（RecordSyncStatusIcon）随之刷新。
+        // 冲突 / 本次正在手动同步中的书不能被扫描结果盖掉。
+        var merged = states
+        for (key, state) in scanStates {
+            if merged[key] == .conflict || merged[key] == .inProgress { continue }
+            merged[key] = state
+        }
+        if merged != states {
+            states = merged
+            persistStates(identity: target.identity)
         }
         return (pulled, failed)
     }
@@ -1571,6 +1694,7 @@ final class ReaderSyncCoordinator: ObservableObject {
         switch outcome {
         case .synchronized:
             states[key] = .upToDate
+            baselineKeys.insert(key)
             if let bookID {
                 UserDefaults.standard.set(false, forKey: Self.failureFlagKey(bookID: bookID))
             }
@@ -1634,6 +1758,9 @@ final class ReaderSyncCoordinator: ObservableObject {
                 alert = SyncAlert(title: "无法同步", message: reason)
             }
         }
+        // 稳定状态（已同步 / 失败 / 冲突由用户处理）落盘，冷启动图标不回退。
+        // 防抖合并：阅读器连续翻页不会每页写一次 JSON。
+        scheduleStatePersist(identity: target.identity)
     }
 }
 

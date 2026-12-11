@@ -1859,7 +1859,10 @@ enum ReadingPlanLocal {
 // =====================================================================
 
 /// 同步状态，UI 直接映射「手动同步 / 不同步 / 进行中 / 已同步 / 待重试 / 冲突 / 失败」。
-enum SyncState: Equatable {
+///
+/// `String` raw value 只为把状态持久化到本机（`SyncStateLedger`）：枚举语义与
+/// 既有 case 完全不变，老代码里的 `.notSynced` / `.upToDate` 比较不受影响。
+enum SyncState: String, Equatable, Codable {
     case notSyncable // 不同步：本机书或服务器未配置
     case notSynced   // 尚未同步 / 需要重试（含陈旧放弃）
     case inProgress  // 进行中
@@ -1867,6 +1870,53 @@ enum SyncState: Equatable {
     case pending     // 失败已暂存本机，待重试
     case conflict    // 两端都改，等待用户选择
     case failed      // 硬失败
+
+    /// 书库卡片是否要在进度旁显示同步小图标。
+    ///
+    /// 「已同步」与「不同步」都算无需提示，成功即隐藏；没有记录的书在拉取后
+    /// 被判定为「已对齐」（`.upToDate`），同样不会留下一个假的「未同步」图标。
+    var showsRecordSyncIcon: Bool {
+        switch self {
+        case .upToDate, .notSyncable: return false
+        case .notSynced, .inProgress, .pending, .conflict, .failed: return true
+        }
+    }
+}
+
+/// 拉取结束后「本机记录 vs 服务器记录」的一致性判定（纯逻辑，可直接单测）。
+///
+/// 修的是「全量同步完成，图标还是未同步」：旧实现只对**真正读到并应用**的书
+/// 写 `.upToDate`；指纹未变被增量跳过、服务器没有记录的书都保留默认
+/// `.notSynced`。现在每本被扫描的书都按实际内容判定：
+///
+/// - `local == nil, remote == nil`：两边都没有记录，无事可同步 → `.upToDate`
+///   （隐藏图标，不留「未同步」噪音）；
+/// - `local == nil, remote != nil`：本机没记录、服务器有 → `.upToDate`；
+/// - `local != nil, remote == nil`：本机有记录但服务器没有 → `.pending`
+///   （这份记录还没推上去）；
+/// - 两边都有且 progress / page / updatedAt 一致 → `.upToDate`；
+/// - 两边都有但本机 `updatedAt` 更新 → `.pending`（本机有未推送的改动）；
+/// - 其余（服务器更新）→ `.upToDate`：服务器优先语义不变，本次拉取已对齐。
+/// - 读取失败 → `.failed`（UI 的「同步失败」图标，不是默认未同步）。
+enum RecordSyncStateResolver {
+    static func state(local: BookRecord?, remote: BookRecord?, readFailed: Bool = false) -> SyncState {
+        if readFailed { return .failed }
+        guard let remote else {
+            return local == nil ? .upToDate : .pending
+        }
+        guard let local else { return .upToDate }
+        if samePosition(local, remote) { return .upToDate }
+        return local.updatedAt > remote.updatedAt ? .pending : .upToDate
+    }
+
+    /// progress / page / updatedAt 三项都一致才算「同一份阅读位置」。
+    /// 进度用与拉取判定一致的 0.0005 容差，时间容差 1ms（编码往返不会丢精度，
+    /// 容差只为吸收浮点表示差异）。
+    static func samePosition(_ a: BookRecord, _ b: BookRecord) -> Bool {
+        abs(a.progress - b.progress) <= 0.0005
+            && a.page == b.page
+            && abs(a.updatedAt.timeIntervalSince(b.updatedAt)) <= 0.001
+    }
 }
 
 /// 冲突时用户选择：保留本机 / 服务器进度。集合永远取并集。
