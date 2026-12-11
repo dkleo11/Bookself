@@ -464,7 +464,7 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     /// 与 `BookCache` 同一套「服务端身份」口径：host:port/share/folder，
     /// 不含用户名与密码（换账号不该把同一批记录当成另一个服务器）。
-    static func identity(for settings: ServerSettings) -> String {
+    nonisolated static func identity(for settings: ServerSettings) -> String {
         guard settings.isConfigured else { return "" }
         let host = settings.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let share = settings.share.trimmingCharacters(in: .whitespacesAndNewlines)

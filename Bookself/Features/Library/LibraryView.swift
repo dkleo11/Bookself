@@ -105,6 +105,16 @@ struct LibraryView: View {
 
     private var sourceBooks: [Book] { showServer && isServerConfigured ? library.serverBooks(for: server.settings) : library.localBooks }
 
+    /// 书库左上角「位置」的语义值。当前快照只有「本机 / 当前激活服务器」两档；
+    /// 选中服务器时导入文件必须自动上传（见 `ServerImportService`）。
+    /// 服务器配置缺失时仍返回 `.server`，让导入路径能给出「未配置」提示。
+    private var currentLocation: LibraryLocation {
+        if showServer {
+            return .server(shelfIdentity: ReaderSyncCoordinator.identity(for: server.settings))
+        }
+        return .local
+    }
+
     /// 收藏夹的归属文件夹：服务器书库用它把 remotePath 折成「文件夹内相对路径」，
     /// 本机书库为 nil（成员用 book id）。
     private var collectionFolder: String? {
@@ -434,39 +444,99 @@ struct LibraryView: View {
     // MARK: Import
 
     /// 逐个导入（失败不能中断其余文件），结束后用系统 alert 汇报失败项。
+    ///
+    /// 书库位置选中某台服务器时：先按原行为导入本机（失败时书不会丢），再自动
+    /// 上传到 `settings.folderPath`、改成服务器书并写一条初始阅读记录；位置为
+    /// 「本机」/「全部」或服务器未配置时保持纯本机导入，并把原因提示给用户。
     private func importBooks(at urls: [URL]) {
         guard !urls.isEmpty, !isImporting else { return }
         isImporting = true
+        let placement = ServerImportService.placement(
+            for: currentLocation,
+            serverConfigured: server.settings.isConfigured
+        )
+        let settings = server.settings
+        let password = server.password
         Task {
             var imported = 0
+            var uploaded = 0
             var failures: [String] = []
+            var partialNotes: [String] = []
             for url in urls {
                 do {
                     let book = try await ImportService.importBook(at: url)
-                    library.upsertImported(book)
+                    let localBook = library.upsertImported(book)
                     imported += 1
+                    guard placement == .uploadToServer else { continue }
+                    do {
+                        let result = try await ServerImportService.upload(
+                            book: localBook,
+                            originalFileName: url.lastPathComponent,
+                            settings: settings,
+                            password: password
+                        )
+                        library.replaceImportedWithServerBook(
+                            localBook: localBook, serverBook: result.book
+                        )
+                        uploaded += 1
+                        if let warning = result.recordWriteFailure {
+                            partialNotes.append(
+                                "\(url.lastPathComponent)：已上传到服务器，但创建阅读记录失败：\(warning)"
+                            )
+                        }
+                    } catch {
+                        // 上传失败 / 同名冲突：本机书已经 upsert 进书库，原样保留。
+                        failures.append(
+                            "\(url.lastPathComponent)：已保留在本机书库，上传服务器失败：\(error.localizedDescription)"
+                        )
+                    }
                 } catch {
                     failures.append("\(url.lastPathComponent)：\(error.localizedDescription)")
                 }
             }
+            if uploaded > 0 {
+                // 列一遍服务器并重建书架：确认上传的书以远端条目形态出现；
+                // 同时发布本地首页快照并写服务器 home.json，另一台设备能看到。
+                await library.refreshRemoteLibrary()
+            }
             isImporting = false
-            guard !failures.isEmpty else {
-                // 全部成功也要给反馈：导进「本机书库」的书在服务器来源下不会出现在
-                // 当前网格，静默结束会被当成「导入失败 / 书丢了」，然后反复重试。
-                if imported > 0 {
-                    if showServer && isServerConfigured {
-                        importNotice = ImportNotice(
-                            title: "已导入 \(imported) 本到本机书库",
-                            message: "当前正在查看服务器书库，切到「本机」就能看到这些新书。"
-                        )
-                    } else {
-                        importNotice = ImportNotice(title: "已导入 \(imported) 本", message: "已加入本机书库。")
-                    }
+
+            let unconfigured = placement == .localOnlyServerUnconfigured
+            if failures.isEmpty {
+                if !partialNotes.isEmpty {
+                    importNotice = ImportNotice(
+                        title: "已上传 \(uploaded) 本，部分阅读记录未创建",
+                        message: partialNotes.joined(separator: "\n")
+                    )
+                    return
+                }
+                guard imported > 0 else { return }
+                if uploaded > 0 {
+                    importNotice = ImportNotice(
+                        title: "已导入 \(uploaded) 本到「\(settings.displayName)」",
+                        message: "已上传到 \(settings.folderDisplay)，并创建了阅读记录；另一台设备刷新书库后即可看到。"
+                    )
+                } else if unconfigured {
+                    importNotice = ImportNotice(
+                        title: "尚未配置服务器，已导入 \(imported) 本到本机书库",
+                        message: "在「设置」里配置服务器后，选中服务器书库导入时才会自动上传。"
+                    )
+                } else if showServer && isServerConfigured {
+                    importNotice = ImportNotice(
+                        title: "已导入 \(imported) 本到本机书库",
+                        message: "当前正在查看服务器书库，切到「本机」就能看到这些新书。"
+                    )
+                } else {
+                    importNotice = ImportNotice(title: "已导入 \(imported) 本", message: "已加入本机书库。")
                 }
                 return
             }
+            var message = failures + partialNotes
+            if unconfigured {
+                message.insert("尚未配置服务器，以上文件只导入了本机书库。", at: 0)
+            }
             let title = imported > 0 ? "已导入 \(imported) 本，部分文件失败" : "导入失败"
-            importNotice = ImportNotice(title: title, message: failures.joined(separator: "\n"))
+            importNotice = ImportNotice(title: title, message: message.joined(separator: "\n"))
         }
     }
 
