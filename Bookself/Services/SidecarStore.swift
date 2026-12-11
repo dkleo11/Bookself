@@ -993,6 +993,46 @@ actor SidecarStore: SidecarRemote {
         try await client.writeAtomically(data, to: recordPath(for: record.bookKey))
     }
 
+    /// 显式推送：标量保留调用方已经裁决的值，服务器只做集合并集（含删除墓碑）。
+    ///
+    /// 与 `saveRecord` 的区别只有一处：**不再用 `updatedAt` 决定标量由谁获胜**。
+    /// `saveRecord` 的 LWW 是为「不知道谁更新」的直写路径兜底的；手动同步 / 自动重试
+    /// 的标量已经由 planner 裁决，若服务器上那份的 `updatedAt` 更晚（另一台设备时钟领先），
+    /// LWW 会把它换回去：调用方看到 `wroteRemote = true`、baseline 推进到新进度，
+    /// 服务器却仍停在旧页（「报成功、进度没变」）。Android `SidecarStore.saveRecordPreferScalars`
+    /// 与此同构。
+    ///
+    /// 读远端失败**不能**当成「远端没有记录」继续写：那会把另一台设备刚加的集合整条覆盖。
+    /// 抛出去交给 `BookRecordSyncer` 暂存 pending 重试。
+    func saveRecordPreferScalars(_ record: BookRecord) async throws {
+        var record = record
+        if record.bookKey.isEmpty {
+            record.bookKey = Self.bookKey(forRelativePath: record.relativePath)
+        }
+        if record.deviceName.isEmpty {
+            record.deviceName = Self.deviceName
+        }
+        record.progress = record.progress.isFinite ? min(max(record.progress, 0), 1) : 0
+        if let page = record.page, page < 0 { record.page = 0 }
+
+        try await ensureContainer()
+
+        let remote: BookRecord?
+        do {
+            remote = try await loadRecord(bookKey: record.bookKey)
+        } catch {
+            NSLog("Bookself: 读远端记录失败，本次不写：\(error.localizedDescription)")
+            throw error
+        }
+        // 只并集合：标量是 planner 已经裁决过的结果，服务端不得再按时间戳改。
+        record = Self.recordPreferringScalars(local: record, remote: remote)
+
+        record.updatedAt = Date()
+        record.deviceName = Self.deviceName
+        let data = Self.encodeRecord(record)
+        try await client.writeAtomically(data, to: recordPath(for: record.bookKey))
+    }
+
     /// 写前合并（`saveRecord` 用）：远端没有记录就原样写本地；有记录就至少把两端的
     /// 集合 / 墓碑并起来，标量按 `updatedAt` 决胜——远端不更新时保留本地标量
     /// （本次写入方），但绝不丢远端集合。
@@ -1005,6 +1045,19 @@ actor SidecarStore: SidecarRemote {
         return union
     }
 
+    /// 显式推送的写前合并（`saveRecordPreferScalars` 用）：标量**始终**取 `local`
+    /// （调用方已经裁决），远端只贡献集合 / 墓碑。
+    ///
+    /// 与 `recordForSave` 的唯一区别是不看 `updatedAt`：另一台设备时钟领先时，
+    /// 服务器旧标量不能把本次推送换回去（Android `mergeRecords(remote, input)`
+    /// 以 input 为底，语义相同）。
+    static func recordPreferringScalars(local: BookRecord, remote: BookRecord?) -> BookRecord {
+        guard let remote, remote != local else { return local }
+        // `merged` 以第二个参数为底：把 local 当 remote 传，标量 / 时间戳都来自 local；
+        // 第一个参数 remote 只贡献书签 / 笔记 / 标注 / 墓碑的并集。
+        return merged(local: remote, remote: local)
+    }
+
     /// 打开书时的服务器权威快照：服务器有记录就以它的标量（page / progress /
     /// locator / updatedAt）为准，本机 pending 只贡献集合（书签 / 笔记 / 标注 / 墓碑）。
     ///
@@ -1015,6 +1068,12 @@ actor SidecarStore: SidecarRemote {
     static func openingRecord(local: BookRecord?, remote: BookRecord) -> BookRecord {
         guard let local else { return remote }
         let union = merged(local: local, remote: remote)
+        // P1-2：服务器记录可能是一个「空 / 毒记录」（progress 0 / page nil / locator nil）——
+        // 历史版本在服务器无记录且本机无快照时 push 过这种空记录。它没有任何可信的
+        // 阅读位置，不能当权威把本机 pending 的有效 page / progress 清掉；集合仍按并集。
+        if BookRecordSyncer.isScalarless(remote), !BookRecordSyncer.isScalarless(local) {
+            return BookRecordSyncPlanner.withScalars(union, scalarFrom: local)
+        }
         // `withScalars` 同时把 updatedAt / deviceName 钉回服务器：本机 pending 的
         // 「内容时间」不能成为打开后的记录时间，否则下一次 LWW 又会判它更新。
         return BookRecordSyncPlanner.withScalars(union, scalarFrom: remote)
@@ -1809,6 +1868,21 @@ struct PendingEdit: Codable {
 protocol SidecarRemote: Sendable {
     func loadRecord(bookKey: String) async throws -> BookRecord?
     func saveRecord(_ record: BookRecord) async throws
+    /// 显式推送：标量保留调用方（sync planner）已经裁决的值，服务器只做集合并集
+    /// （含删除墓碑），**不再用 `updatedAt` 把标量换回服务器旧值**。
+    ///
+    /// 必须与 `saveRecord` 分开：`saveRecord` 写前会重读远端并按 LWW 选标量，
+    /// 另一台设备时钟领先（`remote.updatedAt > 本次 now()`）时会把刚决定的进度
+    /// 静默换回旧值——调用方拿到「成功」、基线也推进到新进度，服务器却仍是旧页。
+    ///
+    /// 默认实现回落到 `saveRecord`，内存 fake 无需重写（与 Android `SidecarRemote` 同构）。
+    func saveRecordPreferScalars(_ record: BookRecord) async throws
+}
+
+extension SidecarRemote {
+    func saveRecordPreferScalars(_ record: BookRecord) async throws {
+        try await saveRecord(record)
+    }
 }
 
 /// 本机同步元数据端口：基线 + 待重试。实现见 LocalRecordStore.swift 的 FileSyncMetaStore。
@@ -1855,19 +1929,32 @@ enum SyncOutcome {
 /// 纯同步决策（与 Android `BookRecordSyncPlanner` 对齐）。
 enum BookRecordSyncPlanner {
 
-    /// 手动「同步阅读记录」的底稿优先级：本机待重试 → 上次成功同步的基线 →
-    /// 服务器记录（只有前面都没有时才读服务器当底稿）。
+    /// 手动「同步阅读记录」的底稿优先级：本机待重试 → 上次成功同步的基线。
     ///
     /// 关键：**不能先读服务器**。旧实现用服务器记录当 local，planner 看到
     /// `local == remote` 就会判「本机没改过」→ `upToDate`，随后 `commitSynced`
     /// 把 pending（刚读到第五章的那份）清掉：服务器仍是旧进度，重开书自然回到旧页。
     /// 先取 pending / baseline 才能让三方合并区分「本机改了」与「服务器改了」。
+    ///
+    /// 两者都没有时返回 nil，由 `syncNow` 读服务器（先读会让上面的误判重新出现）。
+    /// 早先这里还有一个永远传 nil 的 `remote` 参数，第三分支不可达、测试也无法区分，
+    /// 已删除（P2-3）。
     static func manualSyncLocal(
         pending: BookRecord?,
-        baseline: BookRecord?,
-        remote: BookRecord?
+        baseline: BookRecord?
     ) -> BookRecord? {
-        pending ?? baseline ?? remote
+        pending ?? baseline
+    }
+
+    /// 本机完全没有快照时读到的服务器记录，能不能当底稿？
+    ///
+    /// 没有记录（nil）或只有空 / 毒记录（`isScalarless`，历史版本 push 上去的
+    /// progress 0 / page nil）都返回 nil：`syncNow` 据此提示用户，而不是凭空
+    /// 构造一条空记录 push 到服务器（P2-6）。空记录一旦留在服务器上，其它设备
+    /// 打开这本书会把它当权威，清掉本机有效进度（P1-2 的源头）。
+    static func manualSyncRemoteSeed(_ remote: BookRecord?) -> BookRecord? {
+        guard let remote, !BookRecordSyncer.isScalarless(remote) else { return nil }
+        return remote
     }
 
     static func plan(local: BookRecord, remote: BookRecord?, base: BookRecord?) -> SyncPlan {
@@ -1940,6 +2027,48 @@ enum BookRecordSyncPlanner {
     static func isBodyNewer(_ candidate: BookRecord, _ reference: BookRecord) -> Bool {
         candidate.updatedAt > reference.updatedAt
     }
+}
+
+/// 按 key 串行执行异步任务的链。协调器用它把「阅读器保存 / 手动同步 / 重试 /
+/// 打开书读记录」排到同一本书的同一条队列上（与 Android `RecordSyncCoordinator`
+/// 的 per-key 串行链同构）。
+///
+/// 关键契约：`enqueue` 在**返回前**同步登记新的链尾，调用方不需要等任务开跑，
+/// 下一个任务就一定排在它后面。旧实现把登记放在外层 `Task` 里，退出保存尚未登记时
+/// 手动同步可能先跑，拿旧服务器记录报「已同步」——竞态就是这样回来的。
+@MainActor
+final class SerialTaskChain {
+    private var tails: [String: Task<Void, Never>] = [:]
+
+    @discardableResult
+    func enqueue<T>(key: String, work: @escaping @MainActor () async -> T) -> Task<T, Never> {
+        let previous = tails[key]
+        let task = Task { @MainActor () -> T in
+            _ = await previous?.value
+            return await work()
+        }
+        // 链尾只记录「上一个任务什么时候彻底结束」，下一个调用 await 它即可。
+        tails[key] = Task { @MainActor in _ = await task.value }
+        return task
+    }
+
+    /// 抛错版本：错误原样带回调用方（打开书读记录要区分「离线」与「服务器没有记录」）。
+    @discardableResult
+    func enqueueThrowing<T>(
+        key: String,
+        work: @escaping @MainActor () async throws -> T
+    ) -> Task<T, Error> {
+        let previous = tails[key]
+        let task = Task { @MainActor () throws -> T in
+            _ = await previous?.value
+            return try await work()
+        }
+        tails[key] = Task { @MainActor in _ = try? await task.value }
+        return task
+    }
+
+    /// 只在服务器身份变化时调用；同一身份下清链会让新旧任务并行做 load→save。
+    func reset() { tails = [:] }
 }
 
 /// 可接线的同步执行器（与 Android `BookRecordSyncer` 同源）。
@@ -2087,7 +2216,11 @@ actor BookRecordSyncer {
     }
 
     private func commitSynced(_ bookKey: String, _ record: BookRecord, wroteRemote: Bool) -> SyncOutcome {
-        meta.writeBaseline(bookKey, record)
+        if !meta.writeBaseline(bookKey, record) {
+            // 基线没落盘不影响本次返回（内存里的同步结果仍然有效），但下一次同步会
+            // 以旧基线做三方判断；磁盘满 / 目录不可写时至少要在日志里留下痕迹（P2-5）。
+            NSLog("Bookself: 同步基线写入失败（磁盘不可写？）：\(bookKey)")
+        }
         meta.clearPending(bookKey)
         conflicts[bookKey] = nil
         remember(bookKey, .upToDate)
@@ -2127,7 +2260,10 @@ actor BookRecordSyncer {
             return .stale(current)
         }
         do {
-            try await remote.saveRecord(record)
+            // 显式推送：标量已由 planner 裁决，只让服务端并集合（P2-2）。否则跨设备
+            // 时钟偏差会让服务端按 updatedAt 把这份刚决定的进度换回旧值
+            //（「保存成功」但服务器进度没变）。
+            try await remote.saveRecordPreferScalars(record)
             return .ok
         } catch {
             return .failure(error)

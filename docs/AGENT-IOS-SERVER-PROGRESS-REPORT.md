@@ -74,8 +74,9 @@ local = try await target.store.loadRecord(bookKey: key) ?? BookRecord(...)
   `meta.clearPending(bookKey)`。**用户看到「同步完成」，服务器仍是旧进度，本机第五章 pending
   也被删掉**，重开书自然回到旧页。
 
-修复：新增 `BookRecordSyncPlanner.manualSyncLocal(pending:baseline:remote:)`，
-`syncNow` 的底稿改为 **pending → baseline → 服务器**。这样 planner 能按 baseline 做三方判断：
+修复：新增 `BookRecordSyncPlanner.manualSyncLocal(pending:baseline:)`（审查后删掉了永远传 nil 的
+`remote` 参数，P2-3），`syncNow` 的底稿改为 **pending → baseline**；两者都没有时才读服务器，
+且读到 nil / 空记录时直接提示、不再构造空记录（P2-6）。这样 planner 能按 baseline 做三方判断：
 只有本机改 → push 第五章；只有服务器改 → pull；两边都改 → 冲突面板（保留手动选择入口）。
 
 ### 片段 B：退出保存与手动同步的串行链登记存在竞态
@@ -134,7 +135,9 @@ xcodebuild -project Bookself.xcodeproj -scheme Bookself -configuration Debug \
 ## 7. 遗留风险
 
 - **本机未同步的阅读位置会被服务器覆盖**：这是需求明确要求的行为；若用户想保留本机进度，
-  只能在手动同步产生的冲突面板里选「保留本机」。pending 里的标注不受影响。
+  只能在**打开书之前**由手动同步产生的冲突面板里选「保留本机」。注意打开书会把 pending 的
+  标量改写成服务器值，打开之后这个候选不再存在——取舍与恢复路径见 8.7（P2-1）。pending 里的
+  标注不受影响。
 - **pending 的 `updatedAt` 仍是内容时间，服务器记录仍是写入时间**：自动重试
   （`retryPending`）和全量同步的 `pushPending` 仍走原有 LWW 语义；一本很久没打开、
   带着旧版本 pending 的书，联网自动重试时仍可能按旧时间戳推送。本次只保证「打开书」与
@@ -144,3 +147,90 @@ xcodebuild -project Bookself.xcodeproj -scheme Bookself -configuration Debug \
   以旧 baseline 为底稿，属于低概率 IO 失败场景。
 - **其他 profile 的服务器书 / 本机书**不走 `loadReadingRecord` 的当前服务器分支，行为不变。
 - 多设备时钟偏差仍然存在；服务器 `updatedAt` 作为写入时刻的语义没有改动（改动会破坏跨端契约）。
+
+## 8. 审查后修复（P1/P2）
+
+依据 `docs/REVIEW-IOS-SERVER-PROGRESS.md` 的第 7 节问题清单，在同一分支补做了以下修复。
+
+### 8.1 P1-1：打开书读记录纳入 per-key 串行链
+
+`loadReadingRecord` 的「读服务器 → `openingRecord` 合并 → 写 pending / baseline」整体移入
+`SerialTaskChain.enqueueThrowing(key:)`，与 `enqueueReaderSave` / `syncNow` / `retryPending`
+共用同一条 per-key 链。并发顺序变为：同步（含 `commitSynced` 的 baseline / pending 写）先跑完，
+打开书才读服务器并写 meta；或打开书的 meta 写先完成，同步再基于新 meta 决策——不会再出现
+「同步成功后，打开流程用旧服务器记录把 baseline/pending 写回旧页」的交错。
+
+链内只直接调 `target.store.loadRecord`，**不调用** `syncNow` / `serialized(key)`，不会自己等
+自己死锁。串行链实现从协调器里的字典抽成 `SidecarStore.swift` 的 `SerialTaskChain`
+（`enqueue` / `enqueueThrowing` / `reset`）；协调器原有「返回前同步登记链尾」语义不变，
+新增单测可以直接跑这条生产链。
+
+### 8.2 P1-2：空 / 毒服务器记录不再当权威
+
+`SidecarStore.openingRecord` 检测 `BookRecordSyncer.isScalarless(remote)`（`progress == 0 &&
+page == nil && locator == nil`）：服务器记录为空且本机 pending 有有效标量时，**标量回退本机**
+（`updatedAt` / `deviceName` 也取本机），集合仍并集 + 墓碑。`loadReadingRecord` 在「服务器是
+空记录且本机无 pending」时也不把它写进 baseline：有有效 baseline 就用 baseline 并与服务器集合
+并集，否则返回 nil。`syncNow` 无本机快照时用 `manualSyncRemoteSeed` 过滤 nil / 空记录（P2-6）。
+
+### 8.3 P2-2：iOS 补齐 `saveRecordPreferScalars`
+
+`SidecarRemote` 新增 `saveRecordPreferScalars`，默认实现回落 `saveRecord`（内存 fake 无需重写，
+与 Android 同构）。`SidecarStore` 的实现是「标量取入参、只并集合 / 墓碑」，纯合并抽成
+`SidecarStore.recordPreferringScalars(local:remote:)`；`BookRecordSyncer.guardedSave` 的 push
+路径改走它。效果：即使服务器那份 `updatedAt` 比本机 `now()` 更晚（另一台设备时钟领先），
+手动同步 / 显式推送的第五章也不会被 `saveRecord` 的 LWW 二次裁决换回旧页。
+
+### 8.4 P2-5：本机写失败不再静默
+
+`loadReadingRecord`：`writePending` 失败时 NSLog 并返回本机 pending（界面与磁盘一致，不把只
+存在内存里的服务器标量当已落盘）；`writeBaseline` 失败 NSLog。`BookRecordSyncer.commitSynced`
+与被动拉取的 baseline 写也补了失败告警。
+
+### 8.5 P2-6：无记录不推空记录
+
+`syncNow` 在 pending / baseline 都为空、服务器也没有有效记录（nil 或 `isScalarless`）时返回
+nil，并提示「没有可同步的阅读记录」，不再构造 `BookRecord(...)` 空记录 push 到服务器。
+
+### 8.6 P2-3 / P2-4：测试补强
+
+- `manualSyncLocal` 删除永远传 nil 的 `remote` 参数，签名改为 `(pending:baseline:)`；
+  「两者都空 → nil」现在可区分（旧的第三条用例依赖服务器记录、断言值相同，已删除）。
+- 新增用例：
+  - 空服务器记录 + 本机第五章 → `openingRecord` 仍返回第五章，服务器集合照样并集；
+  - `recordPreferringScalars` 在服务器 `updatedAt` 更晚时保留入参标量；
+  - syncer push 走 `saveRecordPreferScalars`：fake 复刻 `saveRecord` 的 LWW，若回退旧实现，
+    服务器会停在第二页（当前断言服务器最终第五章）；
+  - `SidecarRemote` 默认实现回落到 `saveRecord`；
+  - `manualSyncRemoteSeed` 拒绝 nil / 空记录；
+  - `SerialTaskChain` 同 key 任务串行不重叠、按登记顺序执行，不同 key 不互相等待。
+- `testManualSyncPushesPendingChapterFiveWhenServerTimestampIsNewer` 仍直接驱动 syncer
+  （不经过 `syncNow`）。`syncNow` 的底稿顺序由纯函数 + `manualSyncRemoteSeed` 用例覆盖；
+  协调器依赖全局 `ServerSettingsStore` 与真实 SMB，单测不启动真实服务器。
+
+**仍未做**：coordinator 级 `loadReadingRecord` 三态 / 真正并发的「打开 + 同步」集成测试
+（需要可注入的 fake target 与服务器配置，超出本次白名单）。串行与空记录语义由纯函数和
+`SerialTaskChain` 覆盖。
+
+### 8.7 P2-1：打开时覆盖 pending 本机标量的取舍（只改报告）
+
+打开书且 pending 存在时，pending 的 `page` / `progress` / `locator` / `updatedAt` 会被改写成
+服务器值——这是「打开默认服务器优先」的实现方式。副作用是：如果 pending 是用户离线读到第
+五章的进度，或冲突面板里等待选择的「保留本机」候选，**打开之后这份本机标量就不可恢复**；
+`resolve(... keepLocal)` 只能用于「还没打开书时手动同步产生的冲突面板」。
+
+**恢复路径唯一**：在打开书**之前**，用书库卡片的「同步阅读记录」触发冲突面板并选「保留本机」
+（此时 pending 仍是原值）；一旦已经打开过书，pending 标量已钉成服务器值，只能靠用户重新阅读
+产生新进度。这是需求「打开书一律采用服务器进度」下接受的取舍，不是遗漏。
+
+### 8.8 验证
+
+```bash
+xcodebuild -project Bookself.xcodeproj -scheme Bookself -configuration Debug \
+  -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath /tmp/dd-ios-progress-fix2 build-for-testing CODE_SIGNING_ALLOWED=NO
+```
+
+结果：`exit=0`，`** TEST BUILD SUCCEEDED **`（app + BookselfTests 均编译通过）。
+按任务约束**未执行** `xcodebuild test`（另一个代理正在使用模拟器），新增单测只完成编译，
+未在模拟器上运行。

@@ -267,9 +267,10 @@ final class ReaderSyncCoordinator: ObservableObject {
     private var currentIdentity = ""
     /// 当前配置对应的同步目标（含独立的 SMBClient，连接可复用）。
     private var cachedTarget: RecordSyncTarget?
-    /// 按 bookKey 的串行任务链：阅读器保存、手动同步、重试共用一条队列，
+    /// 按 bookKey 的串行任务链：阅读器保存、手动同步、重试、打开书读记录共用一条队列，
     /// 永远不会出现两次 load→merge→save 交错把对方字段盖掉。
-    private var chains: [String: Task<Void, Never>] = [:]
+    /// 定义在 SidecarStore.swift（`SerialTaskChain`），纯逻辑可单测。
+    private let chains = SerialTaskChain()
     private var syncers: [String: BookRecordSyncer] = [:]
     private var lastRetryAt: Date = .distantPast
     /// 自动重试的最小间隔：切回前台很频繁，不能每次都去敲服务器。
@@ -424,13 +425,7 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     /// 阅读计划专用串行链；和书籍记录共用 `chains`，key 不会与 bookKey（纯 hex）冲突。
     private func serializedPlan<T>(_ work: @escaping @MainActor () async -> T) async -> T {
-        let previous = chains[Self.readingPlanChainKey]
-        let task = Task { @MainActor () -> T in
-            _ = await previous?.value
-            return await work()
-        }
-        chains[Self.readingPlanChainKey] = Task { @MainActor in _ = await task.value }
-        return await task.value
+        await chains.enqueue(key: Self.readingPlanChainKey, work: work).value
     }
 
     // MARK: - 身份与元数据目录
@@ -496,7 +491,7 @@ final class ReaderSyncCoordinator: ObservableObject {
         if Self.shouldResetChains(currentIdentity: currentIdentity, newIdentity: newIdentity) {
             // 身份变了：旧链写的是另一台服务器 / 另一个目录，留着只会与新链并行。
             // 旧任务自身的身份守卫（`matchesCurrentConfiguration`）会作废它的 UI 结果。
-            chains = [:]
+            chains.reset()
         }
         refreshConfiguration(identity: newIdentity)
         if ServerSettingsStore.shared.settings.isConfigured {
@@ -613,21 +608,14 @@ final class ReaderSyncCoordinator: ObservableObject {
         _ key: String,
         _ work: @escaping @MainActor () async -> SyncOutcome?
     ) -> Task<SyncOutcome?, Never> {
-        let previous = chains[key]
-        let task = Task { @MainActor () -> SyncOutcome? in
-            _ = await previous?.value
-            return await work()
-        }
-        // 链尾只记录「上一个任务什么时候彻底结束」，下一个调用 await 它即可。
-        chains[key] = Task { @MainActor in _ = await task.value }
-        return task
+        chains.enqueue(key: key, work: work)
     }
 
     private func serialized(
         _ key: String,
         _ work: @escaping @MainActor () async -> SyncOutcome?
     ) async -> SyncOutcome? {
-        await enqueueSerialized(key, work).value
+        await chains.enqueue(key: key, work: work).value
     }
 
     // MARK: - 阅读器日常保存
@@ -757,29 +745,44 @@ final class ReaderSyncCoordinator: ObservableObject {
             return migrated
         }
 
-        var record: BookRecord?
-        do {
-            record = try await target.store.loadRecord(bookKey: key)
-        } catch {
-            // 断网打开书：读不到侧车，但本机还有待重试的那一份，先按它恢复页码，
-            // 否则用户会看到进度退回到上一次成功同步的位置。
-            if let pending = metaStore(for: target).readPending(key) {
-                return await migratedOnLoad(pending.record, book: book, key: key)
-            }
-            throw error
-        }
         let meta = metaStore(for: target)
-        if let existing = record {
-            // 服务器有这本书的记录：页号 / 进度一律采用服务器值，即使本机 pending
-            // 的 updatedAt 更新。pending 可能只是上次没同步出去的旧位置（另一台设备
-            // 已经读到第五章，这台还停在三章），它的时间不能成为权威。
-            // 集合仍按并集合并：本机新增的书签 / 笔记 / 标注一条都不丢。
+        // P1-1：读服务器 + 合并 + 写 pending/baseline 必须和阅读器保存 / 手动同步 /
+        // 自动重试排在**同一条 per-key 串行链**上。旧实现不在链上：用户点「同步阅读
+        // 记录」后立刻打开同一本书，打开流程可能读到同步前的旧服务器记录，并在链上的
+        // `commitSynced` 之后把旧值写回 pending/baseline；本次会话再加一条标注时，
+        // `performReaderSave` 就以旧值为底稿，把服务器刚同步的新进度顶回去。
+        //
+        // 链内只允许直接读 target.store：不能再调 syncNow / serialized(key)，
+        // 那会自己等自己而死锁。
+        let task = chains.enqueueThrowing(key: key) { () async throws -> BookRecord? in
+            let remote: BookRecord?
+            do {
+                remote = try await target.store.loadRecord(bookKey: key)
+            } catch {
+                // 断网打开书：读不到侧车，但本机还有待重试的那一份，先按它恢复页码，
+                // 否则用户会看到进度退回到上一次成功同步的位置。
+                if let pending = meta.readPending(key) {
+                    return pending.record
+                }
+                throw error
+            }
+
+            guard let existing = remote else {
+                // 服务器上没有这本书记录：本机 pending 是唯一副本，按现状直接使用。
+                return meta.readPending(key)?.record
+            }
+
             if let pending = meta.readPending(key) {
+                // 服务器有这本书的记录：页号 / 进度一律采用服务器值，即使本机 pending
+                // 的 updatedAt 更新。pending 可能只是上次没同步出去的旧位置（另一台设备
+                // 已经读到第五章，这台还停在三章），它的时间不能成为权威。
+                // 集合仍按并集合并：本机新增的书签 / 笔记 / 标注一条都不丢。
+                // 服务器记录为空 / 毒记录时 `openingRecord` 回退本机标量（P1-2）。
                 let opened = SidecarStore.openingRecord(local: pending.record, remote: existing)
                 // 把 pending 的标量也改写成服务器值。否则用户只是「打开→退出」或加一条
                 // 标注时，performReaderSave 以 pending 当底稿，会把本机旧页号又推回服务器，
                 // 下一次打开就又看到旧进度。
-                meta.writePending(
+                let saved = meta.writePending(
                     key,
                     PendingEdit(
                         record: opened,
@@ -787,17 +790,35 @@ final class ReaderSyncCoordinator: ObservableObject {
                         stagedAt: pending.stagedAt
                     )
                 )
-                record = opened
-            } else {
-                // 没有待重试副本：把刚读到的服务器记录记为「上次成功同步的基线」。
-                // 之后用户加标注 / 退出触发 performReaderSave 时，底稿的标量就是
-                // 服务器值，不会拿更旧的 baseline 页号把服务器进度顶回去。
-                _ = meta.writeBaseline(key, existing)
+                guard saved else {
+                    // 磁盘没落下这份「服务器优先」的 pending：返回本机那份，保证界面
+                    // 与磁盘一致，下次保存不会拿只存在内存里的标量当真值（P2-5）。
+                    NSLog("Bookself: 打开书时更新 pending 失败（磁盘不可写？）：《\(book.title)》")
+                    return pending.record
+                }
+                return opened
             }
-        } else if let pending = meta.readPending(key) {
-            // 服务器上没有这本书记录：本机 pending 是唯一副本，按现状直接使用。
-            record = pending.record
+
+            if BookRecordSyncer.isScalarless(existing) {
+                // 服务器上有文件但没有任何可信阅读位置（历史版本在无本机快照时 push 过
+                // progress 0 / page nil 的空记录）。不能把它写进 baseline，也不能当权威
+                // 返回：否则 performReaderSave 的底稿标量是空的，本机有效进度会在下一次
+                // 保存后消失。按「服务器无记录」处理：先用本机 baseline（若有），集合仍并集。
+                if let baseline = meta.readBaseline(key), !BookRecordSyncer.isScalarless(baseline) {
+                    return SidecarStore.openingRecord(local: baseline, remote: existing)
+                }
+                return nil
+            }
+
+            // 没有待重试副本：把刚读到的服务器记录记为「上次成功同步的基线」。
+            // 之后用户加标注 / 退出触发 performReaderSave 时，底稿的标量就是
+            // 服务器值，不会拿更旧的 baseline 页号把服务器进度顶回去。
+            if !meta.writeBaseline(key, existing) {
+                NSLog("Bookself: 打开书时写 baseline 失败（磁盘不可写？）：《\(book.title)》")
+            }
+            return existing
         }
+        let record = try await task.value
         guard let record else { return nil }
         return await migratedOnLoad(record, book: book, key: key)
     }
@@ -1258,7 +1279,9 @@ final class ReaderSyncCoordinator: ObservableObject {
         library.endBatchUpdate()
         batchOpen = false
         for item in applied {
-            meta.writeBaseline(item.key, item.record)
+            if !meta.writeBaseline(item.key, item.record) {
+                NSLog("Bookself: 拉取记录后写 baseline 失败（磁盘不可写？）：\(item.key)")
+            }
             // 基线指纹必须是**本次枚举**看到的那个值：回读后再 stat 会把枚举之后
             // 别的设备新写的内容记成「已看过」，下一轮就漏掉。
             if let stamp = item.stamp {
@@ -1297,13 +1320,7 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     /// 与 `serialized` 同一条 per-key 链，但返回泛型结果（拉取记录要用）。
     private func serializedValue<T>(_ key: String, _ work: @escaping @MainActor () async -> T) async -> T {
-        let previous = chains[key]
-        let task = Task { @MainActor () -> T in
-            _ = await previous?.value
-            return await work()
-        }
-        chains[key] = Task { @MainActor in _ = await task.value }
-        return await task.value
+        await chains.enqueue(key: key, work: work).value
     }
 
     private func finish(_ report: FullSyncReport) {
@@ -1359,16 +1376,18 @@ final class ReaderSyncCoordinator: ObservableObject {
             var local: BookRecord
             if let snapshot = BookRecordSyncPlanner.manualSyncLocal(
                 pending: meta.readPending(key)?.record,
-                baseline: meta.readBaseline(key),
-                remote: nil
+                baseline: meta.readBaseline(key)
             ) {
                 local = snapshot
             } else {
+                // 本机完全没有快照：这时才读服务器。没有记录 / 只有空毒记录时
+                // **不能**凭空构造空记录 push（P2-6）：那会在服务器上留下
+                // progress 0 / page nil 的记录，其它设备打开这本书会把它当权威，
+                // 清掉本机有效进度（P1-2 的源头）。
+                let remote: BookRecord?
                 do {
-                    local = try await target.store.loadRecord(bookKey: key)
-                        ?? BookRecord(bookKey: key, relativePath: book.remotePath ?? "", title: book.title)
+                    remote = try await target.store.loadRecord(bookKey: key)
                 } catch {
-                    // 读不到远端且本机也没有任何快照：不要伪造空记录（见下）。
                     self.states[key] = .notSynced
                     self.alert = SyncAlert(
                         title: "无法读取服务器上的阅读记录",
@@ -1376,6 +1395,15 @@ final class ReaderSyncCoordinator: ObservableObject {
                     )
                     return nil
                 }
+                guard let anchor = BookRecordSyncPlanner.manualSyncRemoteSeed(remote) else {
+                    self.states[key] = .notSynced
+                    self.alert = SyncAlert(
+                        title: "没有可同步的阅读记录",
+                        message: "本机没有待同步的记录，服务器上这本书也还没有有效记录。先打开书读一段，退出后再同步。"
+                    )
+                    return nil
+                }
+                local = anchor
             }
             if local.relativePath.isEmpty { local.relativePath = book.remotePath ?? "" }
             if local.title.isEmpty { local.title = book.title }

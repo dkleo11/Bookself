@@ -15,8 +15,12 @@ final class RecordSyncCoreTests: XCTestCase {
         var failOnLoad: Error?
         var saveCount = 0
         var loadCount = 0
+        var preferScalarsCount = 0
         var overrideOnLoadCall: Int?
         var overrideRecord: BookRecord?
+        /// 复刻 `SidecarStore.saveRecord` 的 write-then-LWW：服务器那份 `updatedAt`
+        /// 更晚时，标量会被换回服务器旧值。用来证明 push 路径没有走这条 LWW。
+        var savesUseServerLWW = false
 
         init(current: BookRecord? = nil) { self.current = current }
 
@@ -30,11 +34,28 @@ final class RecordSyncCoreTests: XCTestCase {
         func saveRecord(_ record: BookRecord) async throws {
             if let failOnSave { throw failOnSave }
             saveCount += 1
-            current = record
+            if savesUseServerLWW, let current {
+                // SidecarStore.saveRecord 的二次裁决：远端 updatedAt 更晚 → 标量取远端。
+                self.current = SidecarStore.recordForSave(local: record, remote: current)
+            } else {
+                current = record
+            }
+        }
+
+        func saveRecordPreferScalars(_ record: BookRecord) async throws {
+            if let failOnSave { throw failOnSave }
+            preferScalarsCount += 1
+            saveCount += 1
+            if savesUseServerLWW, let existing = current {
+                current = SidecarStore.recordPreferringScalars(local: record, remote: existing)
+            } else {
+                current = record
+            }
         }
 
         func setFailOnSave(_ error: Error?) { failOnSave = error }
         func setFailOnLoad(_ error: Error?) { failOnLoad = error }
+        func setSavesUseServerLWW(_ enabled: Bool) { savesUseServerLWW = enabled }
         func setOverride(onLoadCall call: Int, record: BookRecord) {
             overrideOnLoadCall = call
             overrideRecord = record
@@ -531,32 +552,39 @@ final class RecordSyncCoreTests: XCTestCase {
         XCTAssertEqual(opened.allDeletions.map(\.id), [highlightID])
     }
 
-    /// 手动同步的底稿优先级：pending → baseline → 服务器记录。
-    /// 先读服务器会让 planner 误判「本机没改」，把刚读到的页号当成已同步清掉。
-    func testManualSyncSnapshotPrefersPendingThenBaselineThenServer() {
+    /// 手动同步的底稿优先级：pending → baseline。两者都没有时返回 nil，由 `syncNow`
+    /// 再去读服务器——helper 自己绝不能拿服务器记录当底稿（P2-3：旧签名里那个永远传
+    /// nil 的 `remote` 参数已删除，第三条用例不再无法区分 nil 与 server）。
+    func testManualSyncSnapshotPrefersPendingThenBaseline() {
         let pending = record(progress: 0.5, page: 25, updatedAt: Date(timeIntervalSince1970: 100))
         let baseline = record(progress: 0.2, page: 2, updatedAt: Date(timeIntervalSince1970: 50))
-        let server = record(progress: 0.2, page: 2, updatedAt: Date(timeIntervalSince1970: 300))
 
         XCTAssertEqual(
-            BookRecordSyncPlanner.manualSyncLocal(
-                pending: pending, baseline: baseline, remote: server
-            )?.page,
+            BookRecordSyncPlanner.manualSyncLocal(pending: pending, baseline: baseline)?.page,
             25,
             "有 pending 时必须用它当底稿，即使服务器 updatedAt 更晚"
         )
         XCTAssertEqual(
-            BookRecordSyncPlanner.manualSyncLocal(
-                pending: nil, baseline: baseline, remote: server
-            )?.page,
+            BookRecordSyncPlanner.manualSyncLocal(pending: nil, baseline: baseline)?.page,
             2
         )
-        XCTAssertEqual(
-            BookRecordSyncPlanner.manualSyncLocal(
-                pending: nil, baseline: nil, remote: server
-            )?.page,
-            2
+        XCTAssertNil(
+            BookRecordSyncPlanner.manualSyncLocal(pending: nil, baseline: nil),
+            "本机没有任何快照时必须返回 nil，不能凭空拿服务器记录（或空记录）当底稿"
         )
+    }
+
+    /// P2-6：本机无快照时读到的服务器记录，nil / 空毒记录都不能当底稿，
+    /// 否则 `syncNow` 会 push 一条 progress 0 / page nil 的空记录到服务器。
+    func testManualSyncRemoteSeedRejectsMissingAndEmptyServerRecords() {
+        XCTAssertNil(BookRecordSyncPlanner.manualSyncRemoteSeed(nil))
+        let empty = record(key: "key", progress: 0, page: nil, locator: nil)
+        XCTAssertNil(
+            BookRecordSyncPlanner.manualSyncRemoteSeed(empty),
+            "空/毒记录不能被当成可同步的服务器记录"
+        )
+        let chapterFive = record(key: "key", progress: 0.5, page: 25, locator: "ep:ch5:0")
+        XCTAssertEqual(BookRecordSyncPlanner.manualSyncRemoteSeed(chapterFive)?.page, 25)
     }
 
     /// 打开书时的迁移写回以服务器记录为 `base`：只加标注，不改服务器页号 / 进度。
@@ -604,7 +632,7 @@ final class RecordSyncCoreTests: XCTestCase {
         )
         let syncer = makeSyncer(remote, meta)
         let local = BookRecordSyncPlanner.manualSyncLocal(
-            pending: pending, baseline: meta.readBaseline("key"), remote: oldServer
+            pending: pending, baseline: meta.readBaseline("key")
         )!
 
         let outcome = await syncer.sync(bookKey: "key", local: local)
@@ -618,6 +646,178 @@ final class RecordSyncCoreTests: XCTestCase {
         XCTAssertEqual(serverNow?.page, 25, "同步成功后服务器记录必须是第五章")
         XCTAssertEqual(serverNow?.progress ?? -1, 0.5)
         XCTAssertNil(meta.readPending("key"), "推送成功后才允许清 pending")
+    }
+
+    /// P1-2：服务器记录非 nil 但没有任何可信标量（progress 0 / page nil / locator nil），
+    /// 不能当权威清掉本机 pending 的有效进度。集合仍并集合并。
+    func testOpeningRecordKeepsLocalChapterFiveWhenServerRecordIsEmpty() {
+        let serverBookmark = bookmark(UUID(), page: 1)
+        let local = record(
+            progress: 0.5, page: 25, locator: "ep:ch5:0",
+            updatedAt: Date(timeIntervalSince1970: 200)
+        )
+        let emptyServer = record(
+            progress: 0, page: nil, locator: nil,
+            bookmarks: [serverBookmark],
+            updatedAt: Date(timeIntervalSince1970: 9_000_000)
+        )
+
+        let opened = SidecarStore.openingRecord(local: local, remote: emptyServer)
+
+        XCTAssertEqual(opened.page, 25, "空服务器记录不能把本机第五章清掉")
+        XCTAssertEqual(opened.progress, 0.5)
+        XCTAssertEqual(opened.locator, "ep:ch5:0")
+        XCTAssertEqual(opened.updatedAt, local.updatedAt,
+                       "空记录的写入时刻也不能成为打开后的权威时间")
+        XCTAssertEqual(opened.bookmarks.map(\.id), [serverBookmark.id],
+                       "服务器上的集合仍要并集进来")
+    }
+
+    /// P2-2：显式推送的写前合并只看入参标量；服务器那份 updatedAt 更晚也不能换回旧页。
+    func testRecordPreferringScalarsKeepsInputScalarsWhenServerTimestampIsNewer() {
+        let serverBookmark = bookmark(UUID(), page: 2)
+        let local = record(
+            progress: 0.5, page: 25, locator: "ep:ch5:0",
+            updatedAt: Date(timeIntervalSince1970: 200)
+        )
+        let server = record(
+            progress: 0.2, page: 2, locator: "page:2",
+            bookmarks: [serverBookmark],
+            updatedAt: Date(timeIntervalSince1970: 9_000_000)
+        )
+
+        let written = SidecarStore.recordPreferringScalars(local: local, remote: server)
+
+        XCTAssertEqual(written.page, 25, "标量必须用调用方已经裁决的值")
+        XCTAssertEqual(written.progress, 0.5)
+        XCTAssertEqual(written.locator, "ep:ch5:0")
+        XCTAssertEqual(written.updatedAt, local.updatedAt, "内容时间也取入参")
+        XCTAssertEqual(written.bookmarks.map(\.id), [serverBookmark.id],
+                       "服务器新增集合仍要并集，不能整条覆盖")
+    }
+
+    /// P2-2：syncer 的 push 必须走 `saveRecordPreferScalars`。用「服务器时钟领先」的
+    /// fake（saveRecord 会按 LWW 把标量换回旧值）验证：服务器最终仍是第五章。
+    func testPushPrefersScalarsWhenServerTimestampIsNewer() async {
+        let meta = MemMeta()
+        let baseline = record(progress: 0.2, page: 2, locator: "page:2",
+                              updatedAt: Date(timeIntervalSince1970: 100))
+        meta.bases["key"] = baseline
+        // 服务器 updatedAt 远晚于 makeSyncer 的 now()（3_000_00x），模拟另一台设备时钟领先。
+        let server = record(progress: 0.2, page: 2, locator: "page:2",
+                            updatedAt: Date(timeIntervalSince1970: 9_000_000))
+        let remote = FakeRemote(current: server)
+        await remote.setSavesUseServerLWW(true)
+        let pending = record(progress: 0.5, page: 25, locator: "ep:ch5:0",
+                             updatedAt: Date(timeIntervalSince1970: 200))
+        meta.pendings["key"] = PendingEdit(record: pending, reason: "test", stagedAt: Date())
+
+        let syncer = makeSyncer(remote, meta)
+        let local = BookRecordSyncPlanner.manualSyncLocal(
+            pending: meta.readPending("key")?.record, baseline: meta.readBaseline("key")
+        )!
+
+        let outcome = await syncer.sync(bookKey: "key", local: local)
+        guard case .synchronized(_, let wroteRemote) = outcome, wroteRemote else {
+            return XCTFail("应推送第五章，实际：\(outcome)")
+        }
+        let preferCount = await remote.preferScalarsCount
+        XCTAssertEqual(preferCount, 1, "显式推送必须走 saveRecordPreferScalars，而不是 saveRecord 的 LWW")
+        let serverNow = try? await remote.loadRecord(bookKey: "key")
+        XCTAssertEqual(serverNow?.page, 25, "服务器 updatedAt 更晚时也不能把第五章换回旧页")
+        XCTAssertEqual(serverNow?.progress ?? -1, 0.5)
+        XCTAssertNil(meta.readPending("key"))
+    }
+
+    /// P2-2：`SidecarRemote` 的默认实现必须回落到 `saveRecord`，不破坏内存 fake。
+    func testDefaultSaveRecordPreferScalarsFallsBackToSaveRecord() async throws {
+        let remote = LegacyRemote(current: nil)
+        try await remote.saveRecordPreferScalars(
+            record(progress: 0.5, page: 25, locator: "ep:ch5:0")
+        )
+        let saveCount = await remote.saveCount
+        XCTAssertEqual(saveCount, 1)
+        let stored = try await remote.loadRecord(bookKey: "key")
+        XCTAssertEqual(stored?.page, 25)
+    }
+}
+
+/// 只在测试里记录 save 次数的远端：不实现 `saveRecordPreferScalars`，用来验证协议默认回落。
+private actor LegacyRemote: SidecarRemote {
+    var current: BookRecord?
+    var saveCount = 0
+
+    init(current: BookRecord?) { self.current = current }
+
+    func loadRecord(bookKey: String) async throws -> BookRecord? { current }
+
+    func saveRecord(_ record: BookRecord) async throws {
+        saveCount += 1
+        current = record
+    }
+}
+
+/// P1-1 的串行链机制（生产代码 `SerialTaskChain`）：同一 bookKey 的任务必须按登记顺序
+/// 串行执行，后登记的任务不能插到前一个前面；不同 key 互不阻塞。
+@MainActor
+final class SerialTaskChainTests: XCTestCase {
+    private final class Log {
+        var entries: [String] = []
+        var running = false
+    }
+
+    func testSameKeyTasksRunInRegistrationOrderWithoutOverlap() async {
+        let chain = SerialTaskChain()
+        let log = Log()
+
+        let first = chain.enqueue(key: "book") {
+            XCTAssertFalse(log.running, "同一 key 的任务不能重叠")
+            log.running = true
+            log.entries.append("first-start")
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            log.entries.append("first-end")
+            log.running = false
+        }
+        // 让第一个任务真正开跑（sleep 挂起时第二个才排队），覆盖「先跑后登记」的旧竞态。
+        await Task.yield()
+
+        let second = chain.enqueue(key: "book") {
+            XCTAssertFalse(log.running, "第二个任务必须等第一个跑完")
+            log.entries.append("second-start")
+            log.entries.append("second-end")
+        }
+
+        await first.value
+        await second.value
+        XCTAssertEqual(
+            log.entries,
+            ["first-start", "first-end", "second-start", "second-end"],
+            "同一 bookKey 的 load→merge→save 不能交错"
+        )
+    }
+
+    func testDifferentKeysDoNotWaitForEachOther() async {
+        let chain = SerialTaskChain()
+        let log = Log()
+
+        let slow = chain.enqueue(key: "a") {
+            log.entries.append("a-start")
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            log.entries.append("a-end")
+        }
+        await Task.yield()
+        let fast = chain.enqueue(key: "b") {
+            log.entries.append("b-run")
+        }
+
+        await slow.value
+        await fast.value
+        XCTAssertTrue(log.entries.contains("b-run"))
+        XCTAssertLessThan(
+            log.entries.firstIndex(of: "b-run") ?? .max,
+            log.entries.firstIndex(of: "a-end") ?? .max,
+            "不同 key 不应串行等待"
+        )
     }
 }
 
