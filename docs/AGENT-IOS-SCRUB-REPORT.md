@@ -81,3 +81,47 @@ xcodebuild -project Bookself.xcodeproj -scheme Bookself -configuration Debug \
 - **0 宽已 guard**：`trackWidth <= 0` / 非有限值在 View 层 `handleScrubChanged` / `handleScrubEnded` 被忽略，不会开始预览、不会提交；纯函数返回 0 仅作数值安全兜底，不再存在「0 宽松手误跳首页」的路径。
 - 若未来页脚被放到与 `Box.pageSize` 不同的容器尺寸里，`coordinateSpace` 仍以页脚自身 frame 为原点，而 `trackRect` 按 `Box.pageSize` 计算；当前调用点两者严格相等（`footer(...).frame(pageSize)` 直接铺在整页 ZStack 上）。若改版式，需要保持这个约束。
 - RTL 书写方向下进度条仍按几何左→右映射（与现有视觉/Android 口径一致），本次未改变镜像语义。
+
+## 松手提交预览页修复（第二次，基线 `005ad12`）
+
+### 根因
+
+**预览落点与提交落点各自重算，最后一帧到 `onEnded` 之间的微小位移会跨页。**
+
+- 轨道宽 210pt、书 637 页时，1pt ≈ 3.03 页（637 ÷ 210）。用户实测预览停在第 299 页、松手跳到第 304 页：相差 5 页 ≈ 1.65pt。
+- 旧实现 `pageLabelText` / `spreadScrubHint` / `footerPageLabelText` 每次渲染都用 `scrubFraction` 调 `scrubTargetIndex` 重算预览页；`handleScrubEnded` 又拿抬手坐标对应的 `fraction` 重算一次提交页。SwiftUI 最后一帧 `onChanged` 的手势采样与 `onEnded` 的最终坐标之间只要差 1–2pt，提交页就会比页脚显示的页码多 3–6 页，没有任何「所见即所得」保证。
+
+### 改动
+
+1. `Bookself/Features/Reader/ReaderView.swift`
+   - 新增 `@State private var scrubPreviewTarget: Int?`：`handleScrubChanged` 每帧只算一次 `ReaderPageLogic.scrubTargetIndex(fraction:pageCount:)`，与 `scrubFraction` 同时写入。
+   - `pageLabelText`、`footerPageLabelText(spread:)`、`spreadScrubHint` 全部改为只读 `scrubPreviewTarget`，不再各自重算；页脚显示的页码就是将要提交的页。
+   - `handleScrubEnded` 快照 `scrubPreviewTarget` / `scrubPrePage` 后清空全部状态（含 preview target），用 `scrubPreviewTarget` 提交；抬手坐标只作为「预览未建立时」的兜底候选。
+   - `commitScrub` 改为 `commitScrub(target:prePage:)`；VoiceOver adjustable 先按 fraction 调 `scrubCommitTarget(previewTarget: nil, ...)` 再传入同一入口。
+   - 保留：0 宽 guard（进入/途中/松手三处，并同时清 preview target）、竖滑取消、12pt 起手判定、松手才翻页、回跳栈。
+2. `Bookself/Features/Reader/ReaderPageLogic.swift`
+   - 新增纯函数 `scrubCommitTarget(previewTarget:endFraction:pageCount:)`：预览 target 存在时原样提交（按页数夹紧）；只有预览未建立（VoiceOver）才用 fraction 兜底。
+   - 新增 `scrubEndJitterTolerance = 0.005`（0.5% 轨道宽，210pt ≈ 1.05pt）与 `scrubEndDeltaIsJitter`：抬手位移在阈值内视为抖动，连兜底候选都不保留。
+3. `BookselfTests/ReaderPageLogicTests.swift`
+   - `testScrubCommitTargetKeepsFrozenPreviewAcrossEndJitter`：637 页 / 210pt 轨道，1.5pt 抬手位移会把裸 fraction 从第 299 页推到第 304 页（0 基 298 → 303），固化 target 仍提交 298，页脚标签即 `299 / 637`。
+   - `testScrubEndJitterToleranceCoversAboutOnePointOnPhoneTrack`：0.5% = 1.05pt，0.5pt 算抖动、1.5pt 不算，且提交页仍取预览 target。
+   - `testScrubCommitTargetFallsBackToFractionWithoutPreview`：VoiceOver 无预览时的 fraction 兜底与夹紧、非法值不提交。
+
+### 编译验证
+
+命令：
+
+```sh
+cd /Users/leo/Desktop/.bookself-wt/ios-scrub && \
+xcodebuild -project Bookself.xcodeproj -scheme Bookself -configuration Debug \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath /tmp/dd-ios-scrub-fix2 \
+  build-for-testing CODE_SIGNING_ALLOWED=NO
+```
+
+结果：`exit=0`，末行 **`** TEST BUILD SUCCEEDED **`**；生产代码与 `BookselfTests` 均编译通过。按约定未 boot 模拟器、未执行 `xcodebuild test`（用户正在使用模拟器）。
+
+### 遗留风险
+
+- 仍是视图接线，纯逻辑测试锁不住 `handleScrubChanged` 是否真的每帧写 `scrubPreviewTarget`；需在真机 / 模拟器上拖一次确认页脚页码与松手落页严格一致（预期预览 299 → 提交 299）。
+- 预览页与松手页现在强绑定：手指在最后一帧后大幅移动（超过 0.5% 轨道宽）也不会改变提交页。这是「所见即所得」的产品取舍；若未来希望松手位置优先，需要重新引入明确的松手重算路径并单独验收。
+

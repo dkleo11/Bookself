@@ -349,6 +349,40 @@ enum ReaderPageLogic {
         return min(max(readPages - 1, 0), count - 1)
     }
 
+    /// 松手提交的页下标：拖动期间每次 `onChanged` 都把落点固化成
+    /// `scrubPreviewTarget`，松手只提交这个「所见页」，不再按 `onEnded` 坐标重算。
+    ///
+    /// 轨道 210pt、637 页时每 pt ≈ 3.03 页（637 / 210）：手势最后一帧到抬手之间
+    /// 1–2pt 的位移就是 3–6 页，正是「预览停在第 299 页、松手跳到第 304 页」的来源
+    /// （1.5pt 的抖动在 637 页上恰好跨 5 页）。0.5% 轨道比例（210pt ≈ 1pt）以内的
+    /// 抬手位移明确不重算；超过也仍以预览页为准 —— 页脚已经显示这一页，预览即承诺。
+    ///
+    /// 只有预览从未建立（VoiceOver adjustable 等程序化路径）才允许用 `endFraction`
+    /// 兜底换算。返回值已按当前页数夹紧，可直接提交。
+    static func scrubCommitTarget(
+        previewTarget: Int?,
+        endFraction: Double?,
+        pageCount: Int
+    ) -> Int? {
+        let count = max(pageCount, 1)
+        if let previewTarget {
+            return min(max(previewTarget, 0), count - 1)
+        }
+        guard let endFraction, endFraction.isFinite else { return nil }
+        return scrubTargetIndex(fraction: endFraction, pageCount: count)
+    }
+
+    /// 抬手帧相对最后预览帧的「抖动」阈值：0.5% 轨道宽（210pt ≈ 1.05pt）。
+    /// 预览 target 已固化时提交不重算，这个常量只用来把容忍边界写清并单测，
+    /// 避免以后有人把 `onEnded` 坐标重新接回提交路径。
+    static let scrubEndJitterTolerance = 0.005
+
+    static func scrubEndDeltaIsJitter(previewFraction: Double?, endFraction: Double?) -> Bool {
+        guard let previewFraction, let endFraction,
+              previewFraction.isFinite, endFraction.isFinite else { return false }
+        return abs(endFraction - previewFraction) < scrubEndJitterTolerance
+    }
+
     /// 拖动预览的章节标签：EPUB 有章节元数据时显示「第 N 章」，有真实标题就附上；
     /// PDF / 无章节元数据返回 nil，只保留页码（不把「第 N 页」伪装成章节）。
     static func scrubChapterHint(
