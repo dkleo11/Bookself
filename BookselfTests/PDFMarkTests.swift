@@ -143,11 +143,26 @@ final class PDFMarkTests: XCTestCase {
         XCTAssertEqual(PDFReaderProgress.progress(pageIndex: 9, pageCount: 10), 1.0, accuracy: 1e-9)
         XCTAssertEqual(PDFReaderProgress.progress(pageIndex: 0, pageCount: 0), 0)
 
-        XCTAssertEqual(PDFReaderProgress.pageIndex(recordPage: 4, progress: 0.9, pageCount: 10), 3)
+        // page 与 progress 自洽 → 信 page（1 基）。
+        XCTAssertEqual(PDFReaderProgress.pageIndex(recordPage: 4, progress: 0.4, pageCount: 10), 3)
+        // page 与 progress 不自洽（另一套排版）→ 按 progress 兜底。
+        XCTAssertEqual(PDFReaderProgress.pageIndex(recordPage: 4, progress: 0.9, pageCount: 10), 8)
+        // page 越界 → 按 progress，绝不夹到末页。
+        XCTAssertEqual(PDFReaderProgress.pageIndex(recordPage: 99, progress: 0.9, pageCount: 10), 8)
+        // 越界且 progress == 0 → 第 1 页（不能落末页，否则退出会推 100%）。
+        XCTAssertEqual(PDFReaderProgress.pageIndex(recordPage: 99, progress: 0, pageCount: 10), 0)
         XCTAssertEqual(PDFReaderProgress.pageIndex(recordPage: nil, progress: 0.4, pageCount: 10), 3)
         XCTAssertEqual(PDFReaderProgress.pageIndex(recordPage: nil, progress: 0, pageCount: 10), 0)
-        XCTAssertEqual(PDFReaderProgress.pageIndex(recordPage: 99, progress: 0, pageCount: 10), 9)
         XCTAssertEqual(PDFReaderProgress.pageIndex(recordPage: nil, progress: 1, pageCount: 10), 9)
+        // 实测记录：page 46 / progress 46/281。
+        XCTAssertEqual(
+            PDFReaderProgress.pageIndex(
+                recordPage: 46, progress: 0.16370106761565836, pageCount: 281
+            ),
+            45
+        )
+        // 旧 Android 文本排版的越界页号（page 356 / count 356，progress 0）→ 第 1 页。
+        XCTAssertEqual(PDFReaderProgress.pageIndex(recordPage: 356, progress: 0, pageCount: 356), 0)
     }
 
     func testProgressBarFractionClampsLocally() {
@@ -176,7 +191,7 @@ final class PDFMarkTests: XCTestCase {
 
     // MARK: - 合并
 
-    func testPDFMarksMergeIsWholeSetLWWAndConverges() {
+    func testPDFMarksMergeByIDUnionAndConverges() {
         var older = BookRecord(bookKey: "abc", relativePath: "a.pdf", title: "A")
         older.updatedAt = Date(timeIntervalSince1970: 100)
         older.pdfMarks = [
@@ -191,29 +206,58 @@ final class PDFMarkTests: XCTestCase {
                     points: [PDFMarkPoint(x: 0.1, y: 0.1), PDFMarkPoint(x: 0.4, y: 0.2)])
         ]
 
+        // A 端新画的线不能被 B 端的旧记录整组覆盖：并集保留两端。
         let a = SidecarStore.merged(local: older, remote: newer)
         let b = SidecarStore.merged(local: newer, remote: older)
-        XCTAssertEqual(a.pdfMarks, newer.pdfMarks)
-        XCTAssertEqual(b.pdfMarks, newer.pdfMarks)
+        XCTAssertEqual(Set((a.pdfMarks ?? []).map(\.id)),
+                       Set((older.pdfMarks ?? []).map(\.id) + (newer.pdfMarks ?? []).map(\.id)))
         XCTAssertEqual(a.pdfMarks, b.pdfMarks)
     }
 
     func testDeletingAllPDFMarksPropagatesAsEmptySet() {
         var older = BookRecord(bookKey: "abc", relativePath: "a.pdf", title: "A")
         older.updatedAt = Date(timeIntervalSince1970: 100)
-        older.pdfMarks = [
-            PDFMark(page: 0, type: .ink, points: [
-                PDFMarkPoint(x: 0.1, y: 0.1), PDFMarkPoint(x: 0.2, y: 0.2)
-            ])
-        ]
+        let deleted = PDFMark(page: 0, type: .ink, points: [
+            PDFMarkPoint(x: 0.1, y: 0.1), PDFMarkPoint(x: 0.2, y: 0.2)
+        ])
+        older.pdfMarks = [deleted]
 
         var newer = older
         newer.updatedAt = Date(timeIntervalSince1970: 300)
         newer.pdfMarks = []
+        newer.pdfMarkDeletions = [deleted.id.uuidString.lowercased()]
 
         let merged = SidecarStore.merged(local: older, remote: newer)
         XCTAssertEqual(merged.pdfMarks, [])
+        XCTAssertEqual(merged.pdfMarkDeletions, [deleted.id.uuidString.lowercased()])
         XCTAssertFalse(BookRecordSyncPlanner.collectionsEqual(older, newer))
+    }
+
+    func testPDFMarkDeletionsSurviveMergeAndFilterMarks() {
+        let deletedID = UUID()
+        let kept = PDFMark(page: 1, type: .ink,
+                           points: [PDFMarkPoint(x: 0.1, y: 0.1), PDFMarkPoint(x: 0.2, y: 0.2)])
+        var a = BookRecord(bookKey: "abc", relativePath: "a.pdf", title: "A")
+        a.pdfMarks = [kept]
+        a.pdfMarkDeletions = [deletedID.uuidString.lowercased()]
+
+        var b = BookRecord(bookKey: "abc", relativePath: "a.pdf", title: "A")
+        b.pdfMarks = [
+            PDFMark(id: deletedID, page: 1, type: .ink,
+                    points: [PDFMarkPoint(x: 0.1, y: 0.1), PDFMarkPoint(x: 0.2, y: 0.2)]),
+            PDFMark(page: 2, type: .highlight,
+                    rects: [PDFMarkRect(x: 0.1, y: 0.1, w: 0.2, h: 0.02)])
+        ]
+        b.pdfMarkDeletions = [deletedID.uuidString.uppercased()]
+
+        let merged = SidecarStore.merged(local: a, remote: b)
+        XCTAssertEqual(merged.pdfMarkDeletions, [deletedID.uuidString.lowercased()])
+        XCTAssertEqual(Set((merged.pdfMarks ?? []).map(\.page)), [1, 2])
+        XCTAssertFalse((merged.pdfMarks ?? []).contains { $0.id == deletedID })
+        XCTAssertTrue(BookRecordSyncPlanner.collectionsEqual(
+            SidecarStore.merged(local: a, remote: b),
+            SidecarStore.merged(local: b, remote: a)
+        ))
     }
 
     func testCollectionsEqualSurvivesMarkOrder() {

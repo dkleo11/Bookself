@@ -20,6 +20,10 @@ struct BookRecord: Codable, Equatable {
     /// 缺键会直接失败；旧客户端遇到新键则按未知字段忽略。新客户端写出的 `[]`
     /// 表示「这本书的标注已被清空」，与 `nil`（从未有过 PDF 标注）区别只在编码。
     var pdfMarks: [PDFMark]? = nil
+    /// PDF 划线的删除墓碑（小写 UUID 字符串）。旧客户端不认识这个键会忽略；
+    /// 新客户端合并时取并集并在渲染前过滤，避免「一端删掉的划线被另一端的旧副本
+    /// 并集复活」。与 `pdfMarks` 一样是 Optional：旧侧车 JSON 缺键也能解码。
+    var pdfMarkDeletions: [String]? = nil
     var updatedAt: Date = Date()
     var deviceName: String = ""
 
@@ -39,6 +43,7 @@ struct BookRecord: Codable, Equatable {
     var footnoteOffsetVersion: String? = nil
 
     var allDeletions: [RecordDeletion] { deletions ?? [] }
+    var allPDFMarkDeletions: [String] { pdfMarkDeletions ?? [] }
 
     /// 记一条删除墓碑。时间取「删除时刻」与条目自身时间戳的较大者，
     /// 这样即使设备时钟略慢，也能压过被删的那一版。
@@ -1202,41 +1207,60 @@ actor SidecarStore: SidecarRemote {
                       tieBreak: { "\($0.colorHex)|\($0.note ?? "")|\($0.text)" }),
             kind: .highlight, deletions: deletions, stamp: { $0.createdAt }
         )
-        // PDF 划线整组按记录时间取较新的一方，而不是按 id 并集：
-        // PDFMark 的 schema 没有「删除墓碑」，并集会把用户在另一台设备上删掉的
-        // 划线立刻复活。整组 LWW 让删除也随记录同步；两端同秒时按内容签名做
-        // 确定性裁决，保证任意合并方向收敛到同一份。并发编辑同一本书的极端
-        // 情况下以最后一次保存为准（风险已写进 docs/AGENT-IOS-PDF-READER-REPORT.md）。
-        merged.pdfMarks = mergedPDFMarks(local: local, remote: remote)
+        // PDF 划线：按 id 并集（同一 id 取 createdAt 较新的一份），与 Android
+        // `mergeRecords` 的 `mergeByID(pdfMarks)` 同语义——只并集才能保证「A 端新画
+        // 的线不会被 B 端的旧记录整组覆盖」。删除用独立的 `pdfMarkDeletions` 墓碑
+        // 传递（旧的整组 LWW 会把两端的删除/新增互相吞掉）。
+        let markDeletions = mergedPDFMarkDeletions(
+            local: local.pdfMarkDeletions,
+            remote: remote.pdfMarkDeletions
+        )
+        merged.pdfMarkDeletions = markDeletions.isEmpty ? nil : markDeletions
+        let deletedMarkIDs = Set(markDeletions.map { $0.lowercased() })
+        merged.pdfMarks = mergedPDFMarks(local: local.pdfMarks, remote: remote.pdfMarks)?
+            .filter { !deletedMarkIDs.contains($0.id.uuidString.lowercased()) }
         return merged
     }
 
-    /// PDF 划线的合并：以 `updatedAt` 较新的记录为准整组替换；同秒用 id/页/类型签名
-    /// 做与参数顺序无关的确定性裁决。两端都没有 `pdfMarks` 时保持 nil（不往旧侧车
-    /// 塞空数组）；只要有一端显式写过，返回数组（可为空，表示「这本书没有划了」）。
-    static func mergedPDFMarks(local: BookRecord, remote: BookRecord) -> [PDFMark]? {
-        guard local.pdfMarks != nil || remote.pdfMarks != nil else { return nil }
-        let localWins: Bool
-        if local.updatedAt != remote.updatedAt {
-            localWins = local.updatedAt > remote.updatedAt
-        } else {
-            localWins = pdfMarksSignature(local.pdfMarks ?? []) >= pdfMarksSignature(remote.pdfMarks ?? [])
+    /// PDF 划线的删除墓碑并集（小写 UUID，排序保证序列化稳定）。
+    static func mergedPDFMarkDeletions(local: [String]?, remote: [String]?) -> [String] {
+        var seen = Set<String>()
+        for raw in (local ?? []) + (remote ?? []) {
+            let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normalized.isEmpty { seen.insert(normalized) }
         }
-        return (localWins ? local.pdfMarks : remote.pdfMarks) ?? []
+        return seen.sorted()
     }
 
-    private static func pdfMarksSignature(_ marks: [PDFMark]) -> String {
-        marks.sorted { $0.id.uuidString < $1.id.uuidString }
-            .map { mark in
-                let rects = mark.rects.map { "\($0.x),\($0.y),\($0.w),\($0.h)" }.joined(separator: "/")
-                let points = mark.points.map { "\($0.x),\($0.y)" }.joined(separator: "/")
-                return [
-                    mark.id.uuidString, String(mark.page), mark.type.rawValue, mark.color,
-                    String(mark.lineWidth), rects, points,
-                    String(mark.createdAt.timeIntervalSince1970)
-                ].joined(separator: "|")
+    /// PDF 划线的合并：按 id 并集；同 id 两端都有时取 `createdAt` 较新的一份，
+    /// 同秒用内容签名做与参数顺序无关的确定性裁决（与 Android `markStableKey` 同构）。
+    /// 两端都没有 `pdfMarks` 时保持 nil（不往旧侧车塞空数组）；只要有一端显式写过，
+    /// 返回数组（可为空，表示「这本书没有划了」）。
+    static func mergedPDFMarks(local: [PDFMark]?, remote: [PDFMark]?) -> [PDFMark]? {
+        guard local != nil || remote != nil else { return nil }
+        var byID: [UUID: PDFMark] = [:]
+        for mark in (remote ?? []) + (local ?? []) {
+            if let existing = byID[mark.id] {
+                byID[mark.id] = preferred(
+                    mark, existing,
+                    newer: { $0.createdAt > $1.createdAt },
+                    tieBreak: { pdfMarkSignature($0) }
+                )
+            } else {
+                byID[mark.id] = mark
             }
-            .joined(separator: ";")
+        }
+        return byID.values.sorted { $0.id.uuidString.lowercased() < $1.id.uuidString.lowercased() }
+    }
+
+    private static func pdfMarkSignature(_ mark: PDFMark) -> String {
+        let rects = mark.rects.map { "\($0.x),\($0.y),\($0.w),\($0.h)" }.joined(separator: "/")
+        let points = mark.points.map { "\($0.x),\($0.y)" }.joined(separator: "/")
+        return [
+            mark.id.uuidString, String(mark.page), mark.type.rawValue, mark.color,
+            String(mark.lineWidth), rects, points,
+            String(mark.createdAt.timeIntervalSince1970)
+        ].joined(separator: "|")
     }
 
     /// 墓碑并集：同 kind + id 只保留 `deletedAt` 最晚的一条；排序保证序列化稳定。
@@ -2264,11 +2288,14 @@ enum BookRecordSyncPlanner {
             .sorted()
         let deletionsB = b.allDeletions.map { "\($0.kind.rawValue)#\($0.id.uuidString)#\($0.deletedAt.timeIntervalSince1970)" }
             .sorted()
+        let pdfDeletionsA = a.allPDFMarkDeletions.map { $0.lowercased() }.sorted()
+        let pdfDeletionsB = b.allPDFMarkDeletions.map { $0.lowercased() }.sorted()
         return sorted(a.bookmarks) == sorted(b.bookmarks)
             && sorted(a.notes) == sorted(b.notes)
             && sorted(a.highlights) == sorted(b.highlights)
             && sorted(a.pdfMarks ?? []) == sorted(b.pdfMarks ?? [])
             && deletionsA == deletionsB
+            && pdfDeletionsA == pdfDeletionsB
     }
 
     static func bodyDiffers(_ a: BookRecord, _ b: BookRecord) -> Bool {
@@ -2594,7 +2621,7 @@ actor BookRecordSyncer {
     static func hasNoCollections(_ record: BookRecord) -> Bool {
         record.bookmarks.isEmpty && record.notes.isEmpty &&
             record.highlights.isEmpty && record.allDeletions.isEmpty &&
-            (record.pdfMarks ?? []).isEmpty
+            (record.pdfMarks ?? []).isEmpty && (record.pdfMarkDeletions ?? []).isEmpty
     }
 
     private func isEmptyBody(_ record: BookRecord) -> Bool {
@@ -2605,7 +2632,8 @@ actor BookRecordSyncer {
             record.notes.isEmpty &&
             record.highlights.isEmpty &&
             record.allDeletions.isEmpty &&
-            (record.pdfMarks ?? []).isEmpty
+            (record.pdfMarks ?? []).isEmpty &&
+            (record.pdfMarkDeletions ?? []).isEmpty
     }
 
     private func remember(_ bookKey: String, _ state: SyncState) {
@@ -2618,6 +2646,15 @@ actor BookRecordSyncer {
         var record = record
         record.progress = record.progress.isFinite ? min(max(record.progress, 0), 1) : 0
         if let page = record.page, page < 0 { record.page = 0 }
+        if let raw = record.pdfMarkDeletions {
+            let normalized = Array(Set(raw.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty })).sorted()
+            record.pdfMarkDeletions = normalized.isEmpty ? nil : normalized
+            if let marks = record.pdfMarks {
+                let deleted = Set(normalized)
+                record.pdfMarks = marks.filter { !deleted.contains($0.id.uuidString.lowercased()) }
+            }
+        }
         return record
     }
 

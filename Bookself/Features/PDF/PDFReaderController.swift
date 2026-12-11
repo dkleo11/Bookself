@@ -123,6 +123,10 @@ final class PDFReaderController: NSObject, ObservableObject {
     /// 否则一次「只看一眼」也会把 updatedAt 推到最新，可能用旧标注覆盖另一台设备的新标注。
     private var userChangedPosition = false
     private var marksDirty = false
+    /// 本机删掉的 PDF 划线 id：写入 `pdfMarkDeletions` 墓碑，避免另一端并集复活。
+    private var deletedMarkIDs: Set<UUID> = []
+    /// 初始恢复落页的后台校验任务（见 `scheduleInitialRestore`）。
+    private var initialRestoreTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
@@ -184,7 +188,9 @@ final class PDFReaderController: NSObject, ObservableObject {
             showToast("读取阅读记录失败：\(error.localizedDescription)")
         }
         record = loadedRecord
+        deletedMarkIDs = Set((loadedRecord?.pdfMarkDeletions ?? []).compactMap { UUID(uuidString: $0) })
         marks = Self.sanitizedMarks(loadedRecord?.pdfMarks ?? [], pageCount: loaded.pageCount)
+            .filter { !deletedMarkIDs.contains($0.id) }
         // 已读完的书重读：从标记前的进度开始，不要按记录里的 100%/末页落页
         // （LibraryStore 在用户翻页写进度时会自动取消 isFinished）。
         var resumePage = loadedRecord?.page
@@ -299,7 +305,7 @@ final class PDFReaderController: NSObject, ObservableObject {
             lastAppliedMode = mode
             view.layoutDocumentView()
             jump(to: pageIndex, in: view)
-            pendingInitialJump = false
+            scheduleInitialRestore(in: view)
         } else if lastAppliedMode != mode {
             applyDisplayMode(to: view)
             lastAppliedMode = mode
@@ -314,7 +320,7 @@ final class PDFReaderController: NSObject, ObservableObject {
 
         if pendingInitialJump, view.document != nil {
             jump(to: pageIndex, in: view)
-            pendingInitialJump = false
+            scheduleInitialRestore(in: view)
         }
 
         if lastAppliedTool != tool {
@@ -381,6 +387,12 @@ final class PDFReaderController: NSObject, ObservableObject {
     /// 新出现的 pan / 长按再压一次。已压住的条目只做幂等检查，不打断手势。
     private func pdfViewDidLayout(_ view: PDFView) {
         guard loadState == .ready else { return }
+        // 恢复闸门兜底：document 刚挂上 / 布局重建时 go(to:) 可能还没生效，
+        // 在每次布局回调里重试落页，直到 PDFView 真的停在记录页再解除闸门。
+        if pendingInitialJump, view.document != nil {
+            jump(to: pageIndex, in: view)
+            scheduleInitialRestore(in: view)
+        }
         wireSingleTapDependencies(in: view)
         guard tool == .ink || tool == .erase else { return }
         suppressInternalGestures(in: view)
@@ -496,6 +508,36 @@ final class PDFReaderController: NSObject, ObservableObject {
         let clamped = min(max(index, 0), document.pageCount - 1)
         guard let page = document.page(at: clamped) else { return }
         view.go(to: page)
+        // 恢复闸门期间不要在这里解除：go(to:) 之后 PDFKit 还可能做一次布局并把
+        // 当前页重置回第 1 页（实测 58 ms 后），必须由 `scheduleInitialRestore`
+        // 在落点稳定后解除。
+    }
+
+    /// 初始恢复落页：deferred 到首次布局完成后再 go(to:)，并反复校验落点；
+    /// 只有 `view.currentPage` 在延迟检查后仍等于记录页才解除恢复闸门。
+    /// 期间忽略 PDFKit 发来的页面变化通知，避免「0 页通知 → pageIndex 被改 0
+    /// → 再 jump 到第 1 页 → 退出写回 progress 0.0035」的覆盖（实测 46 → 1）。
+    private func scheduleInitialRestore(in view: PDFView) {
+        guard pendingInitialJump else { return }
+        initialRestoreTask?.cancel()
+        initialRestoreTask = Task { @MainActor [weak self, weak view] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let self, let view, !Task.isCancelled, self.pendingInitialJump,
+                  view.document != nil else { return }
+            for _ in 0..<6 {
+                view.layoutDocumentView()
+                self.jump(to: self.pageIndex, in: view)
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if Task.isCancelled { return }
+                if let current = view.currentPage,
+                   view.document?.index(for: current) == self.pageIndex {
+                    self.pendingInitialJump = false
+                    return
+                }
+            }
+            // 多次仍落不到记录页：解除闸门，保证用户仍然可以正常翻页。
+            self.pendingInitialJump = false
+        }
     }
 
     // MARK: - Zoom (double tap)
@@ -579,6 +621,10 @@ final class PDFReaderController: NSObject, ObservableObject {
               let current = view.currentPage else { return }
         let index = document.index(for: current)
         guard index >= 0, index < pageCount, index != pageIndex else { return }
+        // 恢复闸门：PDFView 挂上 document 时先发一次「当前页 = 0」，随后布局完成
+        // 又可能把刚 go(to:) 的页面重置回 0。恢复期间一律不采信页面变化；
+        // 由 `scheduleInitialRestore` 反复落页并在落点稳定后解除闸门。
+        guard !pendingInitialJump else { return }
         pageIndex = index
         previewPageIndex = nil
         pageChangeHandled(index)
@@ -773,6 +819,7 @@ final class PDFReaderController: NSObject, ObservableObject {
         guard let mark = pendingDeletion else { return }
         pendingDeletion = nil
         marks.removeAll { $0.id == mark.id }
+        deletedMarkIDs.insert(mark.id)
         marksDirty = true
         rebuildHighlightAnnotations()
         overlayProvider.redrawAll()
@@ -874,11 +921,17 @@ final class PDFReaderController: NSObject, ObservableObject {
         let page = PDFReaderProgress.recordPage(forPageIndex: pageIndex)
         let progress = PDFReaderProgress.progress(pageIndex: pageIndex, pageCount: pageCount)
         let marksSnapshot = includeMarks ? marks : nil
+        let markDeletions = includeMarks
+            ? (deletedMarkIDs.isEmpty ? nil : deletedMarkIDs.map { $0.uuidString.lowercased() }.sorted())
+            : nil
         let mutate: (inout BookRecord) -> Void = { record in
             record.page = page
             record.progress = progress
             record.locator = "pdf:\(page)"
-            if let marksSnapshot { record.pdfMarks = marksSnapshot }
+            if let marksSnapshot {
+                record.pdfMarks = marksSnapshot
+                record.pdfMarkDeletions = markDeletions
+            }
         }
 
         if route.origin == .server, !route.usedLocalFallback, route.usesCurrentServer {
@@ -896,6 +949,9 @@ final class PDFReaderController: NSObject, ObservableObject {
         let page = PDFReaderProgress.recordPage(forPageIndex: pageIndex)
         let progress = PDFReaderProgress.progress(pageIndex: pageIndex, pageCount: pageCount)
         let marksSnapshot = includeMarks ? marks : nil
+        let markDeletions = includeMarks
+            ? (deletedMarkIDs.isEmpty ? nil : deletedMarkIDs.map { $0.uuidString.lowercased() }.sorted())
+            : nil
         let key = route.key
 
         PDFRecordWriteQueue.enqueue(key: key) { [weak self] in
@@ -904,7 +960,10 @@ final class PDFReaderController: NSObject, ObservableObject {
             record.page = page
             record.progress = progress
             record.locator = "pdf:\(page)"
-            if let marksSnapshot { record.pdfMarks = marksSnapshot }
+            if let marksSnapshot {
+                record.pdfMarks = marksSnapshot
+                record.pdfMarkDeletions = markDeletions
+            }
             record.bookKey = key
             if record.relativePath.isEmpty { record.relativePath = relativePath }
             if record.title.isEmpty { record.title = title }

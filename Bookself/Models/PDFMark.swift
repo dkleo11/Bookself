@@ -428,16 +428,23 @@ enum PDFReaderProgress {
         return Double(index + 1) / Double(pageCount)
     }
 
-    /// 打开书时恢复页：优先记录里的 1-based 页号；没有页号就按进度反推。
+    /// 打开书时恢复页：记录里的 1-based 页号只有在「落在本 PDF 页数内**且**与进度自洽
+    /// （±1.5 页）」时才可信；越界 / 不自洽说明是另一套排版（旧版把 PDF 当文本流分页，
+    /// 或 EPUB 记录混入）写下的页号，一律按 progress 兜底。绝不能把越界页号夹到末页：
+    /// 那会把「读到一半」变成「已读完」，退出时再推 100% 覆盖另一台设备。
     static func pageIndex(recordPage: Int?, progress: Double, pageCount: Int) -> Int {
         guard pageCount > 0 else { return 0 }
-        if let recordPage, recordPage > 0 {
-            return min(max(recordPage - 1, 0), pageCount - 1)
-        }
         let fraction = progress.isFinite ? min(max(progress, 0), 1) : 0
+        let progressIndex = fraction > 0
+            ? min(max(Int((fraction * Double(pageCount)).rounded()) - 1, 0), pageCount - 1)
+            : 0
+        guard let recordPage, recordPage >= 1 else { return progressIndex }
+        let candidate = recordPage - 1
+        guard candidate < pageCount else { return progressIndex }
+        // progress == 0 且 page > 1：旧记录字段缺失 / 被旧排版污染，落第 1 页而不是信页号。
         guard fraction > 0 else { return 0 }
-        let index = Int((fraction * Double(pageCount)).rounded()) - 1
-        return min(max(index, 0), pageCount - 1)
+        let expected = fraction * Double(pageCount) - 1
+        return abs(Double(candidate) - expected) <= 1.5 ? candidate : progressIndex
     }
 
     /// 进度条局部坐标 → 页索引（clamp 到 0…1，不经过任何 PDFView 坐标换算）。
