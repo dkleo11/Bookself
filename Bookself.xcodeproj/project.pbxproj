@@ -69,6 +69,7 @@
 		DCA2928701DA94596CE38D57 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8ABB0A3A10542E836D3BE92 /* RootView.swift */; };
 		E1925ABC4556793A7CD4CA3C /* 03_brown_bg_brown.png in Resources */ = {isa = PBXBuildFile; fileRef = B52173E3CBF030418414A3CC /* 03_brown_bg_brown.png */; };
 		E2C0B42EC48AA1F2B30B8707 /* ReaderCustomThemeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF3CB1E565720ECF38D30DE1 /* ReaderCustomThemeView.swift */; };
+		E4355C73CF018075BE5412A8 /* OfficialGlass.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8C2E1FEF4DEAF49E822B419 /* OfficialGlass.swift */; };
 		E460AA29803DF3F137B2D532 /* ChillRoundGothic-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 34CBA5F81BB32C01610A6AD2 /* ChillRoundGothic-Regular.ttf */; };
 		E9C1772410B74E55C82E6298 /* PencilP1RegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 070B6F92D8C1272870C06486 /* PencilP1RegressionTests.swift */; };
 		EC4ABF01834926E9F89ACF6A /* UpdateChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B11C09136CE30FC1BFF88C50 /* UpdateChecker.swift */; };
@@ -180,6 +181,7 @@
 		F430B2466403983E18A9FE89 /* IconBlue.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = IconBlue.png; sourceTree = "<group>"; };
 		F5F4FD6DBA02C4F641163F8B /* ReaderFontFace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderFontFace.swift; sourceTree = "<group>"; };
 		F7392B4B9A80E6C971E1A377 /* MergeConvergenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MergeConvergenceTests.swift; sourceTree = "<group>"; };
+		F8C2E1FEF4DEAF49E822B419 /* OfficialGlass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfficialGlass.swift; sourceTree = "<group>"; };
 		FAD9D2E27A3E9DDCAD14D3DD /* 01_black_bg_brown.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = 01_black_bg_brown.png; sourceTree = "<group>"; };
 		FE75C474CF3B854EBE62A2F4 /* CoverExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverExtractor.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -408,6 +410,7 @@
 			isa = PBXGroup;
 			children = (
 				62233ADDDC336CE29FE319B9 /* BooksTheme.swift */,
+				F8C2E1FEF4DEAF49E822B419 /* OfficialGlass.swift */,
 			);
 			path = DesignSystem;
 			sourceTree = "<group>";
@@ -532,6 +535,7 @@
 				9FF0C23E32E01A30C01E41C9 /* LibraryStore.swift in Sources */,
 				730FD0BF7BC825D06EBC4106 /* LibraryView.swift in Sources */,
 				236D6835773E042469461E20 /* LocalRecordStore.swift in Sources */,
+				E4355C73CF018075BE5412A8 /* OfficialGlass.swift in Sources */,
 				67B6F72515BF30FD0F29254B /* PencilPreviewInvalidation.swift in Sources */,
 				89CB260BC6491AD4A173FF93 /* PencilStrokeClassifier.swift in Sources */,
 				A15EC5B4C6C7EADEE1B500C3 /* PencilTextHitTester.swift in Sources */,

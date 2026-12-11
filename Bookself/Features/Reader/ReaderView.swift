@@ -3127,49 +3127,6 @@ private enum ReaderFooterLayout {
     static let spreadInfoOffset: CGFloat = 20
 }
 
-/// 官方玻璃圆钮：iOS 26+ 由系统渲染 Liquid Glass（`.glassEffect`），
-/// iOS 17–18 回退到系统 `.ultraThinMaterial`（苹果 HIG 官方 material）。
-/// 不叠加任何自建高光、渐变、描边或额外阴影。
-struct OfficialGlassCircle: ViewModifier {
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.interactive(), in: Circle())
-        } else {
-            content.background(.ultraThinMaterial, in: Circle())
-        }
-    }
-}
-
-/// 官方玻璃胶囊（浮动提示等）：iOS 26+ 系统 Liquid Glass，旧系统系统 material。
-/// 不自建描边/高光/多层阴影。
-struct OfficialGlassCapsule: ViewModifier {
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: Capsule())
-        } else {
-            content.background(.regularMaterial, in: Capsule())
-        }
-    }
-}
-
-/// 官方玻璃圆角面板（脚注弹窗 / 自订主题卡片等）：
-/// iOS 26+ 系统 Liquid Glass，旧系统系统 `.regularMaterial`，不再叠仿玻璃阴影。
-struct OfficialGlassPanel: ViewModifier {
-    let cornerRadius: CGFloat
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: shape)
-        } else {
-            content.background(.regularMaterial, in: shape)
-        }
-    }
-}
-
 /// Both menu levels share a glass ID so the panel can morph when its content changes.
 /// iOS 26+ 直接用系统 Liquid Glass；iOS 17–18 只用系统 `.regularMaterial`，
 /// 不再额外加阴影（阴影不是玻璃，旧系统按 HIG 用系统材质默认外观即可）。
