@@ -10,8 +10,10 @@ import XCTest
 /// - 旧代码先按 locator 落页，但首次恢复时 `paginated` 尚未赋值，锚点表退回
 ///   「每章一条、startOffset=0」的章节级锚点 → 只解到章起始页 12（第 13 页 / 2%）。
 ///
-/// 规则：恢复位置以 progress / page 为主；locator 只在 progress 缺失时兜底，
-/// 或与 progress 换算页相差不超过 max(2 页, 2% 总页数) 时用于消掉取整差。
+/// 规则：locator（章节 key + 章内字符偏移）解析成功且 quote 校验通过时优先——
+/// 它是跨设备唯一精确锚点；progress / page 只在 locator 缺失、解析失败或越界时兜底。
+/// （旧实现因 `pageAnchors` 回退章节级锚点、locator 只解到章首而采用 progress 优先，
+/// 实测导致同一 46% 在 iPad/iPhone 差一整章。）
 final class ReaderProgressRestoreTests: XCTestCase {
 
     private let londonPageCount = 560
@@ -31,24 +33,31 @@ final class ReaderProgressRestoreTests: XCTestCase {
         XCTAssertEqual(ReaderPageLogic.indexFor(progress: serverProgress,
                                                 pageCount: londonPageCount), 366)
 
+        // locator 缺失/解析失败（旧记录没有 locator，或 quote 校验不过）→ progress 兜底。
         let restored = ReaderPageLogic.resolveRestoredPage(
             pageNumber: 154,            // 记录页号来自另一套排版，与 progress 不自洽
             progress: serverProgress,
             pageCount: londonPageCount,
-            locatorPage: 12             // 旧章节级锚点解出的章起始页
+            locatorPage: nil
         )
-        XCTAssertEqual(restored, 366, "服务器 66% 必须落在 560 页的第 367 页")
-        XCTAssertNotEqual(restored, 12, "不能退回 locator 解出的章起始页")
+        XCTAssertEqual(restored, 366, "locator 缺失时服务器 66% 必须落在 560 页的第 367 页")
     }
 
-    /// locator 与 progress 换算页偏差超过 max(2, 2% 总页数) → 弃用 locator。
-    /// 本书 2% 容差 = 11 页；章首 12 与 366 差 354 页，必须采用 progress。
-    func testLargeLocatorDeviationFallsBackToProgress() {
-        let tolerance = max(2, Int((Double(londonPageCount)
-            * ReaderPageLogic.locatorProgressTolerance).rounded()))
-        XCTAssertEqual(tolerance, 11)
-        XCTAssertGreaterThan(abs(12 - 366), tolerance)
-
+    /// locator（章节 key + 章内字符偏移）是跨设备唯一精确锚点：即使与 progress
+    /// 换算页偏差很大，也以 locator 为准。实测同一 46%：iPad 落到「第五章 1/14」
+    /// （iPhone 对应第 219 页），progress 却落在「第六章 5/14」（第 255 页），差一整章。
+    /// （旧实现因 pageAnchors 回退章节级锚点、locator 只解到章首而设的容差规则已废弃。）
+    func testLocatorWinsEvenWhenFarFromProgress() {
+        XCTAssertEqual(
+            ReaderPageLogic.resolveRestoredPage(
+                pageNumber: 154,
+                progress: serverProgress,
+                pageCount: londonPageCount,
+                locatorPage: 219
+            ),
+            219
+        )
+        // locator 指向章首（记录本身写的就是章首）同样成立。
         XCTAssertEqual(
             ReaderPageLogic.resolveRestoredPage(
                 pageNumber: 154,
@@ -56,7 +65,8 @@ final class ReaderProgressRestoreTests: XCTestCase {
                 pageCount: londonPageCount,
                 locatorPage: 12
             ),
-            366
+            12,
+            "记录里的 locator 就是章首时必须停在章首，不能被 progress 拉到别处"
         )
     }
 
@@ -110,25 +120,25 @@ final class ReaderProgressRestoreTests: XCTestCase {
         )
     }
 
-    /// locator 落在容差内时采用：同排版下它能消掉 progress 的取整差。
-    func testLocatorWithinToleranceRefinesProgressPage() {
+    /// locator 是精确锚点：即使与 progress 换算页相差超过旧容差，也以 locator 为准。
+    /// （旧容差规则 max(2, 2%) 已废弃——实测它会把正确的 locator 弃用，导致跨设备差一章。）
+    func testLocatorRefinesProgressPageBeyondOldTolerance() {
         let count = 200
         let primary = ReaderPageLogic.restorePosition(pageNumber: nil, progress: 0.5,
                                                       pageCount: count)
         XCTAssertEqual(primary, 99)
-        // 200 页的 2% 容差 = 4 页。
         XCTAssertEqual(
             ReaderPageLogic.resolveRestoredPage(
                 pageNumber: nil, progress: 0.5, pageCount: count, locatorPage: 103
             ),
             103
         )
-        // 超出容差 1 页（diff = 5 > 4）：回到 progress 换算页。
         XCTAssertEqual(
             ReaderPageLogic.resolveRestoredPage(
                 pageNumber: nil, progress: 0.5, pageCount: count, locatorPage: 104
             ),
-            primary
+            104,
+            "locator 优先，不再按旧容差丢回 progress"
         )
     }
 
