@@ -77,6 +77,8 @@ final class PDFReaderController: NSObject, ObservableObject {
     @Published var tool: PDFReaderTool = .read
     @Published var colorHex: String = PDFMarkPalette.defaultHex
     @Published private(set) var hasSelection = false
+    /// 沉浸阅读：点一下阅读页收起顶栏 + 底栏，只留正文；再点一下恢复。
+    @Published private(set) var isChromeHidden = false
     @Published private(set) var previewPageIndex: Int?
     @Published var pendingDeletion: PDFMark?
     @Published private(set) var toast: String?
@@ -99,6 +101,17 @@ final class PDFReaderController: NSObject, ObservableObject {
     private let overlayProvider = PDFInkOverlayProvider()
     private var eraseTap: UITapGestureRecognizer?
     private var doubleTap: UITapGestureRecognizer?
+    private var singleTap: UITapGestureRecognizer?
+    /// 触摸按下时是否已有文本选区。PDFKit 自己也会在单击时清选区，
+    /// 只看 tap 回调执行时的 currentSelection 会误判成「没选区 → 切面板」。
+    private var tapStartedWithSelection = false
+    /// 已登记「单击必须等它失败」的 PDFKit 内部点按 / 双击手势 id。
+    private var wiredTapFailures: Set<ObjectIdentifier> = []
+
+    /// 自由划线 / 橡皮期间被临时压住的 PDFKit 内部手势与滚动开关。
+    /// 只在「我们改过」的条目上恢复，PDFKit 自己禁用的保持原样。
+    private var suppressedGestures: [(recognizer: UIGestureRecognizer, wasEnabled: Bool)] = []
+    private var suppressedScrollViews: [(scroll: UIScrollView, wasScrollEnabled: Bool)] = []
 
     /// 记录里的原始快照（主要用于和服务器合并；标注本身以 `marks` 为准）。
     private var record: BookRecord?
@@ -214,6 +227,8 @@ final class PDFReaderController: NSObject, ObservableObject {
 
     func attach(pdfView: PDFView) {
         guard self.pdfView !== pdfView else { return }
+        // 换新 PDFView（视图重建）时先恢复旧视图上被压住的手势，避免残留引用。
+        restoreInternalGestures()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
         self.pdfView = pdfView
@@ -241,13 +256,36 @@ final class PDFReaderController: NSObject, ObservableObject {
         eraseTap = tap
 
         // 「预览」式双击缩放：阅读模式下双击在「适合宽度」与约 2.4× 之间切换，
-        // 放大时以双击点为中心。标注模式禁用，避免与画线 / 删除冲突。
+        // 放大时以双击点为中心。文字划线模式保留这个手势只是为了让单击
+        // 等它失败（避免双击选词时误切面板），动作本身在文字模式下不执行。
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         doubleTap.delegate = self
         doubleTap.cancelsTouchesInView = false
         pdfView.addGestureRecognizer(doubleTap)
         self.doubleTap = doubleTap
+
+        // 沉浸阅读：单击页面切换顶栏 / 底栏。必须排在双击之后并
+        // require(toFail:)，保证双击缩放 / 选词优先；单击最多晚 0.3s 生效。
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleReaderTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.delegate = self
+        singleTap.cancelsTouchesInView = false
+        singleTap.require(toFail: doubleTap)
+        pdfView.addGestureRecognizer(singleTap)
+        self.singleTap = singleTap
+
+        // PDFKit 缩放 / 换页 / 模式切换后会重建内部滚动视图与手势。布局回调
+        // 用来把自由划线 / 橡皮模式下的 pan 抑制重新应用，避免「这一页能画、
+        // 下一页或缩放后画不出来」。
+        if let host = pdfView as? BookselfPDFView {
+            host.onLayoutSubviews = { [weak self, weak pdfView] in
+                MainActor.assumeIsolated {
+                    guard let self, let pdfView else { return }
+                    self.pdfViewDidLayout(pdfView)
+                }
+            }
+        }
     }
 
     /// 每次 SwiftUI update 调用：设置文档 / 应用模式 / 工具，必要时恢复初始页。
@@ -288,7 +326,13 @@ final class PDFReaderController: NSObject, ObservableObject {
             applyToolState(to: view)
         }
         eraseTap?.isEnabled = tool == .erase
-        doubleTap?.isEnabled = tool == .read
+        singleTap?.isEnabled = tool == .read || tool == .text
+        // 文字划线模式也让双击「存在」但动作空转：单击 require(toFail: doubleTap)
+        // 才能等双击判定失败后再切面板，双击选词不会误触发沉浸切换。
+        doubleTap?.isEnabled = tool == .read || tool == .text
+        // PDFKit 内部的双击（选词 / 缩放）也要让单击等它失败，避免双击选词
+        // 的第二下被当成沉浸切换。内部手势可能重建，layout 回调会补登记。
+        wireSingleTapDependencies(in: view)
     }
 
     private func applyDisplayMode(to view: PDFView) {
@@ -311,14 +355,131 @@ final class PDFReaderController: NSObject, ObservableObject {
     }
 
     private func applyToolState(to view: PDFView) {
-        let annotationMode = tool != .read
-        overlayProvider.setDrawingEnabled(tool == .ink)
-        // 标注模式（手划 / 橡皮）下关掉 PDFView 内部滚动视图的 pan：单指滑动
-        // 不再翻页 / 滚动，避免画线和点按删除时误触；双指捏合缩放走独立的
-        // pinch 手势，不受影响。退出标注模式恢复。
-        for scroll in Self.scrollViews(in: view) {
-            scroll.panGestureRecognizer.isEnabled = !annotationMode
+        // 自由划线需要 overlay 接管单指手势。`isInMarkupMode` 是 PDFKit 的公开
+        // 开关：打开后 page overlay 才会被 hit-test 并收到手势；关闭时 PDFView
+        // 自己接收手势（文本选择），overlay 上的拖动会被抢走 —— 这是「手划
+        // 有时画不出来」的第一根因（PDFView.h: 「If YES, page overlay views
+        // will be hit tested... If NO, PDFView will receive gestures, namely
+        // those for text selection.」）。橡皮只要点按 PDFView，不需要改 hit-test。
+        let handwriting = tool == .ink
+        if view.isInMarkupMode != handwriting {
+            view.isInMarkupMode = handwriting
         }
+        overlayProvider.setDrawingEnabled(handwriting)
+
+        // 标注模式（自由划线 / 橡皮）下压住 PDFView 内部的滚动 / 翻页 / 文本
+        // 选择手势：单指拖动只画线，不再被 scrollView 的 pan 或选区手势吃掉。
+        // 双指捏合是独立手势，不受影响。退出标注模式恢复原状。
+        if tool == .ink || tool == .erase {
+            suppressInternalGestures(in: view)
+        } else {
+            restoreInternalGestures()
+        }
+    }
+
+    /// `configure` 之后 PDFKit 仍可能在布局里重建内部视图；每次 layout 都把
+    /// 新出现的 pan / 长按再压一次。已压住的条目只做幂等检查，不打断手势。
+    private func pdfViewDidLayout(_ view: PDFView) {
+        guard loadState == .ready else { return }
+        wireSingleTapDependencies(in: view)
+        guard tool == .ink || tool == .erase else { return }
+        suppressInternalGestures(in: view)
+    }
+
+    /// 让沉浸单击排在 PDFKit 自己的点按 / 双击之后：内置单击负责链接跳转，
+    /// 双击负责选词 / 缩放；它们先判定，成功时沉浸单击自动失败。
+    /// 否则内置单击会抢走普通页面上的单击，出现「点一下不隐藏」的间歇失效。
+    /// 逐个登记，PDFKit 重建手势后由 layout 回调补登记。
+    private func wireSingleTapDependencies(in view: PDFView) {
+        guard let singleTap else { return }
+        // PDFKit 的链接单击 / 双击都挂在 PDFView 或页面子视图上。
+        // 单击只登记 PDFView 自身的内置点按（避免误绑某个「总是识别」的页面级
+        // 单击导致我们永远等不到失败）；双击则子视图里的也一并登记。
+        for subview in [view] + Self.allSubviews(in: view) {
+            guard let recognizers = subview.gestureRecognizers else { continue }
+            for recognizer in recognizers {
+                guard let tap = recognizer as? UITapGestureRecognizer,
+                      tap !== doubleTap,
+                      tap !== singleTap,
+                      tap !== eraseTap,
+                      tap.numberOfTouchesRequired == 1,
+                      tap.numberOfTapsRequired >= 1 else { continue }
+                if tap.numberOfTapsRequired == 1, subview !== view { continue }
+                let id = ObjectIdentifier(tap)
+                if wiredTapFailures.insert(id).inserted {
+                    singleTap.require(toFail: tap)
+                }
+            }
+        }
+    }
+
+    /// 让新显示的 overlay（换页 / 模式切换 / 缩放后出现）立即拿到当前工具状态。
+    /// 由 `PDFInkOverlayProvider.willDisplayOverlayView` 调用。
+    func overlayDidDisplay(page: PDFPage) {
+        guard let view = pdfView, tool == .ink || tool == .erase else { return }
+        // 只补手势抑制：工具的其它状态已在 configure / toggleTool 时应用过，
+        // 这里在 PDFKit 的布局回调里再做一次，确保新页也能单指画线。
+        suppressInternalGestures(in: view)
+    }
+
+    private func suppressInternalGestures(in view: PDFView) {
+        var knownGestures = Set(suppressedGestures.map { ObjectIdentifier($0.recognizer) })
+        var knownScrolls = Set(suppressedScrollViews.map { ObjectIdentifier($0.scroll) })
+
+        for scroll in Self.scrollViews(in: view) {
+            let id = ObjectIdentifier(scroll)
+            if knownScrolls.contains(id) {
+                if scroll.isScrollEnabled { scroll.isScrollEnabled = false }
+            } else {
+                suppressedScrollViews.append((scroll, scroll.isScrollEnabled))
+                knownScrolls.insert(id)
+                scroll.isScrollEnabled = false
+            }
+        }
+
+        for subview in [view] + Self.allSubviews(in: view) {
+            guard let recognizers = subview.gestureRecognizers else { continue }
+            for recognizer in recognizers where Self.shouldSuppress(recognizer) {
+                let id = ObjectIdentifier(recognizer)
+                if knownGestures.contains(id) {
+                    if recognizer.isEnabled { recognizer.isEnabled = false }
+                } else {
+                    suppressedGestures.append((recognizer, recognizer.isEnabled))
+                    knownGestures.insert(id)
+                    recognizer.isEnabled = false
+                }
+            }
+        }
+    }
+
+    private static func shouldSuppress(_ recognizer: UIGestureRecognizer) -> Bool {
+        // 只压 PDFKit 内部的平移 / 长按（翻页、滚动、文本选择）；
+        // 捏合缩放（UIPinchGestureRecognizer）与点按不动。
+        guard recognizer is UIPanGestureRecognizer
+                || recognizer is UILongPressGestureRecognizer else { return false }
+        // 页面 overlay 自己的画笔手势不动。
+        if recognizer.view is PDFInkOverlayView { return false }
+        return true
+    }
+
+    private func restoreInternalGestures() {
+        for entry in suppressedGestures where entry.wasEnabled {
+            entry.recognizer.isEnabled = true
+        }
+        suppressedGestures.removeAll()
+        for entry in suppressedScrollViews where entry.wasScrollEnabled {
+            entry.scroll.isScrollEnabled = true
+        }
+        suppressedScrollViews.removeAll()
+    }
+
+    private static func allSubviews(in view: UIView) -> [UIView] {
+        var result: [UIView] = []
+        for subview in view.subviews {
+            result.append(subview)
+            result.append(contentsOf: allSubviews(in: subview))
+        }
+        return result
     }
 
     private static func scrollViews(in view: UIView) -> [UIScrollView] {
@@ -356,6 +517,24 @@ final class PDFReaderController: NSObject, ObservableObject {
         view.autoScales = false
         view.scaleFactor = min(view.maxScaleFactor, max(view.minScaleFactor, fitScale * 2.4))
         view.go(to: PDFDestination(page: page, at: pagePoint))
+    }
+
+    // MARK: - Immersive chrome
+
+    /// 沉浸阅读的单击：有文本选中时先取消选择（不切面板）；否则切换顶栏 / 底栏。
+    /// 它与双击缩放通过 `require(toFail:)` 共存：双击优先，单击等双击失败后才执行。
+    @objc private func handleReaderTap(_ gesture: UITapGestureRecognizer) {
+        guard let view = gesture.view as? PDFView else { return }
+        let selectedNow = view.currentSelection?.string?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hadSelection = tapStartedWithSelection
+        tapStartedWithSelection = false
+        if hadSelection || !selectedNow.isEmpty || hasSelection {
+            clearSelection()
+            return
+        }
+        guard tool == .read || tool == .text else { return }
+        setChromeHidden(!isChromeHidden)
     }
 
     // MARK: - Outline
@@ -409,7 +588,16 @@ final class PDFReaderController: NSObject, ObservableObject {
         let selected = pdfView?.currentSelection?.string?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let active = !selected.isEmpty
+        // 自由划线 / 橡皮模式不允许文本选择抢走手势；万一 PDFKit 仍抛来选区，
+        // 直接清掉，避免调色板与画笔 / 橡皮状态互相打架。
+        if active, tool == .ink || tool == .erase {
+            pdfView?.clearSelection()
+            if hasSelection { hasSelection = false }
+            return
+        }
         if hasSelection != active { hasSelection = active }
+        // 沉浸时选中文字 → 先把顶栏 / 底栏露出来，否则用户看不到高亮按钮。
+        if active, isChromeHidden { isChromeHidden = false }
     }
 
     private func pageChangeHandled(_ index: Int) {
@@ -452,8 +640,27 @@ final class PDFReaderController: NSObject, ObservableObject {
     }
 
     /// 同一工具再点一次回到阅读模式；点另一个工具直接切过去。
+    /// 进入标注工具时一定把顶栏 / 底栏露出来，否则用户无法退出该模式。
     func toggleTool(_ next: PDFReaderTool) {
-        tool = tool == next ? .read : next
+        let newTool = tool == next ? .read : next
+        guard newTool != tool else { return }
+        tool = newTool
+        if newTool != .read, isChromeHidden {
+            isChromeHidden = false
+        }
+    }
+
+    /// 沉浸阅读：单击阅读页切换顶栏 / 底栏。
+    func toggleChrome() {
+        guard tool == .read || tool == .text else { return }
+        setChromeHidden(!isChromeHidden)
+    }
+
+    private func setChromeHidden(_ hidden: Bool) {
+        guard hidden != isChromeHidden else { return }
+        // 自由划线 / 橡皮模式下顶栏必须可见（否则退不出工具），不允许沉浸。
+        guard !hidden || tool == .read || tool == .text else { return }
+        isChromeHidden = hidden
     }
 
     /// 清掉文本选择（进入手划 / 橡皮时调用，避免选区工具条压住标注调色板）。
@@ -732,9 +939,40 @@ extension PDFReaderController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        // 橡皮擦的 tap 只在 erase 模式启用；允许与 PDFView 自己的手势共存，
-        // 不阻断滚动 / 缩放。
-        true
+        // 两个平移手势绝不并行：自由划线时页面不能同时滚动 / 翻页；
+        // 点按、双击、捏合则允许与 PDFKit 内部手势共存。
+        if gestureRecognizer is UIPanGestureRecognizer,
+           otherGestureRecognizer is UIPanGestureRecognizer {
+            return false
+        }
+        return true
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === eraseTap {
+            return tool == .erase
+        }
+        if gestureRecognizer === singleTap {
+            return tool == .read || tool == .text
+        }
+        if gestureRecognizer === doubleTap {
+            return tool == .read || tool == .text
+        }
+        return true
+    }
+
+    /// 触摸按下先快照「是否已有文本选区」：PDFKit 可能在 tap 回调前就把选区清掉，
+    /// 快照能保证有选区的这一下只取消选择、不切面板。
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldReceive touch: UITouch
+    ) -> Bool {
+        if gestureRecognizer === singleTap {
+            let selected = pdfView?.currentSelection?.string?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            tapStartedWithSelection = !selected.isEmpty
+        }
+        return true
     }
 }
 
@@ -743,6 +981,10 @@ extension PDFReaderController: UIGestureRecognizerDelegate {
 /// 扫描件无文本层时的手划叠层：PDFPageOverlayViewProvider（iOS 16+）给每一页
 /// 挂一个透明 UIView，手指拖动画折线。已有 ink 标注也在这里绘制，因此缩放 /
 /// 滚动时与页面严格同步（坐标系换算全部走 PDFView.convert）。
+///
+/// 覆盖范围由 PDFKit 的约束保证（overlay 会被约束到整页）。`willDisplay`
+/// 是 PDFKit 明确允许「给 overlay 配手势失败关系」的时机，这里用它把当前
+/// 工具状态再应用一次，保证换页 / 模式切换后新出现的页面叠层立刻可画。
 final class PDFInkOverlayProvider: NSObject, PDFPageOverlayViewProvider {
     weak var controller: PDFReaderController?
     private var overlays: [ObjectIdentifier: PDFInkOverlayView] = [:]
@@ -754,9 +996,26 @@ final class PDFInkOverlayProvider: NSObject, PDFPageOverlayViewProvider {
             if let existing = overlays[key] { return existing }
             guard let controller else { return nil }
             let overlay = PDFInkOverlayView(pdfView: view, page: page, controller: controller)
+            overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             overlay.setDrawingEnabled(drawingEnabled)
             overlays[key] = overlay
             return overlay
+        }
+    }
+
+    func pdfView(
+        _ pdfView: PDFView,
+        willDisplayOverlayView overlayView: UIView,
+        for page: PDFPage
+    ) {
+        MainActor.assumeIsolated {
+            overlayView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            if let ink = overlayView as? PDFInkOverlayView {
+                ink.setDrawingEnabled(drawingEnabled)
+            }
+            // 新页面 overlay 显示时重新应用工具状态：换页 / 缩放 / 模式切换
+            // 后新出现的 scrollView 与手势也要被压住，不能只依赖首次 configure。
+            controller?.overlayDidDisplay(page: page)
         }
     }
 
@@ -766,6 +1025,7 @@ final class PDFInkOverlayProvider: NSObject, PDFPageOverlayViewProvider {
         for page: PDFPage
     ) {
         MainActor.assumeIsolated {
+            (overlayView as? PDFInkOverlayView)?.setDrawingEnabled(false)
             overlays[ObjectIdentifier(page)] = nil
         }
     }
@@ -779,7 +1039,10 @@ final class PDFInkOverlayProvider: NSObject, PDFPageOverlayViewProvider {
 
     func redrawAll() {
         MainActor.assumeIsolated {
-            for overlay in overlays.values { overlay.setNeedsDisplay() }
+            for overlay in overlays.values {
+                overlay.reloadInk()
+                overlay.setNeedsDisplay()
+            }
         }
     }
 
@@ -790,7 +1053,7 @@ final class PDFInkOverlayProvider: NSObject, PDFPageOverlayViewProvider {
 
 /// 单页手划叠层。归一化点 ↔ overlay 坐标经「页面坐标 → PDFView → overlay」
 /// 三级换算，页面旋转 / 缩放 / 滚动都保持笔画跟随。
-final class PDFInkOverlayView: UIView {
+final class PDFInkOverlayView: UIView, UIGestureRecognizerDelegate {
     private weak var pdfView: PDFView?
     private let page: PDFPage
     private weak var controller: PDFReaderController?
@@ -800,6 +1063,9 @@ final class PDFInkOverlayView: UIView {
     private var activeLineWidth: Double = PDFMarkPalette.inkLineWidth
     private var lastTouchPoint: CGPoint = .zero
     private var drawingEnabled = false
+    /// 实时笔画预览层。直接画在 `draw(_:)` 里会在落笔 / 落盘切换的一帧闪空，
+    /// 用 CAShapeLayer 单独承载「正在画的这一笔」，落盘后再交给 draw 的持久层。
+    private let liveLayer = CAShapeLayer()
 
     init(pdfView: PDFView, page: PDFPage, controller: PDFReaderController) {
         self.pdfView = pdfView
@@ -810,8 +1076,16 @@ final class PDFInkOverlayView: UIView {
         isOpaque = false
         clipsToBounds = true
         isMultipleTouchEnabled = false
+        liveLayer.fillColor = nil
+        liveLayer.lineJoin = .round
+        liveLayer.lineCap = .round
+        liveLayer.frame = bounds
+        layer.addSublayer(liveLayer)
         let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        recognizer.minimumNumberOfTouches = 1
         recognizer.maximumNumberOfTouches = 1
+        recognizer.cancelsTouchesInView = true
+        recognizer.delegate = self
         recognizer.isEnabled = false
         addGestureRecognizer(recognizer)
         pan = recognizer
@@ -824,46 +1098,51 @@ final class PDFInkOverlayView: UIView {
     }
 
     func setDrawingEnabled(_ enabled: Bool) {
+        guard drawingEnabled != enabled else { return }
         drawingEnabled = enabled
         isUserInteractionEnabled = enabled
         pan?.isEnabled = enabled
-        if !enabled { activePoints = [] }
+        if !enabled {
+            activePoints = []
+            liveLayer.path = nil
+        }
+        setNeedsDisplay()
+    }
+
+    /// 外部标注数组变化（新落一笔 / 删除 / 同步合并）后重画持久层。
+    func reloadInk() {
         setNeedsDisplay()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        liveLayer.frame = bounds
+        // 缩放 / 滚动后 overlay 尺寸变化：实时笔画用归一化点重新换算，不跟着漂。
+        refreshLiveLayer()
         setNeedsDisplay()
     }
 
     // MARK: - Drawing
 
     override func draw(_ rect: CGRect) {
-        guard !activePoints.isEmpty || hasInk else { return }
-        guard let controller else { return }
+        guard let controller else {
+            liveLayer.path = nil
+            return
+        }
         let marks = MainActor.assumeIsolated {
             controller.marks.filter { $0.page == pageIndex && $0.type == .ink }
         }
         for mark in marks {
             stroke(points: mark.points, colorHex: mark.color, lineWidth: mark.lineWidth)
         }
-        if activePoints.count >= 2 {
-            stroke(
-                points: activePoints, colorHex: activeColor,
-                lineWidth: activeLineWidth
-            )
+        // 一笔已落盘：等这一轮 draw 把持久笔画画出来后再清实时层，避免闪空。
+        if activePoints.isEmpty, liveLayer.path != nil {
+            liveLayer.path = nil
         }
     }
 
     private var pageIndex: Int {
         pdfView?.document?.index(for: page) ?? 0
-    }
-
-    private var hasInk: Bool {
-        guard let controller else { return false }
-        return MainActor.assumeIsolated {
-            controller.marks.contains { $0.page == pageIndex && $0.type == .ink }
-        }
     }
 
     private func stroke(points: [PDFMarkPoint], colorHex: String, lineWidth: Double) {
@@ -881,6 +1160,28 @@ final class PDFInkOverlayView: UIView {
         path.lineJoinStyle = .round
         path.lineCapStyle = .round
         path.stroke()
+    }
+
+    /// 用归一化点重建实时预览路径；缩放 / 滚动后坐标换算自动跟随页面。
+    private func refreshLiveLayer() {
+        guard bounds.width > 0 else {
+            liveLayer.path = nil
+            return
+        }
+        let path = UIBezierPath()
+        var started = false
+        for point in activePoints {
+            guard let converted = overlayPoint(for: point) else { continue }
+            if started { path.addLine(to: converted) } else { path.move(to: converted); started = true }
+        }
+        guard started else {
+            liveLayer.path = nil
+            return
+        }
+        liveLayer.path = path.cgPath
+        liveLayer.lineWidth = max(1.5, CGFloat(activeLineWidth) * bounds.width)
+        liveLayer.strokeColor = PDFMarkPalette.uiColor(hex: activeColor)
+            .withAlphaComponent(0.92).cgColor
     }
 
     private func overlayPoint(for point: PDFMarkPoint) -> CGPoint? {
@@ -910,37 +1211,59 @@ final class PDFInkOverlayView: UIView {
             activeColor = MainActor.assumeIsolated { controller.colorHex }
             activeLineWidth = MainActor.assumeIsolated { controller.inkLineWidth }
             lastTouchPoint = point
+            activePoints = []
             if let normalized = normalizedPoint(for: point) {
                 activePoints = [normalized]
             }
-            setNeedsDisplay()
+            refreshLiveLayer()
         case .changed:
             let distance = hypot(point.x - lastTouchPoint.x, point.y - lastTouchPoint.y)
             guard distance >= 1.5 else { return }
             lastTouchPoint = point
-            if let normalized = normalizedPoint(for: point) {
-                // 抽稀：归一化距离过近的点丢弃，避免一条线存几千个点。
-                if let last = activePoints.last,
-                   hypot(normalized.x - last.x, normalized.y - last.y) < 0.002 {
-                    return
-                }
-                activePoints.append(normalized)
-                setNeedsDisplay()
+            guard let normalized = normalizedPoint(for: point) else { return }
+            // 抽稀：归一化距离过近的点丢弃，避免一条线存几千个点。
+            if let last = activePoints.last,
+               hypot(normalized.x - last.x, normalized.y - last.y) < 0.002 {
+                return
             }
+            activePoints.append(normalized)
+            refreshLiveLayer()
         case .ended, .cancelled, .failed:
             let finished = activePoints
             activePoints = []
-            setNeedsDisplay()
-            guard finished.count >= 2 else { return }
+            // ≥2 个点且总长度超过页面宽度的 0.4%（约 2pt）才算一笔，单击 / 误触不落标注。
             let length = zip(finished, finished.dropFirst()).reduce(0.0) { partial, pair in
                 partial + hypot(pair.1.x - pair.0.x, pair.1.y - pair.0.y)
             }
-            guard length > 0.004 else { return }
-            MainActor.assumeIsolated {
-                controller.addInkMark(page: pageIndex, points: finished, colorHex: activeColor)
+            if finished.count >= 2, length > 0.004 {
+                // 先把这一笔写进 marks 并持久化，再让实时层等 draw 画出持久笔画后清空。
+                MainActor.assumeIsolated {
+                    controller.addInkMark(page: pageIndex, points: finished, colorHex: activeColor)
+                }
+            } else {
+                liveLayer.path = nil
             }
         default:
             break
         }
+    }
+
+    // MARK: - Gesture coexistence
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        // 只与点按 / 捏合共存；不与任何平移手势同时识别（画线时页面不能滚）。
+        !(otherGestureRecognizer is UIPanGestureRecognizer)
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard drawingEnabled else { return false }
+        if let pan = gestureRecognizer as? UIPanGestureRecognizer,
+           pan.numberOfTouches > 1 {
+            return false
+        }
+        return true
     }
 }

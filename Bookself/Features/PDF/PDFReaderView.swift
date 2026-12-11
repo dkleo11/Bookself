@@ -35,25 +35,35 @@ struct PDFReaderView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                topBar
+                if !controller.isChromeHidden {
+                    topBar
+                        .transition(.opacity)
+                }
                 stage
-                if controller.loadState == .ready {
+                if controller.loadState == .ready, !controller.isChromeHidden {
                     bottomBar
+                        .transition(.opacity)
                 }
             }
 
             // 标注调色板 / 选区高亮条：浮在正文之上，不挤占页面高度。
-            floatingTools
-                .padding(.horizontal, 12)
-                .padding(.bottom, 54)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+            // 沉浸模式下随顶栏 / 底栏一起隐藏，只留阅读内容。
+            if !controller.isChromeHidden {
+                floatingTools
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 54)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
 
             if let toast = controller.toast {
                 toastView(toast)
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: controller.isChromeHidden)
         .animation(.easeInOut(duration: 0.18), value: controller.hasSelection)
         .animation(.easeInOut(duration: 0.18), value: controller.tool)
+        // 沉浸时连状态栏一起收起，整屏只剩阅读内容。
+        .statusBarHidden(controller.isChromeHidden)
         .task {
             await controller.load()
         }
@@ -125,16 +135,29 @@ struct PDFReaderView: View {
                 .padding(.horizontal, 6)
 
             HStack(spacing: 6) {
-                glassToolButton("highlighter", label: "高亮选中文字",
-                                active: controller.hasSelection) {
-                    controller.highlightSelection()
+                // 三个工具语义互斥：文字划线 / 自由划线 / 橡皮。
+                glassToolButton(
+                    "highlighter",
+                    label: "文字划线",
+                    hint: "选中文字后点高亮；再点一次退出",
+                    active: controller.tool == .text
+                ) {
+                    selectTool(.text)
                 }
-                glassToolButton("pencil.tip", label: "手写标注",
-                                active: controller.tool == .ink) {
+                glassToolButton(
+                    "pencil.tip",
+                    label: "自由划线",
+                    hint: "在页面上任意手写；再点一次退出",
+                    active: controller.tool == .ink
+                ) {
                     selectTool(.ink)
                 }
-                glassToolButton("eraser", label: "橡皮擦",
-                                active: controller.tool == .erase) {
+                glassToolButton(
+                    "eraser",
+                    label: "橡皮",
+                    hint: "点按划线删除，删除前会确认；再点一次退出",
+                    active: controller.tool == .erase
+                ) {
                     selectTool(.erase)
                 }
                 moreMenu
@@ -205,6 +228,7 @@ struct PDFReaderView: View {
     private func glassToolButton(
         _ systemName: String,
         label: String,
+        hint: String? = nil,
         active: Bool,
         action: @escaping () -> Void
     ) -> some View {
@@ -222,6 +246,7 @@ struct PDFReaderView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+        .accessibilityHint(hint ?? "")
         .accessibilityAddTraits(active ? .isSelected : AccessibilityTraits())
     }
 
@@ -232,8 +257,10 @@ struct PDFReaderView: View {
         switch controller.loadState {
         case .ready:
             PDFKitStage(controller: controller)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                // 沉浸时去掉外留白：页面铺满整屏，不被顶栏 / 底栏遮挡。
+                .padding(.horizontal, controller.isChromeHidden ? 0 : 10)
+                .padding(.vertical, controller.isChromeHidden ? 0 : 6)
+                .ignoresSafeArea(edges: controller.isChromeHidden ? .all : [])
                 // 单页模式：白页居中，四周露底色，页下轻阴影（连续模式由
                 // PDFKit 的 pageShadowsEnabled 画页影，不重复叠）。
                 .shadow(
@@ -304,6 +331,14 @@ struct PDFReaderView: View {
                 capsuleTextButton("高亮", systemImage: "highlighter") {
                     controller.highlightSelection()
                 }
+            }
+        } else if controller.tool == .text {
+            controlCapsule {
+                Text("选中文字后点「高亮」")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Divider().frame(height: 18)
+                capsuleTextButton("完成") { controller.tool = .read }
             }
         } else if controller.tool == .ink {
             controlCapsule {
@@ -427,15 +462,20 @@ struct PDFReaderView: View {
     // MARK: - Actions
 
     private func selectTool(_ next: PDFReaderTool) {
-        if next != .read, controller.tool != next {
+        // 进入自由划线 / 橡皮前清掉文本选区；进入文字划线时保留选区
+        // （用户可能已经选好文字，直接点「文字划线」就是为了高亮它）。
+        if next == .ink || next == .erase {
             controller.clearSelection()
         }
         controller.toggleTool(next)
-        switch controller.tool {
+        guard controller.tool == next else { return }
+        switch next {
+        case .text:
+            controller.showToast("文字划线：选中文字后点「高亮」；再点荧光笔退出")
         case .ink:
-            controller.showToast("手划模式：单指画线，双指缩放；再点画笔退出")
+            controller.showToast("自由划线：单指画线，双指缩放；再点画笔退出")
         case .erase:
-            controller.showToast("橡皮模式：点按划线删除（会先确认）；再点橡皮退出")
+            controller.showToast("橡皮：点按划线删除（会先确认）；再点橡皮退出")
         case .read:
             break
         }
