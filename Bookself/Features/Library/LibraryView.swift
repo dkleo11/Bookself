@@ -302,6 +302,12 @@ struct LibraryView: View {
                     onCreate: { name in
                         createCollection(named: name)
                     },
+                    onRename: { collection, newName in
+                        renameCollection(collection, to: newName)
+                    },
+                    onDelete: { collection in
+                        deleteCollection(collection)
+                    },
                     // 收藏夹文件读失败时能就地重读，不用退出书库再进来。
                     onReload: { reloadCollections() }
                 )
@@ -489,7 +495,7 @@ struct LibraryView: View {
                 }
             } catch {
                 guard token == collectionsToken else { return }
-                collectionsError = error.localizedDescription
+                collectionsError = "收藏夹载入失败：" + error.localizedDescription
             }
         }
     }
@@ -510,6 +516,49 @@ struct LibraryView: View {
             } catch {
                 guard token == collectionsToken else { return }
                 importNotice = ImportNotice(title: "新建收藏夹失败", message: error.localizedDescription)
+            }
+        }
+    }
+
+    /// 重命名收藏夹。校验（空名 / 超长 / 重名）在 Store 层统一做；
+    /// 失败落到 `collectionsError`，藏书 sheet 就地显示，不打断已打开的列表。
+    private func renameCollection(_ collection: ShelfCollection, to newName: String) {
+        collectionsToken += 1
+        let token = collectionsToken
+        let store = collectionStore
+        enqueueCollectionWork {
+            do {
+                let updated = try await store.rename(collection.id, to: newName)
+                guard token == collectionsToken else { return }
+                collections = updated
+                collectionsError = nil
+            } catch {
+                guard token == collectionsToken else { return }
+                collectionsError = "重命名失败：" + error.localizedDescription
+            }
+        }
+    }
+
+    /// 删除收藏夹：只删成员列表，图书文件留在书库。删除当前选中的收藏夹时
+    /// 筛选回到「全部」，避免顶栏还挂着一个已不存在的名字。
+    private func deleteCollection(_ collection: ShelfCollection) {
+        collectionsToken += 1
+        let token = collectionsToken
+        let store = collectionStore
+        enqueueCollectionWork {
+            do {
+                let updated = try await store.delete(collection.id)
+                guard token == collectionsToken else { return }
+                collections = updated
+                collectionsError = nil
+                if let selected = selectedCollectionID,
+                   selected == collection.id || !updated.contains(where: { $0.id == selected }) {
+                    selectedCollectionID = nil
+                    filter = .all
+                }
+            } catch {
+                guard token == collectionsToken else { return }
+                collectionsError = "删除失败：" + error.localizedDescription
             }
         }
     }
@@ -976,11 +1025,32 @@ private struct LibraryCollectionsSheet: View {
     let onSelect: (LibraryShelfFilter) -> Void
     let onSelectCollection: (ShelfCollection) -> Void
     let onCreate: (String) -> Void
+    let onRename: (ShelfCollection, String) -> Void
+    let onDelete: (ShelfCollection) -> Void
     /// 收藏夹载入失败时的重读入口（父视图的 `reloadCollections`）。
     var onReload: (() -> Void)? = nil
 
     @State private var showCreate = false
     @State private var newName = ""
+    /// 待改名的收藏夹（非 nil 即弹出重命名 alert，TextField 预填当前名字）。
+    @State private var renameTarget: ShelfCollection?
+    @State private var renameName = ""
+    /// 待删除的收藏夹（非 nil 即弹出确认 alert）。
+    @State private var deleteTarget: ShelfCollection?
+
+    private var renamePresented: Binding<Bool> {
+        Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        )
+    }
+
+    private var deletePresented: Binding<Bool> {
+        Binding(
+            get: { deleteTarget != nil },
+            set: { if !$0 { deleteTarget = nil } }
+        )
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -997,13 +1067,36 @@ private struct LibraryCollectionsSheet: View {
                 }
                 Section {
                     ForEach(collections) { collection in
-                        LibraryCollectionsRow(
-                            icon: "folder",
-                            title: collection.name,
-                            count: memberCount(collection)
-                        ) {
-                            onSelectCollection(collection)
-                            dismiss()
+                        LibraryCollectionRow(
+                            name: collection.name,
+                            count: memberCount(collection),
+                            onSelect: {
+                                onSelectCollection(collection)
+                                dismiss()
+                            },
+                            onRename: { beginRename(collection) },
+                            onDelete: { deleteTarget = collection }
+                        )
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                deleteTarget = collection
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                            Button {
+                                beginRename(collection)
+                            } label: {
+                                Label("重命名", systemImage: "pencil")
+                            }
+                            .tint(.blue)
+                        }
+                        .contextMenu {
+                            Button { beginRename(collection) } label: {
+                                Label("重命名", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) { deleteTarget = collection } label: {
+                                Label("删除收藏夹", systemImage: "trash")
+                            }
                         }
                     }
                     Button {
@@ -1025,7 +1118,7 @@ private struct LibraryCollectionsSheet: View {
                     .buttonStyle(.plain)
                     if let collectionsError {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("收藏夹载入失败：\(collectionsError)")
+                            Text(collectionsError)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1057,6 +1150,29 @@ private struct LibraryCollectionsSheet: View {
         } message: {
             Text("收藏夹只记录成员，不会复制任何图书文件。")
         }
+        .alert("重命名收藏夹", isPresented: renamePresented, presenting: renameTarget) { target in
+            TextField("收藏夹名称", text: $renameName)
+            Button("重命名") {
+                onRename(target, renameName)
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("名称需为 1 至 80 个字符，且不能与其它收藏夹重名。")
+        }
+        .alert("删除收藏夹？", isPresented: deletePresented, presenting: deleteTarget) { target in
+            Button("删除", role: .destructive) {
+                onDelete(target)
+            }
+            Button("取消", role: .cancel) {}
+        } message: { target in
+            Text("「\(target.name)」里的书不会从书库删除。")
+        }
+    }
+
+    /// 打开重命名 alert 并预填旧名。
+    private func beginRename(_ collection: ShelfCollection) {
+        renameName = collection.name
+        renameTarget = collection
     }
 
     /// 当前书库里属于这个收藏夹的图书数量（成员按当前书库口径折算 key）。
@@ -1138,6 +1254,60 @@ private struct LibraryCollectionsRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// 收藏夹专用行：左侧点进筛选，右侧「…」菜单提供重命名 / 删除，
+/// 同时挂了 swipeActions 与 contextMenu，习惯任意手势的用户都能找到。
+private struct LibraryCollectionRow: View {
+    let name: String
+    let count: Int
+    let onSelect: () -> Void
+    let onRename: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onSelect) {
+                HStack(spacing: 14) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 18))
+                        .frame(width: 26, alignment: .leading)
+                    Text(name)
+                        .font(.system(size: 17))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 8)
+                    Text("\(count)")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button { onRename() } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
+                Button(role: .destructive) { onDelete() } label: {
+                    Label("删除收藏夹", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("管理收藏夹「\(name)」")
+        }
     }
 }
 

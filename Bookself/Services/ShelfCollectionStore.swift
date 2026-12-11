@@ -2,7 +2,7 @@ import Foundation
 
 struct ShelfCollection: Identifiable, Codable, Equatable {
     let id: String
-    let name: String
+    var name: String
     var bookKeys: [String] = []
 
     static func bookKey(bookID: String, remotePath: String?, folder: String?) -> String? {
@@ -28,6 +28,8 @@ enum ShelfCollectionEdit: Equatable {
     case create(collectionID: String)
     case add(bookKey: String, collectionID: String)
     case remove(bookKey: String, collectionID: String)
+    case delete(collectionID: String)
+    case rename(collectionID: String, newName: String)
 }
 
 /// 收藏夹的纯合并逻辑（无 IO，可单测）。
@@ -73,6 +75,31 @@ enum ShelfCollectionMerge {
             guard let index = result.firstIndex(where: { $0.id == collectionID }) else { return result }
             result[index].bookKeys.removeAll { $0 == bookKey }
             return result
+
+        case .delete(let collectionID):
+            // 意图是「这份收藏夹不存在了」：从远端最新快照移除，其它收藏夹保持远端版本。
+            // 本机新建、远端还没有的收藏夹照常并入；被删的那份不能在并入时复活。
+            result.removeAll { $0.id == collectionID }
+            for item in local where item.id != collectionID
+                && !result.contains(where: { $0.id == item.id }) {
+                result.append(item)
+            }
+            return result
+
+        case .rename(let collectionID, let newName):
+            // 远端最新快照里找 id 改名；找不到就不动（另一台设备可能已删掉它）。
+            guard let index = result.firstIndex(where: { $0.id == collectionID }) else { return result }
+            // 改后与远端另一份收藏夹重名：成员取并集并进同名那份，移除原 id ——
+            // 收藏夹文件里不能出现两份同名（下次 create 还会按名字合并，列表会错乱）。
+            if let duplicate = result.firstIndex(where: { $0.id != collectionID && $0.name == newName }) {
+                var keys = result[duplicate].bookKeys
+                for key in result[index].bookKeys where !keys.contains(key) { keys.append(key) }
+                result[duplicate].bookKeys = keys
+                result.remove(at: index)
+                return result
+            }
+            result[index].name = newName
+            return result
         }
     }
 
@@ -110,11 +137,16 @@ actor ShelfCollectionWriteGate {
 struct ShelfCollectionStore {
     private let client: SMBClient?
     private let folder: String?
-    private let defaultsKey = "bookself.localShelfCollections.v1"
+    private let defaultsKey: String
 
-    init(settings: ServerSettings? = nil, password: String = "") {
+    init(
+        settings: ServerSettings? = nil,
+        password: String = "",
+        defaultsKey: String = "bookself.localShelfCollections.v1"
+    ) {
         self.folder = settings.map { SMBClient.normalizedPath($0.folderPath) }
         self.client = settings.map { SMBClient(settings: $0, password: password) }
+        self.defaultsKey = defaultsKey
     }
 
     private var directory: String {
@@ -124,7 +156,8 @@ struct ShelfCollectionStore {
     private var filePath: String { directory + "/collections-v1.json" }
 
     /// 串行闸门的 key：按文件身份而不是对象实例（每次调用方都可能新建 store）。
-    private var gateKey: String { client == nil ? "local" : filePath }
+    /// 本机书库把 defaults key 也算进身份：单测用独立 key 时不会和 App 的写入互相排队。
+    private var gateKey: String { client == nil ? "local:" + defaultsKey : filePath }
 
     func load() async throws -> [ShelfCollection] {
         let data: Data
@@ -177,6 +210,35 @@ struct ShelfCollectionStore {
                 ? .add(bookKey: bookKey, collectionID: id)
                 : .remove(bookKey: bookKey, collectionID: id)
             return try await save(collections, edit: edit)
+        }
+    }
+
+    /// 删除一份收藏夹。只删收藏夹本身，成员书目的文件留在书库。
+    func delete(_ id: String) async throws -> [ShelfCollection] {
+        try await ShelfCollectionWriteGate.shared.run(key: gateKey) { [self] in
+            var collections = try await load()
+            guard collections.contains(where: { $0.id == id }) else {
+                throw CollectionError.missing
+            }
+            collections.removeAll { $0.id == id }
+            return try await save(collections, edit: .delete(collectionID: id))
+        }
+    }
+
+    /// 重命名一份收藏夹。校验与 create 对齐：去空白后 1 至 80 字符、不与其它收藏夹重名。
+    func rename(_ id: String, to newName: String) async throws -> [ShelfCollection] {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 80 else { throw CollectionError.invalidName }
+        return try await ShelfCollectionWriteGate.shared.run(key: gateKey) { [self] in
+            var collections = try await load()
+            guard let index = collections.firstIndex(where: { $0.id == id }) else {
+                throw CollectionError.missing
+            }
+            guard !collections.contains(where: { $0.id != id && $0.name == trimmed }) else {
+                throw CollectionError.duplicateName
+            }
+            collections[index].name = trimmed
+            return try await save(collections, edit: .rename(collectionID: id, newName: trimmed))
         }
     }
 
