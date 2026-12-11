@@ -478,6 +478,147 @@ final class RecordSyncCoreTests: XCTestCase {
             "换服务器必须清链"
         )
     }
+
+    // MARK: - 打开书：服务器进度权威（手动同步「旧进度复活」回归）
+
+    /// 本机 pending 即使 updatedAt 更晚，也不能压过服务器：另一台设备已读到第五章时，
+    /// 打开书必须落回服务器页号。本机新增的标注仍要并进结果。
+    func testOpeningRecordPrefersServerProgressEvenWhenPendingIsNewer() {
+        let localBookmark = bookmark(UUID(), page: 2)
+        let remoteNote = note(UUID())
+        let local = record(
+            progress: 0.2, page: 2, locator: "ep:ch3:0",
+            bookmarks: [localBookmark],
+            updatedAt: Date(timeIntervalSince1970: 900)
+        )
+        let remote = record(
+            progress: 0.5, page: 25, locator: "ep:ch5:0",
+            notes: [remoteNote],
+            updatedAt: Date(timeIntervalSince1970: 100)
+        )
+
+        let opened = SidecarStore.openingRecord(local: local, remote: remote)
+
+        XCTAssertEqual(opened.page, 25, "页号必须取服务器")
+        XCTAssertEqual(opened.progress, 0.5, "进度必须取服务器")
+        XCTAssertEqual(opened.locator, "ep:ch5:0", "跨排版定位串必须取服务器")
+        XCTAssertEqual(opened.updatedAt, remote.updatedAt,
+                       "打开后的记录时间必须是服务器时间，不能再让本机 pending 的时间赢下下一次 LWW")
+        XCTAssertEqual(opened.bookmarks.map(\.id), [localBookmark.id], "本机新增书签不能丢")
+        XCTAssertEqual(opened.notes.map(\.id), [remoteNote.id], "服务器已有笔记不能丢")
+    }
+
+    /// 服务器没有记录（或调用方没拿到本机副本）：原样返回服务器记录。
+    func testOpeningRecordWithoutLocalReturnsServerRecord() {
+        let remote = record(progress: 0.5, page: 25, locator: "ep:ch5:0")
+        XCTAssertEqual(SidecarStore.openingRecord(local: nil, remote: remote), remote)
+    }
+
+    /// 标注删除墓碑同样参与合并：服务器权威只作用于标量，集合仍按并集 + 墓碑。
+    func testOpeningRecordKeepsDeletionTombstones() {
+        let highlightID = UUID()
+        var local = BookRecord(bookKey: "key", relativePath: "/书.epub", title: "书")
+        local.addDeletion(id: highlightID, kind: .highlight, at: Date(timeIntervalSince1970: 500))
+        var remote = BookRecord(bookKey: "key", relativePath: "/书.epub", title: "书", progress: 0.5, page: 25)
+        remote.highlights = [
+            BookHighlight(id: highlightID, locator: "ep:c:1:2:x", text: "x",
+                          createdAt: Date(timeIntervalSince1970: 100))
+        ]
+
+        let opened = SidecarStore.openingRecord(local: local, remote: remote)
+        XCTAssertEqual(opened.page, 25)
+        XCTAssertTrue(opened.highlights.isEmpty, "本机墓碑必须继续压掉服务器上的旧标注")
+        XCTAssertEqual(opened.allDeletions.map(\.id), [highlightID])
+    }
+
+    /// 手动同步的底稿优先级：pending → baseline → 服务器记录。
+    /// 先读服务器会让 planner 误判「本机没改」，把刚读到的页号当成已同步清掉。
+    func testManualSyncSnapshotPrefersPendingThenBaselineThenServer() {
+        let pending = record(progress: 0.5, page: 25, updatedAt: Date(timeIntervalSince1970: 100))
+        let baseline = record(progress: 0.2, page: 2, updatedAt: Date(timeIntervalSince1970: 50))
+        let server = record(progress: 0.2, page: 2, updatedAt: Date(timeIntervalSince1970: 300))
+
+        XCTAssertEqual(
+            BookRecordSyncPlanner.manualSyncLocal(
+                pending: pending, baseline: baseline, remote: server
+            )?.page,
+            25,
+            "有 pending 时必须用它当底稿，即使服务器 updatedAt 更晚"
+        )
+        XCTAssertEqual(
+            BookRecordSyncPlanner.manualSyncLocal(
+                pending: nil, baseline: baseline, remote: server
+            )?.page,
+            2
+        )
+        XCTAssertEqual(
+            BookRecordSyncPlanner.manualSyncLocal(
+                pending: nil, baseline: nil, remote: server
+            )?.page,
+            2
+        )
+    }
+
+    /// 打开书时的迁移写回以服务器记录为 `base`：只加标注，不改服务器页号 / 进度。
+    @MainActor
+    func testReaderSaveWithServerBaseKeepsServerProgress() async {
+        let meta = MemMeta()
+        let server = record(
+            progress: 0.5, page: 25, locator: "ep:ch5:0",
+            updatedAt: Date(timeIntervalSince1970: 300)
+        )
+        let newBookmark = bookmark(UUID(), page: 25)
+        var synced: BookRecord?
+        _ = await ReaderSyncCoordinator.performReaderSave(
+            key: "key",
+            relativePath: "/书.epub",
+            title: "书",
+            meta: meta,
+            base: server,
+            mutate: { $0.bookmarks = [newBookmark] },
+            loadRemote: { server },
+            onPendingStaged: {},
+            sync: { record in
+                synced = record
+                return .synchronized(record: record, wroteRemote: true)
+            }
+        )
+
+        XCTAssertEqual(synced?.page, 25, "打开时的写回不能把旧本机页号带上服务器")
+        XCTAssertEqual(synced?.progress ?? -1, 0.5)
+        XCTAssertEqual(synced?.bookmarks.map(\.id), [newBookmark.id], "标注仍要写回")
+    }
+
+    /// 用户读到第五章退出、手动点「同步阅读记录」：即使服务器记录的 updatedAt
+    /// （写入时刻）比这次阅读的内容时间更晚，也要把第五章推上去，而不是清掉 pending。
+    func testManualSyncPushesPendingChapterFiveWhenServerTimestampIsNewer() async {
+        let meta = MemMeta()
+        let baseline = record(progress: 0.2, page: 2, updatedAt: Date(timeIntervalSince1970: 100))
+        meta.bases["key"] = baseline
+
+        let oldServer = record(progress: 0.2, page: 2, updatedAt: Date(timeIntervalSince1970: 300))
+        let remote = FakeRemote(current: oldServer)
+        let pending = record(
+            progress: 0.5, page: 25, locator: "ep:ch5:0",
+            updatedAt: Date(timeIntervalSince1970: 200)
+        )
+        let syncer = makeSyncer(remote, meta)
+        let local = BookRecordSyncPlanner.manualSyncLocal(
+            pending: pending, baseline: meta.readBaseline("key"), remote: oldServer
+        )!
+
+        let outcome = await syncer.sync(bookKey: "key", local: local)
+        guard case .synchronized(let result, let wroteRemote) = outcome else {
+            return XCTFail("手动同步应把本机 pending 推上去，实际：\(outcome)")
+        }
+        XCTAssertTrue(wroteRemote)
+        XCTAssertEqual(result.page, 25)
+
+        let serverNow = try? await remote.loadRecord(bookKey: "key")
+        XCTAssertEqual(serverNow?.page, 25, "同步成功后服务器记录必须是第五章")
+        XCTAssertEqual(serverNow?.progress ?? -1, 0.5)
+        XCTAssertNil(meta.readPending("key"), "推送成功后才允许清 pending")
+    }
 }
 
 // MARK: - 全端审查最高优先级回归（墓碑 / legacy 归属 / 跨 profile / 图片图注）

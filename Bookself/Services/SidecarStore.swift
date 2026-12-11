@@ -1005,6 +1005,21 @@ actor SidecarStore: SidecarRemote {
         return union
     }
 
+    /// 打开书时的服务器权威快照：服务器有记录就以它的标量（page / progress /
+    /// locator / updatedAt）为准，本机 pending 只贡献集合（书签 / 笔记 / 标注 / 墓碑）。
+    ///
+    /// 为什么不能直接用 `merged`：`merged` 的标量取 `remote` 参数，而打开书时若把
+    /// 「本机 pending 更新得较晚」当成 remote，本机旧进度就会压过服务器。典型现场是
+    /// 另一台设备已读到第五章、这台还停在三章：pending 只是上次没同步上去的旧位置，
+    /// 不能当作权威。集合仍按并集合并，标注一条都不会丢。
+    static func openingRecord(local: BookRecord?, remote: BookRecord) -> BookRecord {
+        guard let local else { return remote }
+        let union = merged(local: local, remote: remote)
+        // `withScalars` 同时把 updatedAt / deviceName 钉回服务器：本机 pending 的
+        // 「内容时间」不能成为打开后的记录时间，否则下一次 LWW 又会判它更新。
+        return BookRecordSyncPlanner.withScalars(union, scalarFrom: remote)
+    }
+
     /// 冲突合并：标量字段取服务器（较新）版本，集合字段按 id 并集，
     /// 删除墓碑按 id 取最晚一次并压掉被删条目（不会把删除复活）。
     static func merged(local: BookRecord, remote: BookRecord) -> BookRecord {
@@ -1839,6 +1854,21 @@ enum SyncOutcome {
 
 /// 纯同步决策（与 Android `BookRecordSyncPlanner` 对齐）。
 enum BookRecordSyncPlanner {
+
+    /// 手动「同步阅读记录」的底稿优先级：本机待重试 → 上次成功同步的基线 →
+    /// 服务器记录（只有前面都没有时才读服务器当底稿）。
+    ///
+    /// 关键：**不能先读服务器**。旧实现用服务器记录当 local，planner 看到
+    /// `local == remote` 就会判「本机没改过」→ `upToDate`，随后 `commitSynced`
+    /// 把 pending（刚读到第五章的那份）清掉：服务器仍是旧进度，重开书自然回到旧页。
+    /// 先取 pending / baseline 才能让三方合并区分「本机改了」与「服务器改了」。
+    static func manualSyncLocal(
+        pending: BookRecord?,
+        baseline: BookRecord?,
+        remote: BookRecord?
+    ) -> BookRecord? {
+        pending ?? baseline ?? remote
+    }
 
     static func plan(local: BookRecord, remote: BookRecord?, base: BookRecord?) -> SyncPlan {
         guard let remote else { return .push(local) }
