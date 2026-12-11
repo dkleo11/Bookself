@@ -43,6 +43,15 @@ enum PDFReaderLoadState: Equatable {
     case failed(String)
 }
 
+/// PDF 自带目录（`outlineRoot`）展开后的条目。仅内存使用，不参与记录同步。
+struct PDFOutlineItem: Identifiable, Hashable {
+    let id = UUID()
+    let title: String
+    /// 0-based 页索引；`nil` 表示这一条只有分组标题、没有落点。
+    let pageIndex: Int?
+    let children: [PDFOutlineItem]
+}
+
 /// PDF 阅读页的单一状态源。
 ///
 /// 全部方法都在主线程调用（SwiftUI / PDFKit 回调本身就在主线程）；
@@ -71,6 +80,10 @@ final class PDFReaderController: NSObject, ObservableObject {
     @Published private(set) var previewPageIndex: Int?
     @Published var pendingDeletion: PDFMark?
     @Published private(set) var toast: String?
+    /// 手划线宽（归一到页面宽度 0…1）；界面提供细 / 标准 / 粗三档。
+    @Published var inkLineWidth: Double = PDFMarkPalette.inkLineWidth
+    /// PDF 自带目录；空数组表示这份 PDF 没有目录。
+    @Published private(set) var outline: [PDFOutlineItem] = []
 
     /// 用户自己翻页 / 拖进度条跳页后的回调（用于刷新书库卡片进度）。
     /// 程序化恢复位置不会触发。
@@ -85,6 +98,7 @@ final class PDFReaderController: NSObject, ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private let overlayProvider = PDFInkOverlayProvider()
     private var eraseTap: UITapGestureRecognizer?
+    private var doubleTap: UITapGestureRecognizer?
 
     /// 记录里的原始快照（主要用于和服务器合并；标注本身以 `marks` 为准）。
     private var record: BookRecord?
@@ -142,6 +156,7 @@ final class PDFReaderController: NSObject, ObservableObject {
         document = loaded
         pageCount = loaded.pageCount
         pageIndex = 0
+        outline = Self.outlineItems(from: loaded)
 
         var loadedRecord: BookRecord?
         do {
@@ -216,6 +231,15 @@ final class PDFReaderController: NSObject, ObservableObject {
         tap.isEnabled = false
         pdfView.addGestureRecognizer(tap)
         eraseTap = tap
+
+        // 「预览」式双击缩放：阅读模式下双击在「适合宽度」与约 2.4× 之间切换，
+        // 放大时以双击点为中心。标注模式禁用，避免与画线 / 删除冲突。
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = self
+        doubleTap.cancelsTouchesInView = false
+        pdfView.addGestureRecognizer(doubleTap)
+        self.doubleTap = doubleTap
     }
 
     /// 每次 SwiftUI update 调用：设置文档 / 应用模式 / 工具，必要时恢复初始页。
@@ -250,8 +274,13 @@ final class PDFReaderController: NSObject, ObservableObject {
         if lastAppliedTool != tool {
             lastAppliedTool = tool
             applyToolState(to: view)
+        } else if tool != .read {
+            // 标注模式：翻页 / 滚动容器在缩放、换页后可能重建，重新压住 pan，
+            // 保证「标注模式不翻页」不是一次性的。
+            applyToolState(to: view)
         }
         eraseTap?.isEnabled = tool == .erase
+        doubleTap?.isEnabled = tool == .read
     }
 
     private func applyDisplayMode(to view: PDFView) {
@@ -259,24 +288,28 @@ final class PDFReaderController: NSObject, ObservableObject {
         case .singlePage:
             view.displayMode = .singlePage
             view.displayDirection = .horizontal
+            view.pageBreakMargins = .zero
             view.usePageViewController(
                 true,
-                withViewOptions: [UIPageViewController.OptionsKey.interPageSpacing: 12]
+                withViewOptions: [UIPageViewController.OptionsKey.interPageSpacing: 16]
             )
         case .continuous:
             view.usePageViewController(false, withViewOptions: nil)
             view.displayMode = .singlePageContinuous
             view.displayDirection = .vertical
+            // 「预览」式页间距：页与页之间留出底色间隙；页影由 pageShadowsEnabled 负责。
+            view.pageBreakMargins = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
         }
     }
 
     private func applyToolState(to view: PDFView) {
-        let drawing = tool == .ink
-        overlayProvider.setDrawingEnabled(drawing)
-        // 手划模式下关掉 PDFView 内部滚动视图的 pan：单指触摸全部交给
-        // overlay 画线；捏合缩放（pinch）仍可用，双指放大不受影响。
+        let annotationMode = tool != .read
+        overlayProvider.setDrawingEnabled(tool == .ink)
+        // 标注模式（手划 / 橡皮）下关掉 PDFView 内部滚动视图的 pan：单指滑动
+        // 不再翻页 / 滚动，避免画线和点按删除时误触；双指捏合缩放走独立的
+        // pinch 手势，不受影响。退出标注模式恢复。
         for scroll in Self.scrollViews(in: view) {
-            scroll.panGestureRecognizer.isEnabled = !drawing
+            scroll.panGestureRecognizer.isEnabled = !annotationMode
         }
     }
 
@@ -294,6 +327,62 @@ final class PDFReaderController: NSObject, ObservableObject {
         let clamped = min(max(index, 0), document.pageCount - 1)
         guard let page = document.page(at: clamped) else { return }
         view.go(to: page)
+    }
+
+    // MARK: - Zoom (double tap)
+
+    /// 双击缩放：已在放大状态 → 回到适合宽度；否则以双击点为中心放大 2.4×。
+    /// 只由 PDFView 自带手势负责捏合，这里不接管 pinch。
+    @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        guard tool == .read, let view = gesture.view as? PDFView,
+              view.document != nil else { return }
+        let fitScale = view.scaleFactorForSizeToFit
+        guard fitScale > 0, fitScale.isFinite else { return }
+        if view.scaleFactor > fitScale * 1.35 {
+            view.autoScales = true
+            return
+        }
+        let location = gesture.location(in: view)
+        guard let page = view.page(for: location, nearest: true) else { return }
+        let pagePoint = view.convert(location, to: page)
+        view.autoScales = false
+        view.scaleFactor = min(view.maxScaleFactor, max(view.minScaleFactor, fitScale * 2.4))
+        view.go(to: PDFDestination(page: page, at: pagePoint))
+    }
+
+    // MARK: - Outline
+
+    private static func outlineItems(from document: PDFDocument) -> [PDFOutlineItem] {
+        guard let root = document.outlineRoot else { return [] }
+        return outlineItems(from: root, document: document, depth: 0)
+    }
+
+    private static func outlineItems(
+        from node: PDFOutline,
+        document: PDFDocument,
+        depth: Int
+    ) -> [PDFOutlineItem] {
+        guard depth < 12, node.numberOfChildren > 0 else { return [] }
+        var items: [PDFOutlineItem] = []
+        for index in 0..<node.numberOfChildren {
+            guard let child = node.child(at: index) else { continue }
+            let raw = (child.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var targetIndex: Int?
+            if let page = child.destination?.page {
+                let pageNumber = document.index(for: page)
+                if pageNumber >= 0, pageNumber < document.pageCount {
+                    targetIndex = pageNumber
+                }
+            }
+            items.append(
+                PDFOutlineItem(
+                    title: raw.isEmpty ? "未命名章节" : raw,
+                    pageIndex: targetIndex,
+                    children: outlineItems(from: child, document: document, depth: depth + 1)
+                )
+            )
+        }
+        return items
     }
 
     // MARK: - Page / selection tracking
@@ -347,6 +436,22 @@ final class PDFReaderController: NSObject, ObservableObject {
 
     func toggleMode() {
         mode = mode.toggled
+    }
+
+    func setMode(_ newMode: PDFReadingMode) {
+        guard mode != newMode else { return }
+        mode = newMode
+    }
+
+    /// 同一工具再点一次回到阅读模式；点另一个工具直接切过去。
+    func toggleTool(_ next: PDFReaderTool) {
+        tool = tool == next ? .read : next
+    }
+
+    /// 清掉文本选择（进入手划 / 橡皮时调用，避免选区工具条压住标注调色板）。
+    func clearSelection() {
+        pdfView?.clearSelection()
+        if hasSelection { hasSelection = false }
     }
 
     // MARK: - Text highlight
@@ -413,7 +518,7 @@ final class PDFReaderController: NSObject, ObservableObject {
         guard page >= 0, page < pageCount, points.count >= 2 else { return }
         let mark = PDFMark(
             page: page, type: .ink, color: colorHex,
-            points: points, lineWidth: PDFMarkPalette.inkLineWidth
+            points: points, lineWidth: inkLineWidth
         )
         guard let clean = mark.sanitized else { return }
         marks.append(clean)
@@ -684,6 +789,7 @@ final class PDFInkOverlayView: UIView {
     private var pan: UIPanGestureRecognizer?
     private var activePoints: [PDFMarkPoint] = []
     private var activeColor: String = PDFMarkPalette.defaultHex
+    private var activeLineWidth: Double = PDFMarkPalette.inkLineWidth
     private var lastTouchPoint: CGPoint = .zero
     private var drawingEnabled = false
 
@@ -736,7 +842,7 @@ final class PDFInkOverlayView: UIView {
         if activePoints.count >= 2 {
             stroke(
                 points: activePoints, colorHex: activeColor,
-                lineWidth: PDFMarkPalette.inkLineWidth
+                lineWidth: activeLineWidth
             )
         }
     }
@@ -794,6 +900,7 @@ final class PDFInkOverlayView: UIView {
         switch gesture.state {
         case .began:
             activeColor = MainActor.assumeIsolated { controller.colorHex }
+            activeLineWidth = MainActor.assumeIsolated { controller.inkLineWidth }
             lastTouchPoint = point
             if let normalized = normalizedPoint(for: point) {
                 activePoints = [normalized]

@@ -4,13 +4,19 @@ import UIKit
 
 /// PDFView 的 SwiftUI 容器。所有 PDFKit 配置（模式 / 缩放 / 叠层 provider /
 /// 手势）都在 `PDFReaderController` 里，这里只负责把实例挂进视图层级。
+///
+/// 观感对齐「预览」：底色透明，露出 SwiftUI 侧的系统分组背景；
+/// 页影与页间距交给 PDFKit（`pageShadowsEnabled` / `pageBreakMargins`），
+/// 不自建渐变或装饰层。
 struct PDFKitStage: UIViewRepresentable {
     @ObservedObject var controller: PDFReaderController
 
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
-        view.backgroundColor = UIColor.secondarySystemBackground
+        view.backgroundColor = .clear
+        view.isOpaque = false
         view.autoScales = true
+        view.pageShadowsEnabled = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         return view

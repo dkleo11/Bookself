@@ -5,6 +5,9 @@
 //  扫描件手划，划线存进 BookRecord.pdfMarks 并随服务器阅读记录跨端同步。
 //  不再把 PDF 转成 EPUB 文本流重排。
 //
+//  观感对齐 iOS「预览」：系统分组背景、白页居中带轻阴影、玻璃圆形工具按钮、
+//  底部页码 + 可拖动进度条；标注模式（手划 / 橡皮）下禁掉翻页手势。
+//
 
 import SwiftUI
 
@@ -17,6 +20,9 @@ struct PDFReaderView: View {
 
     @StateObject private var controller: PDFReaderController
     @State private var readingStartedAt: Date?
+    @State private var jumpPageText = ""
+    @State private var showJumpPrompt = false
+    @State private var showOutline = false
 
     init(book: Book) {
         self.book = book
@@ -25,7 +31,8 @@ struct PDFReaderView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Color(uiColor: .systemBackground).ignoresSafeArea()
+            Color(uiColor: .systemGroupedBackground)
+                .ignoresSafeArea()
 
             VStack(spacing: 0) {
                 topBar
@@ -35,18 +42,18 @@ struct PDFReaderView: View {
                 }
             }
 
+            // 标注调色板 / 选区高亮条：浮在正文之上，不挤占页面高度。
+            floatingTools
+                .padding(.horizontal, 12)
+                .padding(.bottom, 54)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+
             if let toast = controller.toast {
-                Text(toast)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(.regularMaterial, in: Capsule())
-                    .padding(.bottom, 140)
-                    .transition(.opacity)
-                    .allowsHitTesting(false)
+                toastView(toast)
             }
         }
+        .animation(.easeInOut(duration: 0.18), value: controller.hasSelection)
+        .animation(.easeInOut(duration: 0.18), value: controller.tool)
         .task {
             await controller.load()
         }
@@ -90,57 +97,132 @@ struct PDFReaderView: View {
                  ? "高亮删除后无法恢复；已同步到服务器的记录也会同步删除。"
                  : "手划删除后无法恢复；已同步到服务器的记录也会同步删除。")
         }
-    }
-
-    // MARK: - Top bar
-
-    private var topBar: some View {
-        HStack(spacing: 10) {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 40, height: 40)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("返回")
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(book.title)
-                    .font(.system(size: 16, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(controller.mode.title)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 6)
-
-            if controller.loadState == .ready {
-                Text("\(controller.displayPageIndex + 1) / \(max(controller.pageCount, 1))")
-                    .font(.system(size: 13, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("第 \(controller.displayPageIndex + 1) 页，共 \(controller.pageCount) 页")
-
-                Button {
-                    controller.toggleMode()
-                } label: {
-                    Image(systemName: controller.mode.icon)
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(width: 38, height: 38)
-                        .background(BooksTheme.circleButtonFill, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(controller.mode == .singlePage ? "切换为竖向连续滚动" : "切换为单页翻页")
+        .alert("跳转到页面", isPresented: $showJumpPrompt) {
+            TextField("页码", text: $jumpPageText)
+                .keyboardType(.numberPad)
+            Button("跳转") { commitJump() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("输入 1 到 \(max(controller.pageCount, 1)) 之间的页码。")
+        }
+        .sheet(isPresented: $showOutline) {
+            PDFOutlineSheet(items: controller.outline) { index in
+                showOutline = false
+                controller.go(toPage: index, userInitiated: true)
             }
         }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 52)
-        .background(.ultraThinMaterial)
+    }
+
+    // MARK: - Top bar（预览式：返回 / 标题 / 标注工具组）
+
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            glassToolButton("chevron.left", label: "返回", active: false) {
+                dismiss()
+            }
+
+            titleCluster
+                .padding(.horizontal, 6)
+
+            HStack(spacing: 6) {
+                glassToolButton("highlighter", label: "高亮选中文字",
+                                active: controller.hasSelection) {
+                    controller.highlightSelection()
+                }
+                glassToolButton("pencil.tip", label: "手写标注",
+                                active: controller.tool == .ink) {
+                    selectTool(.ink)
+                }
+                glassToolButton("eraser", label: "橡皮擦",
+                                active: controller.tool == .erase) {
+                    selectTool(.erase)
+                }
+                moreMenu
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 54)
+    }
+
+    private var titleCluster: some View {
+        VStack(spacing: 1) {
+            Text(book.title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if controller.loadState == .ready {
+                Text("\(controller.displayPageIndex + 1) / \(max(controller.pageCount, 1))")
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            Picker("阅读模式", selection: Binding(
+                get: { controller.mode },
+                set: { controller.setMode($0) }
+            )) {
+                ForEach(PDFReadingMode.allCases) { mode in
+                    Label(mode.title, systemImage: mode.icon).tag(mode)
+                }
+            }
+
+            Divider()
+
+            Button {
+                presentJumpPrompt()
+            } label: {
+                Label("跳转到页面…", systemImage: "number")
+            }
+
+            if !controller.outline.isEmpty {
+                Button {
+                    showOutline = true
+                } label: {
+                    Label("目录", systemImage: "list.bullet.indent")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 40, height: 40)
+                .modifier(OfficialGlassCircle())
+                // 命中区必须写在玻璃之后：整块玻璃圆都要可点。
+                .glassHitArea(.circle)
+        }
+        .accessibilityLabel("更多")
+    }
+
+    /// 顶栏玻璃圆钮。选中态用强调色 tint + 浅浅的强调色底，仍然是
+    /// OfficialGlass* 的玻璃，不叠自建高光 / 描边。
+    private func glassToolButton(
+        _ systemName: String,
+        label: String,
+        active: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(active ? BooksTheme.accent : Color.primary)
+                .frame(width: 40, height: 40)
+                .background(
+                    active ? BooksTheme.accent.opacity(0.16) : Color.clear,
+                    in: Circle()
+                )
+                .modifier(OfficialGlassCircle())
+                .glassHitArea(.circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(active ? .isSelected : AccessibilityTraits())
     }
 
     // MARK: - Stage
@@ -150,6 +232,15 @@ struct PDFReaderView: View {
         switch controller.loadState {
         case .ready:
             PDFKitStage(controller: controller)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                // 单页模式：白页居中，四周露底色，页下轻阴影（连续模式由
+                // PDFKit 的 pageShadowsEnabled 画页影，不重复叠）。
+                .shadow(
+                    color: controller.mode == .singlePage
+                        ? Color.black.opacity(0.16) : Color.clear,
+                    radius: 8, x: 0, y: 3
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .loading:
             VStack(spacing: 12) {
@@ -177,36 +268,18 @@ struct PDFReaderView: View {
         }
     }
 
-    // MARK: - Bottom bar
+    // MARK: - Bottom bar（页码 + 进度条）
 
     private var bottomBar: some View {
-        VStack(spacing: 8) {
-            if controller.hasSelection {
-                Button {
-                    controller.highlightSelection()
-                } label: {
-                    Label("高亮选中文字", systemImage: "highlighter")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .frame(height: 36)
-                        .background(BooksTheme.accent, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .transition(.opacity)
-                .accessibilityHint("给 PDF 文本层中选中的文字加上黄色高亮")
-            }
-
-            HStack(spacing: 10) {
-                toolButtons
-                Divider().frame(height: 18)
-                colorSwatches
-                Spacer(minLength: 4)
-                Text("第 \(controller.displayPageIndex + 1) 页 · 共 \(max(controller.pageCount, 1)) 页")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
+        HStack(spacing: 12) {
+            Text("\(controller.displayPageIndex + 1) / \(max(controller.pageCount, 1))")
+                .font(.system(size: 12, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 76, alignment: .leading)
+                .accessibilityLabel(
+                    "第 \(controller.displayPageIndex + 1) 页，共 \(max(controller.pageCount, 1)) 页"
+                )
 
             PDFPageProgressBar(
                 pageIndex: controller.displayPageIndex,
@@ -215,64 +288,172 @@ struct PDFReaderView: View {
                 onCommit: { controller.go(toPage: $0, userInitiated: true) }
             )
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-        .background(.ultraThinMaterial)
+        .padding(.horizontal, 20)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
     }
 
-    private var toolButtons: some View {
-        HStack(spacing: 4) {
-            ForEach(PDFReaderTool.allCases) { tool in
-                Button {
-                    controller.tool = tool
-                } label: {
-                    Image(systemName: tool.icon)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(controller.tool == tool ? BooksTheme.accent : Color.secondary)
-                        .frame(width: 32, height: 30)
-                        .background(
-                            controller.tool == tool ? BooksTheme.circleButtonFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
+    // MARK: - Floating annotation tools
+
+    @ViewBuilder
+    private var floatingTools: some View {
+        if controller.hasSelection {
+            controlCapsule {
+                colorDots { controller.colorHex = $0 }
+                Divider().frame(height: 18)
+                capsuleTextButton("高亮", systemImage: "highlighter") {
+                    controller.highlightSelection()
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(tool.title)
-                .accessibilityHint(toolAccessibilityHint(tool))
+            }
+        } else if controller.tool == .ink {
+            controlCapsule {
+                colorDots { controller.colorHex = $0 }
+                Divider().frame(height: 18)
+                inkWidthPicker
+            }
+        } else if controller.tool == .erase {
+            controlCapsule {
+                Text("点按划线删除")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Divider().frame(height: 18)
+                capsuleTextButton("完成") { controller.tool = .read }
             }
         }
     }
 
-    private func toolAccessibilityHint(_ tool: PDFReaderTool) -> String {
-        switch tool {
-        case .read: return "滚动页面、选中文字；选中后出现高亮按钮"
-        case .ink: return "在扫描件上用手指直接画线"
-        case .erase: return "点按已有划线删除"
+    private func controlCapsule<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(spacing: 10) {
+            content()
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .modifier(OfficialGlassCapsule())
     }
 
-    private var colorSwatches: some View {
+    private func colorDots(onPick: @escaping (String) -> Void) -> some View {
         HStack(spacing: 6) {
             ForEach(PDFMarkPalette.hexes, id: \.self) { hex in
+                let selected = controller.colorHex == hex
                 Button {
-                    controller.colorHex = hex
+                    onPick(hex)
                 } label: {
                     Circle()
                         .fill(Color(pdfHex: hex))
                         .frame(width: 20, height: 20)
                         .overlay(
                             Circle().stroke(
-                                controller.colorHex == hex ? BooksTheme.accent : Color.secondary.opacity(0.35),
-                                lineWidth: controller.colorHex == hex ? 2 : 1
+                                selected ? BooksTheme.accent : Color.secondary.opacity(0.3),
+                                lineWidth: selected ? 2 : 1
                             )
                         )
-                        .frame(width: 26, height: 26)
+                        .frame(width: 26, height: 30)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("划线颜色 \(hex)")
+                .accessibilityLabel("\(colorName(hex))划线")
+                .accessibilityAddTraits(selected ? .isSelected : AccessibilityTraits())
             }
         }
+    }
+
+    private var inkWidthPicker: some View {
+        HStack(spacing: 5) {
+            ForEach(PDFMarkPalette.inkLineWidths.indices, id: \.self) { index in
+                let width = PDFMarkPalette.inkLineWidths[index]
+                let selected = abs(controller.inkLineWidth - width) < 0.0001
+                let diameter = 5 + CGFloat(index) * 2.5
+                Button {
+                    controller.inkLineWidth = width
+                } label: {
+                    Circle()
+                        .fill(selected ? BooksTheme.accent : Color.secondary.opacity(0.55))
+                        .frame(width: diameter, height: diameter)
+                        .frame(width: 24, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(["细线", "标准线", "粗线"][min(index, 2)])
+                .accessibilityAddTraits(selected ? .isSelected : AccessibilityTraits())
+            }
+        }
+    }
+
+    private func capsuleTextButton(
+        _ title: String,
+        systemImage: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                }
+                Text(title)
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(BooksTheme.accent)
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func colorName(_ hex: String) -> String {
+        switch hex {
+        case "#FFD54F": return "黄色"
+        case "#A5D6A7": return "绿色"
+        case "#90CAF9": return "蓝色"
+        case "#F48FB1": return "粉色"
+        default: return hex
+        }
+    }
+
+    private func toastView(_ message: String) -> some View {
+        Text(message)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .modifier(OfficialGlassCapsule())
+            .padding(.bottom, 112)
+            .transition(.opacity)
+            .allowsHitTesting(false)
+    }
+
+    // MARK: - Actions
+
+    private func selectTool(_ next: PDFReaderTool) {
+        if next != .read, controller.tool != next {
+            controller.clearSelection()
+        }
+        controller.toggleTool(next)
+        switch controller.tool {
+        case .ink:
+            controller.showToast("手划模式：单指画线，双指缩放；再点画笔退出")
+        case .erase:
+            controller.showToast("橡皮模式：点按划线删除（会先确认）；再点橡皮退出")
+        case .read:
+            break
+        }
+    }
+
+    private func presentJumpPrompt() {
+        jumpPageText = "\(controller.displayPageIndex + 1)"
+        showJumpPrompt = true
+    }
+
+    private func commitJump() {
+        let trimmed = jumpPageText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard controller.pageCount > 0, let page = Int(trimmed) else {
+            controller.showToast("请输入有效页码")
+            return
+        }
+        let clamped = min(max(page, 1), controller.pageCount)
+        controller.go(toPage: clamped - 1, userInitiated: true)
     }
 
     // MARK: - Reading time
@@ -312,14 +493,15 @@ private struct PDFPageProgressBar: View {
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.secondary.opacity(0.22))
-                    .frame(height: 3)
+                    .frame(height: 4)
                 Capsule()
                     .fill(BooksTheme.accent)
-                    .frame(width: max(4, width * CGFloat(fraction)), height: 3)
+                    .frame(width: max(4, width * CGFloat(fraction)), height: 4)
                 Circle()
-                    .fill(Color(uiColor: .systemBackground))
+                    .fill(Color.white)
                     .frame(width: 13, height: 13)
                     .overlay(Circle().stroke(BooksTheme.accent, lineWidth: 1.5))
+                    .shadow(color: .black.opacity(0.18), radius: 2, x: 0, y: 1)
                     .offset(x: min(max(width * CGFloat(fraction) - 6.5, 0), width - 13))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -344,6 +526,88 @@ private struct PDFPageProgressBar: View {
             .accessibilityValue("第 \(pageIndex + 1) 页，共 \(pageCount) 页")
         }
         .frame(height: 24)
+    }
+}
+
+// MARK: - Outline sheet
+
+private struct PDFOutlineSheet: View {
+    let items: [PDFOutlineItem]
+    let onSelect: (Int) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if items.isEmpty {
+                    ContentUnavailableView(
+                        "没有目录",
+                        systemImage: "list.bullet.indent",
+                        description: Text("这份 PDF 没有内嵌目录，可以用「更多 → 跳转到页面」翻页。")
+                    )
+                } else {
+                    List {
+                        ForEach(items) { item in
+                            PDFOutlineRow(item: item, onSelect: onSelect)
+                        }
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("目录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct PDFOutlineRow: View {
+    let item: PDFOutlineItem
+    let onSelect: (Int) -> Void
+
+    var body: some View {
+        if item.children.isEmpty {
+            Button {
+                if let pageIndex = item.pageIndex {
+                    onSelect(pageIndex)
+                }
+            } label: {
+                row
+            }
+            .disabled(item.pageIndex == nil)
+        } else {
+            DisclosureGroup {
+                ForEach(item.children) { child in
+                    PDFOutlineRow(item: child, onSelect: onSelect)
+                }
+            } label: {
+                row
+            }
+        }
+    }
+
+    private var row: some View {
+        HStack(spacing: 8) {
+            Text(item.title)
+                .foregroundStyle(
+                    item.pageIndex == nil && item.children.isEmpty
+                        ? Color.secondary : Color.primary
+                )
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if let pageIndex = item.pageIndex {
+                Text("\(pageIndex + 1)")
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .contentShape(Rectangle())
     }
 }
 
