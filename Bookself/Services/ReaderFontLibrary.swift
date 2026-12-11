@@ -172,19 +172,17 @@ final class ReaderFontLibrary {
 
         let catalogImportIds = Set(ReaderFontCatalog.options.filter { $0.supportsImport }.map { $0.id })
         let groups = Dictionary(grouping: installed, by: { $0.optionId })
-        var entries: [(id: String, displayName: String, faceCount: Int)] = []
+        var entries: [(id: String, faceCount: Int)] = []
         for (optionId, faces) in groups {
-            guard !catalogImportIds.contains(optionId), let first = faces.first else { continue }
-            let family = first.info.familyName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = family.isEmpty ? first.info.displayName : family
-            entries.append((optionId, name, faces.count))
+            guard !catalogImportIds.contains(optionId), !faces.isEmpty else { continue }
+            entries.append((optionId, faces.count))
         }
         entries.sort { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
         let total = entries.count
         return entries.enumerated().map { index, entry in
+            // 真实族名只在 scanLocked / import 的 NSLog 日志里出现，不进菜单文案。
             ReaderFontCatalog.importedOption(
                 id: entry.id,
-                displayName: entry.displayName,
                 faceCount: entry.faceCount,
                 index: index,
                 total: total

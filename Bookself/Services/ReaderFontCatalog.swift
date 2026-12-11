@@ -64,26 +64,18 @@ enum ReaderFontCatalog {
 
     /// 把本机已导入的字体包装成与系统字体同一种菜单选项。
     /// 标题一律用通用「导入字体」：不写死任何商业字体名，也不把用户的字体文件
-    /// 名当成固定目录项。同时导入多款时带序号，便于区分；真实族名只放在
-    /// detail（来自字体文件自身的 name 表，不是目录常量）。
+    /// 名当成固定目录项。同时导入多款时带序号，便于区分；说明行同样只用
+    /// 通用文案 + 文件数。真实族名只允许出现在 NSLog / 调试日志，不进任何 UI。
     static func importedOption(
         id: String,
-        displayName: String,
         faceCount: Int,
         index: Int = 0,
         total: Int = 1
     ) -> ReaderFontOption {
         let title = total > 1 ? "导入字体 \(index + 1)" : "导入字体"
-        let detail: String
-        if displayName.isEmpty {
-            detail = faceCount > 1
-                ? "本机导入字体文件（\(faceCount) 个文件）"
-                : "本机导入字体文件"
-        } else {
-            detail = faceCount > 1
-                ? "本机导入：\(displayName) · \(faceCount) 个文件"
-                : "本机导入：\(displayName)"
-        }
+        let detail = faceCount > 1
+            ? "本机导入字体文件（\(faceCount) 个文件）"
+            : "本机导入字体文件"
         return ReaderFontOption(
             id: id,
             label: title,

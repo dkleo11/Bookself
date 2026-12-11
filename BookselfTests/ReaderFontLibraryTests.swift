@@ -102,18 +102,53 @@ final class ReaderFontLibraryTests: XCTestCase {
         XCTAssertFalse(songti.bundledInBuild, "宋体是系统字体，不需要随包字体文件")
         XCTAssertFalse(yuanti.bundledInBuild, "圆体是系统字体，不需要随包字体文件")
 
-        // 解析链：选中后必须拿到真正的系统字形，而不是回退系统默认。
+        // 模拟器 runtime 的字体集可能被裁剪（iOS 26.3.1 上就没有 Songti / Yuanti）。
+        // 探测依据用 CoreText 的真实可用 PostScript 名：iOS 26 的 `UIFont(name:)`
+        // 在字体不存在时会返回占位字体，不能拿来判断「本机有没有这款字」。
+        let available = Self.availableSystemPostScriptNames()
+        let hasSongti = songti.regularNames.contains {
+            available.contains(ReaderFontCatalog.normalizedToken($0))
+        }
+        let hasYuanti = yuanti.regularNames.contains {
+            available.contains(ReaderFontCatalog.normalizedToken($0))
+        }
+
+        // 解析链：有字体时必须拿到真正的系统字形，而不是回退系统默认。
         let songtiResolution = library.resolve(familyKey: ReaderFontCatalog.songtiId,
                                                bold: false, size: 20)
-        XCTAssertFalse(songtiResolution.isFallback, "本机应有 Songti SC：\(songtiResolution)")
-        XCTAssertEqual(songtiResolution.source, .systemFamily)
-        XCTAssertEqual(songtiResolution.resolvedId, ReaderFontCatalog.songtiId)
+        if hasSongti {
+            XCTAssertFalse(songtiResolution.isFallback, "本机应有 Songti SC：\(songtiResolution)")
+            XCTAssertEqual(songtiResolution.source, .systemFamily)
+            XCTAssertEqual(songtiResolution.resolvedId, ReaderFontCatalog.songtiId)
+        } else {
+            // 环境限制：本机没有这款系统字体。此时只要求明确回退（带原因、不崩），
+            // 有字体时才断言正向结果，避免把环境差异当成产品回归。
+            XCTAssertTrue(songtiResolution.isFallback, "本机没有 Songti SC 时必须明确回退：\(songtiResolution)")
+            XCTAssertEqual(songtiResolution.source, .systemDefault)
+            XCTAssertEqual(songtiResolution.resolvedId, ReaderFontCatalog.songtiId)
+            XCTAssertEqual(songtiResolution.font.fontName, UIFont.systemFont(ofSize: 20).fontName)
+            let reason = try XCTUnwrap(songtiResolution.fallbackReason)
+            XCTAssertTrue(reason.contains("系统字体"), "回退原因要明确：\(reason)")
+        }
 
         let yuantiResolution = library.resolve(familyKey: ReaderFontCatalog.yuantiId,
                                                bold: false, size: 20)
-        XCTAssertFalse(yuantiResolution.isFallback, "本机应有 Yuanti SC：\(yuantiResolution)")
-        XCTAssertEqual(yuantiResolution.source, .systemFamily)
-        XCTAssertEqual(yuantiResolution.resolvedId, ReaderFontCatalog.yuantiId)
+        if hasYuanti {
+            XCTAssertFalse(yuantiResolution.isFallback, "本机应有 Yuanti SC：\(yuantiResolution)")
+            XCTAssertEqual(yuantiResolution.source, .systemFamily)
+            XCTAssertEqual(yuantiResolution.resolvedId, ReaderFontCatalog.yuantiId)
+        } else {
+            XCTAssertTrue(yuantiResolution.isFallback, "本机没有 Yuanti SC 时必须明确回退：\(yuantiResolution)")
+            XCTAssertEqual(yuantiResolution.source, .systemDefault)
+            XCTAssertEqual(yuantiResolution.resolvedId, ReaderFontCatalog.yuantiId)
+            XCTAssertEqual(yuantiResolution.font.fontName, UIFont.systemFont(ofSize: 20).fontName)
+            let reason = try XCTUnwrap(yuantiResolution.fallbackReason)
+            XCTAssertTrue(reason.contains("系统字体"), "回退原因要明确：\(reason)")
+        }
+
+        if !hasSongti || !hasYuanti {
+            throw XCTSkip("本机 runtime 无 Songti SC / Yuanti SC，属环境限制（已验证 resolve 明确回退）")
+        }
     }
 
     // MARK: - 老用户存值迁移
@@ -156,26 +191,30 @@ final class ReaderFontLibraryTests: XCTestCase {
     // MARK: - 导入字体项的通用命名
 
     func testImportedFontOptionsUseGenericNames() throws {
-        // 纯目录层：单款显示「导入字体」，多款带序号；标题里不出现字体族名。
+        // 纯目录层：单款显示「导入字体」，多款带序号；标题与说明行都不出现字体族名。
         let single = ReaderFontCatalog.importedOption(
-            id: "imported:fonta", displayName: "SomeFontFamily", faceCount: 1
+            id: "imported:fonta", faceCount: 1
         )
         XCTAssertEqual(single.label, "导入字体")
         XCTAssertFalse(single.label.contains("SomeFontFamily"))
         XCTAssertFalse(single.label.lowercased().contains("tsanger"))
         XCTAssertTrue(single.menuLabel.contains("导入字体"))
-        XCTAssertTrue(single.detail.contains("SomeFontFamily"), "真实族名只放在说明行")
+        XCTAssertEqual(single.detail, "本机导入字体文件",
+                       "说明行只能是通用文案，不得回显真实族名")
 
         let first = ReaderFontCatalog.importedOption(
-            id: "imported:fonta", displayName: "Font A", faceCount: 2, index: 0, total: 2
+            id: "imported:fonta", faceCount: 2, index: 0, total: 2
         )
         let second = ReaderFontCatalog.importedOption(
-            id: "imported:fontb", displayName: "Font B", faceCount: 1, index: 1, total: 2
+            id: "imported:fontb", faceCount: 1, index: 1, total: 2
         )
         XCTAssertEqual(first.label, "导入字体 1")
         XCTAssertEqual(second.label, "导入字体 2")
+        XCTAssertEqual(first.detail, "本机导入字体文件（2 个文件）")
+        XCTAssertEqual(second.detail, "本机导入字体文件")
 
-        // 真实导入路径：任意字体文件经通用入口导入后，菜单项也只是「导入字体」。
+        // 真实导入路径：任意字体文件经通用入口导入后，菜单项也只是「导入字体」，
+        // 真实族名只进日志，不进 label / menuLabel / detail。
         let source = try writeScratch(
             try renamedFontData(psName: "BSFontTest-Regular", family: "BSFontTestA"),
             name: "bsfont.ttf")
@@ -186,7 +225,9 @@ final class ReaderFontLibraryTests: XCTestCase {
         XCTAssertEqual(options.count, 1)
         XCTAssertEqual(option.label, "导入字体")
         XCTAssertFalse(option.label.contains("BSFontTestA"), "标题不写死字体族名")
-        XCTAssertTrue(option.detail.contains("BSFontTestA"), "说明行保留文件里的真实族名")
+        XCTAssertFalse(option.detail.contains("BSFontTestA"),
+                       "说明行不得出现字体文件里的真实族名")
+        XCTAssertTrue(option.detail.contains("本机导入字体文件"))
     }
 
     // MARK: - 导入：核对 → 落盘 → 注册
@@ -361,6 +402,14 @@ final class ReaderFontLibraryTests: XCTestCase {
     }
 
     // MARK: - fixture
+
+    /// 本机 CoreText 真实可用的 PostScript 名（归一化后比较）。
+    /// 注意不能用 `UIFont(name:) != nil` 探测：缺字体时它也会返回占位字体。
+    private static func availableSystemPostScriptNames() -> Set<String> {
+        let raw = CTFontManagerCopyAvailablePostScriptNames() as NSArray
+        let names = raw.compactMap { $0 as? String }
+        return Set(names.map(ReaderFontCatalog.normalizedToken))
+    }
 
     private func makeTestTarget() -> ReaderFontLibrary.ImportTarget {
         ReaderFontLibrary.ImportTarget(optionId: testSlot, label: "测试字体",
