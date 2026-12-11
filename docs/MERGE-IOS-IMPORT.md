@@ -4,7 +4,7 @@
 - 合入分支：`fix/ios-import-shelf`（tip `a58e3a5` feat(ios): 服务器书库导入自动上传并创建阅读记录）
 - 合并前基点：`a7d1b55`（fix(pdf): 已读完的书重读从 progressBeforeFinish 落页）
 - 合并提交：`a84b943`（两父提交 `a7d1b55` + `a58e3a5`）
-- 修复提交：见本文件所在提交（`fix(test): 恢复 locator 容差 / PDF 越界矩形归零`）
+- 修复提交：`bde3c42`（fix(test): 恢复 locator 容差落页 / PDF 越界标注归零，附合并报告）
 - 未 push，仅本地提交。
 
 ## 1. 合并与冲突处理
