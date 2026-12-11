@@ -535,6 +535,47 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    /// 把一条阅读记录里的位置写回书架（进度 + 页码），卡片 / 详情页立即刷新。
+    ///
+    /// 典型漂移：服务器记录已到 66%，本机 `library.json` 还停在 2%——旧版本
+    /// 打开书时只按（尚未就绪的）章节级 locator 落到章首，没把服务器标量回写。
+    /// 打开书（`touchLastOpened = true`）与拉取记录（`false`）都走这里。
+    /// 空记录（progress <= 0 且没有页码）不是权威：调用方不要拿 0 覆盖本机进度。
+    /// 返回是否真的发生改动（无改动时不落盘、不触发首页同步）。
+    @discardableResult
+    func applyReadingRecord(
+        bookID: UUID,
+        progress: Double,
+        page: Int?,
+        touchLastOpened: Bool = false
+    ) -> Bool {
+        guard let idx = books.firstIndex(where: { $0.id == bookID }),
+              progress.isFinite else { return false }
+        let clamped = min(max(progress, 0), 1)
+        var changed = false
+        if abs(books[idx].progress - clamped) > 0.0001 {
+            books[idx].progress = clamped
+            changed = true
+        }
+        if let page, page > 0, books[idx].currentPage != page {
+            books[idx].currentPage = page
+            changed = true
+        }
+        if touchLastOpened {
+            // 打开书必须刷新「最近打开」，否则首页/书库排序停在旧时间。
+            books[idx].lastOpened = Date()
+            changed = true
+        }
+        guard changed else { return false }
+        save()
+        if books[idx].originResolved == .server {
+            // 与 markOpened 同一路径：先发布本机首页镜像，再按防抖写 home.json。
+            Task { [weak self] in await self?.publishLocalHomeIndexChange() }
+            scheduleHomeSync()
+        }
+        return true
+    }
+
     /// 设置里切换当前服务器后调用：清掉上一台的加载状态、重算首页、按需补封面。
     /// 书本身不删——每台服务器的书架都留在 library.json，离线切换也能显示。
     func activeServerChanged() {

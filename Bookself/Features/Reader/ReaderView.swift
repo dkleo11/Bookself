@@ -455,16 +455,23 @@ struct ReaderView: View {
         return 0
     }
 
+    /// 分页结果的逐页锚点表：用当前这次分页（`result.pages`）生成，绝不依赖
+    /// `paginated` 状态——首次恢复时 `paginated` 还没赋值，旧实现会回退成
+    /// 「每章一条、startOffset=0」的章节级锚点，locator 只能解到章起始页。
+    private static func pageAnchors(for pages: [BookPaginator.Page]) -> [ReaderLocator.PageAnchor] {
+        pages.map {
+            ReaderLocator.PageAnchor(
+                chapterKey: $0.chapterKey,
+                startOffset: $0.startOffset,
+                length: ($0.text as NSString).length
+            )
+        }
+    }
+
     /// 当前排版的页锚点表：只依赖「章节 key + 章内起点 + 页长」，与 UI 无关。
     private func pageAnchors() -> [ReaderLocator.PageAnchor] {
         if let paginated, !paginated.pages.isEmpty {
-            return paginated.pages.map {
-                ReaderLocator.PageAnchor(
-                    chapterKey: $0.chapterKey,
-                    startOffset: $0.startOffset,
-                    length: ($0.text as NSString).length
-                )
-            }
+            return Self.pageAnchors(for: paginated.pages)
         }
         guard let parsedBook else { return [] }
         return parsedBook.chapters.enumerated().map { index, chapter in
@@ -490,7 +497,10 @@ struct ReaderView: View {
     }
 
     /// 记录里的跨排版定位串 → 当前排版的页下标；解析不出/片段对不上返回 nil。
-    private func pageFromRecordLocator() -> Int? {
+    ///
+    /// `pages` 是**本次刚算出的分页结果**（首次恢复时 `paginated` 还没赋值，
+    /// 不能读状态）；不传时退回当前状态（书签 / 回跳等已分页场景）。
+    private func pageFromRecordLocator(pages pageList: [BookPaginator.Page]? = nil) -> Int? {
         guard let raw = recordLocator,
               case .chapter(let key, let offset, _, let quote) = ReaderLocator.parse(raw),
               let parsedBook,
@@ -499,7 +509,8 @@ struct ReaderView: View {
         guard let resolved = ReaderLocator.resolveOffset(
             chapterText: text, recordedOffset: offset, quote: quote
         ) else { return nil }
-        return ReaderLocator.pageIndex(chapterKey: key, offset: resolved, anchors: pageAnchors())
+        let anchors = pageList.map { Self.pageAnchors(for: $0) } ?? pageAnchors()
+        return ReaderLocator.pageIndex(chapterKey: key, offset: resolved, anchors: anchors)
     }
 
     /// 书签 → 当前排版的页下标。新书签按章节偏移解析，旧书签保留页码口径。
@@ -1252,6 +1263,10 @@ struct ReaderView: View {
 
             if let record {
                 applyRecord(record)
+                // 服务器记录（66%）与本机 library.json（2%）经常不一致：打开就
+                // 以记录为准回写书架，详情页 / 书库卡片立刻显示服务器进度，
+                // 不等分页完成（分页失败时也不会停在 2%）。
+                applyRecordProgressToLibrary(record)
             } else {
                 loadBookmarks()
                 if let legacy = LegacyRecordSeed.legacyPageIndex(bookID: book.id) {
@@ -1382,6 +1397,27 @@ struct ReaderView: View {
         lastAnnotationSignature = annotationSignature()
     }
 
+    /// 打开书时把记录里的阅读进度 / 页码应用回 `LibraryStore`。
+    ///
+    /// 服务器记录 progress=0.655 / page=154，本机 `library.json` 还停在
+    /// progress=0.0232（旧版本打开书只按章节级 locator 落到第 12 页，adoptRestoredPage
+    /// 又把 12/560=2% 写回书架）。打开书必须以服务器记录为准回写：
+    /// 详情页和书库卡片显示 66%，而不是等下一次同步或永远停在 2%。
+    ///
+    /// 只应用正进度：`progress <= 0` 的空记录不是权威（P1-2），不能把本机有效进度
+    /// 抹成 0；页码由 `record.page` 一并回写。
+    private func applyRecordProgressToLibrary(_ record: BookRecord) {
+        guard record.progress.isFinite else { return }
+        let progress = min(max(record.progress, 0), 1)
+        guard progress > 0 else { return }
+        library.applyReadingRecord(
+            bookID: book.id,
+            progress: progress,
+            page: record.page,
+            touchLastOpened: true
+        )
+    }
+
     /// 页内容解析完成后才落页号：解析期间 `pages` 只有占位，提前 clamp 会丢页号。
     /// 正文可用时一律等分页结果（分页成功或保守估算成功）再把记录里的位置落成页号；
     /// 还没算出可用页时保持「正在排版…」，绝不把「章」当成「页」显示。
@@ -1498,10 +1534,16 @@ struct ReaderView: View {
 
         var newIndex = 0
         if awaitingPageRestore {
-            // 新记录优先按「章节 + 章内字符偏移」落页：换字号 / 换设备后仍停在原句。
-            // 旧记录（page:）或片段校验失败时才按页号/进度回书里——越界不能夹到最后一页。
-            newIndex = pageFromRecordLocator() ?? ReaderPageLogic.restorePosition(
-                pageNumber: recordPageNumber, progress: recordProgress, pageCount: result.pages.count
+            // 恢复位置以 progress / page 为主：书库卡片显示 66%，打开就必须落在
+            // 66% 附近。locator 用**本次分页结果**逐页锚点解析（不再回退章节级锚点），
+            // 但只在 progress 缺失时兜底，或与 progress 换算页相差不超过
+            // max(2, 2% 总页数) 时采用；偏差大说明 locator 锚错（旧记录 / 字符比例
+            // 与页数比例口径不同），直接弃用（见 ReaderPageLogic.resolveRestoredPage）。
+            newIndex = ReaderPageLogic.resolveRestoredPage(
+                pageNumber: recordPageNumber,
+                progress: recordProgress,
+                pageCount: result.pages.count,
+                locatorPage: pageFromRecordLocator(pages: result.pages)
             )
         } else if let old = paginated, old.pages.indices.contains(pageIndex) {
             // 改字号 / 旋转重排：按旧页的「章节 key + 章内起点」落到新排版的页，

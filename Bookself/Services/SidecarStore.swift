@@ -500,6 +500,21 @@ enum RecordPullGate {
         guard let baseline else { return true }
         return server.differs(from: baseline)
     }
+
+    /// 文件指纹没变时，baseline（上次接受的服务器记录）仍是权威；但本机
+    /// `library.json` 的 `book.progress` 可能因为旧版本「打开书没回写服务器进度」
+    /// 而残留（实测服务器 66%、本机 2%）。返回要让书库采用的进度（与记录一致），
+    /// 一致或记录没有可信进度时返回 nil。
+    ///
+    /// progress <= 0 的空记录不是权威：不能把本机有效进度抹成 0。
+    static func driftedProgress(baseline: BookRecord?, local: Double) -> Double? {
+        guard let baseline, baseline.progress.isFinite else { return nil }
+        let server = min(max(baseline.progress, 0), 1)
+        guard server > 0 else { return nil }
+        let localProgress = local.isFinite ? min(max(local, 0), 1) : 0
+        guard abs(server - localProgress) > 0.0001 else { return nil }
+        return server
+    }
 }
 
 /// 阅读计划写入的纯决策层：SMB 不可单测，把「写前合并 / 回读确认」抽出来锁定。
