@@ -92,63 +92,115 @@ final class ReaderFontLibraryTests: XCTestCase {
         XCTAssertEqual(ReaderFontCatalog.normalize(id: nil), ReaderFontCatalog.systemId)
     }
 
+    // MARK: - 随包字体：存在、登记、可用
+
     func testSongtiAndYuantiRemainSelectableBuiltIns() throws {
         let songti = try XCTUnwrap(ReaderFontCatalog.option(id: ReaderFontCatalog.songtiId))
         let yuanti = try XCTUnwrap(ReaderFontCatalog.option(id: ReaderFontCatalog.yuantiId))
         XCTAssertEqual(songti.label, "宋体")
         XCTAssertEqual(yuanti.label, "圆体")
-        XCTAssertTrue(songti.regularNames.contains("STSongti-SC-Regular"))
-        XCTAssertTrue(yuanti.regularNames.contains("STYuanti-SC-Regular"))
-        XCTAssertFalse(songti.bundledInBuild, "宋体是系统字体，不需要随包字体文件")
-        XCTAssertFalse(yuanti.bundledInBuild, "圆体是系统字体，不需要随包字体文件")
+        XCTAssertTrue(songti.bundledInBuild, "宋体必须随包内置 OFL 字体，不能依赖系统 Songti SC")
+        XCTAssertTrue(yuanti.bundledInBuild, "圆体必须随包内置 OFL 字体，不能依赖系统 Yuanti SC")
+        XCTAssertEqual(songti.detail, "内置思源宋体 SC（OFL 1.1）")
+        XCTAssertEqual(yuanti.detail, "内置寒蝉圆体（OFL 1.1）")
+        XCTAssertEqual(songti.regularNames.first, "NotoSerifCJKsc-Regular")
+        XCTAssertEqual(yuanti.regularNames.first, "ChillRoundGothic_Regular")
+        // 系统字体只作额外 fallback 留在后面，不能排到随包字体之前。
+        XCTAssertTrue(songti.regularNames.dropFirst().contains("STSongti-SC-Regular"))
+        XCTAssertTrue(yuanti.regularNames.dropFirst().contains("STYuanti-SC-Regular"))
 
-        // 模拟器 runtime 的字体集可能被裁剪（iOS 26.3.1 上就没有 Songti / Yuanti）。
-        // 探测依据用 CoreText 的真实可用 PostScript 名：iOS 26 的 `UIFont(name:)`
-        // 在字体不存在时会返回占位字体，不能拿来判断「本机有没有这款字」。
-        let available = Self.availableSystemPostScriptNames()
-        let hasSongti = songti.regularNames.contains {
-            available.contains(ReaderFontCatalog.normalizedToken($0))
-        }
-        let hasYuanti = yuanti.regularNames.contains {
-            available.contains(ReaderFontCatalog.normalizedToken($0))
-        }
+        let bundle = Bundle(for: ReaderFontLibrary.self)
+        let registrations = BundledFontRegistry.registerAll(bundle: bundle)
+        for optionId in [ReaderFontCatalog.songtiId, ReaderFontCatalog.yuantiId] {
+            let registration = try XCTUnwrap(registrations.first { $0.asset.optionId == optionId })
+            XCTAssertTrue(registration.isRegistered,
+                          "随包字体必须登记成功：\(registration.failureReason ?? "")")
+            let asset = registration.asset
+            let font = try XCTUnwrap(
+                ReaderFontLibrary.registeredFont(postScriptName: asset.postScriptName,
+                                                 families: asset.familyNames, size: 20),
+                "注册后必须能按 PostScript 名取到真字形：\(asset.postScriptName)"
+            )
+            XCTAssertEqual(font.fontName, asset.postScriptName)
 
-        // 解析链：有字体时必须拿到真正的系统字形，而不是回退系统默认。
-        let songtiResolution = library.resolve(familyKey: ReaderFontCatalog.songtiId,
-                                               bold: false, size: 20)
-        if hasSongti {
-            XCTAssertFalse(songtiResolution.isFallback, "本机应有 Songti SC：\(songtiResolution)")
-            XCTAssertEqual(songtiResolution.source, .systemFamily)
-            XCTAssertEqual(songtiResolution.resolvedId, ReaderFontCatalog.songtiId)
-        } else {
-            // 环境限制：本机没有这款系统字体。此时只要求明确回退（带原因、不崩），
-            // 有字体时才断言正向结果，避免把环境差异当成产品回归。
-            XCTAssertTrue(songtiResolution.isFallback, "本机没有 Songti SC 时必须明确回退：\(songtiResolution)")
-            XCTAssertEqual(songtiResolution.source, .systemDefault)
-            XCTAssertEqual(songtiResolution.resolvedId, ReaderFontCatalog.songtiId)
-            XCTAssertEqual(songtiResolution.font.fontName, UIFont.systemFont(ofSize: 20).fontName)
-            let reason = try XCTUnwrap(songtiResolution.fallbackReason)
-            XCTAssertTrue(reason.contains("系统字体"), "回退原因要明确：\(reason)")
+            let plan = library.resolve(familyKey: optionId, bold: false, size: 20)
+            XCTAssertFalse(plan.isFallback, "渲染 plan 不能回退系统字体：\(plan)")
+            XCTAssertEqual(plan.resolvedId, optionId)
+            XCTAssertEqual(plan.font.fontName, asset.postScriptName,
+                           "必须用随包字体文件渲染，而不是系统字体顶替")
+            XCTAssertNotEqual(plan.font.fontName, UIFont.systemFont(ofSize: 20).fontName)
         }
+    }
 
-        let yuantiResolution = library.resolve(familyKey: ReaderFontCatalog.yuantiId,
-                                               bold: false, size: 20)
-        if hasYuanti {
-            XCTAssertFalse(yuantiResolution.isFallback, "本机应有 Yuanti SC：\(yuantiResolution)")
-            XCTAssertEqual(yuantiResolution.source, .systemFamily)
-            XCTAssertEqual(yuantiResolution.resolvedId, ReaderFontCatalog.yuantiId)
-        } else {
-            XCTAssertTrue(yuantiResolution.isFallback, "本机没有 Yuanti SC 时必须明确回退：\(yuantiResolution)")
-            XCTAssertEqual(yuantiResolution.source, .systemDefault)
-            XCTAssertEqual(yuantiResolution.resolvedId, ReaderFontCatalog.yuantiId)
-            XCTAssertEqual(yuantiResolution.font.fontName, UIFont.systemFont(ofSize: 20).fontName)
-            let reason = try XCTUnwrap(yuantiResolution.fallbackReason)
-            XCTAssertTrue(reason.contains("系统字体"), "回退原因要明确：\(reason)")
-        }
+    func testBundledFontAssetsAndLicensesAreInTheBuild() throws {
+        let bundle = Bundle(for: ReaderFontLibrary.self)
+        let required = [
+            ReaderFontCatalog.songtiId: "NotoSerifCJKsc-Regular",
+            ReaderFontCatalog.yuantiId: "ChillRoundGothic_Regular",
+        ]
+        for (optionId, expectedPostScript) in required {
+            let asset = try XCTUnwrap(BundledFontRegistry.asset(forOptionId: optionId))
+            XCTAssertEqual(asset.postScriptName, expectedPostScript,
+                           "目录里的 PostScript 名必须与实测 name 表一致")
 
-        if !hasSongti || !hasYuanti {
-            throw XCTSkip("本机 runtime 无 Songti SC / Yuanti SC，属环境限制（已验证 resolve 明确回退）")
+            let fontURL = try XCTUnwrap(
+                BundledFontRegistry.resourceURL(forFileNamed: asset.fileName, in: bundle),
+                "App 包里缺少随包字体 \(asset.fileName)"
+            )
+            let info = try FontNameTable.read(try Data(contentsOf: fontURL))
+            XCTAssertEqual(info.postScriptName, asset.postScriptName)
+            XCTAssertTrue(asset.familyNames.contains(info.familyName),
+                          "name 表族名 \(info.familyName) 不在登记清单 \(asset.familyNames) 里")
+            XCTAssertTrue(info.embeddable, "OFL 字体 fsType 必须允许嵌入：\(info.fsType)")
+            XCTAssertTrue(info.licenseText.contains("SIL Open Font License"),
+                          "字体文件 name 表应声明 OFL：\(info.licenseText)")
+
+            let licenseURL = try XCTUnwrap(
+                BundledFontRegistry.licenseURL(for: asset, bundle: bundle),
+                "App 包里缺少许可证文本 \(asset.licenseFileName)"
+            )
+            let licenseText = try String(contentsOf: licenseURL, encoding: .utf8)
+            XCTAssertTrue(licenseText.localizedCaseInsensitiveContains("SIL Open Font License"),
+                          "\(asset.licenseFileName) 必须是 OFL 1.1 原文")
         }
+    }
+
+    func testBundledFontsRegisterAndRenderPlanIsNotFallback() throws {
+        let bundle = Bundle(for: ReaderFontLibrary.self)
+        let results = BundledFontRegistry.registerAll(bundle: bundle)
+        XCTAssertEqual(results.count, BundledFontRegistry.assets.count)
+        XCTAssertTrue(results.allSatisfy { $0.isRegistered },
+                      "所有随包字体都必须登记成功：\(results.map { "\($0.asset.fileName): \($0.failureReason ?? "ok")" })")
+
+        for optionId in [ReaderFontCatalog.songtiId, ReaderFontCatalog.yuantiId] {
+            let asset = try XCTUnwrap(BundledFontRegistry.asset(forOptionId: optionId))
+            let registration = try XCTUnwrap(results.first { $0.asset.optionId == optionId })
+            XCTAssertNotNil(registration.url, "登记应定位到包内文件 URL")
+
+            // 注册后 PostScript 名可解析：CoreText 与 UIFont 都必须是真名字。
+            let ctFont = CTFontCreateWithName(asset.postScriptName as CFString, 20, nil)
+            XCTAssertEqual(CTFontCopyPostScriptName(ctFont) as String, asset.postScriptName)
+            let uiFont = try XCTUnwrap(UIFont(name: asset.postScriptName, size: 20))
+            XCTAssertEqual(uiFont.fontName, asset.postScriptName)
+
+            // 渲染 plan 非 fallback，且字形来自随包字体文件。
+            let plan = ReaderFontLibrary.shared.resolve(familyKey: optionId, bold: false, size: 20)
+            XCTAssertFalse(plan.isFallback, "\(optionId) 渲染 plan 回退了：\(plan)")
+            XCTAssertEqual(plan.resolvedId, optionId)
+            XCTAssertEqual(plan.font.fontName, asset.postScriptName)
+        }
+    }
+
+    func testMissingBundledFontAssetFallsBackWithReason() throws {
+        // 资源没打进构建时不能崩，也不能假装可用：必须返回明确原因。
+        let asset = try XCTUnwrap(BundledFontRegistry.asset(forOptionId: ReaderFontCatalog.songtiId))
+        let testBundle = Bundle(for: ReaderFontLibraryTests.self)
+        let result = BundledFontRegistry.register(asset, bundle: testBundle)
+        XCTAssertFalse(result.isRegistered)
+        XCTAssertNil(result.url)
+        let reason = try XCTUnwrap(result.failureReason)
+        XCTAssertTrue(reason.contains("缺少"), "原因要说明资源缺失：\(reason)")
+        XCTAssertTrue(reason.contains(asset.fileName), "原因要指出具体文件：\(reason)")
     }
 
     // MARK: - 老用户存值迁移
@@ -402,14 +454,6 @@ final class ReaderFontLibraryTests: XCTestCase {
     }
 
     // MARK: - fixture
-
-    /// 本机 CoreText 真实可用的 PostScript 名（归一化后比较）。
-    /// 注意不能用 `UIFont(name:) != nil` 探测：缺字体时它也会返回占位字体。
-    private static func availableSystemPostScriptNames() -> Set<String> {
-        let raw = CTFontManagerCopyAvailablePostScriptNames() as NSArray
-        let names = raw.compactMap { $0 as? String }
-        return Set(names.map(ReaderFontCatalog.normalizedToken))
-    }
 
     private func makeTestTarget() -> ReaderFontLibrary.ImportTarget {
         ReaderFontLibrary.ImportTarget(optionId: testSlot, label: "测试字体",
