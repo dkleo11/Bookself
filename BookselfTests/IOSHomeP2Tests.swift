@@ -93,7 +93,46 @@ final class IOSHomeP2Tests: XCTestCase {
         XCTAssertFalse(state.consumeWakeRequest())
 
         XCTAssertEqual(state.requestStart(immediate: true, canRun: true), .reuse)
-        XCTAssertTrue(state.consumeWakeRequest(), "换服务器后要立刻补一次，不能干等 180s")
+        XCTAssertTrue(state.consumeWakeRequest(), "换服务器后要立刻补一次，不能干等一个被动间隔")
+    }
+
+    // MARK: - 被动拉取提速（30s）+ 保存后唤醒节流
+
+    /// 被动拉取间隔从 180s 收到 30s：拉取本身按 mtime+字节数做增量，一轮只有一次 list。
+    func testPassivePullIntervalIsThirtySeconds() {
+        XCTAssertEqual(ReaderSyncCoordinator.passivePullInterval, 30)
+    }
+
+    /// 连续翻页保存会连续触发 wake：同一 15s 窗口内只放行第一次，其余丢弃。
+    func testPassiveWakeThrottleCollapsesBurstsWithinWindow() {
+        var throttle = PassiveWakeThrottle(interval: 15)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+
+        var granted = 0
+        for offset in stride(from: 0.0, through: 14.0, by: 1.0) {
+            if throttle.shouldRequest(now: start.addingTimeInterval(offset)) { granted += 1 }
+        }
+        XCTAssertEqual(granted, 1, "15s 窗口内多次触发只能换一次唤醒")
+        XCTAssertEqual(throttle.lastRequestedAt, start, "窗口起点由放行的第一次决定")
+    }
+
+    /// 窗口过去后必须再次放行（不能永久静默）；边界正好等于 interval 也放行。
+    func testPassiveWakeThrottleReleasesAfterWindow() {
+        var throttle = PassiveWakeThrottle(interval: 15)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertTrue(throttle.shouldRequest(now: start))
+        XCTAssertFalse(throttle.shouldRequest(now: start.addingTimeInterval(14.999)))
+        XCTAssertTrue(throttle.shouldRequest(now: start.addingTimeInterval(15)))
+        XCTAssertEqual(
+            throttle.lastRequestedAt,
+            start.addingTimeInterval(15),
+            "窗口要从新的放行时刻重新起算"
+        )
+    }
+
+    /// 生产用的默认窗口就是 15s：改默认值时测试要跟着一起变红。
+    func testPassiveWakeThrottleDefaultsToFifteenSeconds() {
+        XCTAssertEqual(PassiveWakeThrottle().interval, 15)
     }
 
     // MARK: - P2-4 全量同步文案

@@ -172,7 +172,7 @@ private enum SyncTrigger {
 /// 1. 旧实现用 `passiveLoop == nil` 防重入，但循环因 `attachedLibrary == nil` /
 ///    取消自然退出时没有把它置回 nil —— 之后 `attach` / 回前台 / 换服务器都
 ///    被当成「已经在跑」，被动同步永久停摆。
-/// 2. `configurationChanged` 在已有循环时只会在下一轮（180s 后）生效，
+/// 2. `configurationChanged` 在已有循环时只会在下一轮（一个被动间隔后）生效，
 ///    换服务器后的 immediate 语义丢失。
 struct PassiveLoopState: Equatable {
     enum StartDecision: Equatable {
@@ -227,6 +227,29 @@ struct PassiveLoopState: Equatable {
     }
 }
 
+/// 「本机保存后立刻补一次被动拉取」的节流（纯逻辑，单测直接跑）。
+///
+/// 连续翻页时每翻一页都会保存一次，若每次都唤醒被动循环 = 每页都去 list
+/// 一遍服务器记录目录。窗口内只放行**第一次**触发，后面的直接丢弃；
+/// 窗口从放行时刻起算，因此活跃阅读时最多每 `interval` 秒补一轮增量拉取。
+struct PassiveWakeThrottle: Equatable {
+    let interval: TimeInterval
+    private(set) var lastRequestedAt: Date?
+
+    init(interval: TimeInterval = 15) {
+        self.interval = interval
+    }
+
+    /// 这次触发能不能唤醒循环。返回 true 时已记下本轮窗口起点。
+    mutating func shouldRequest(now: Date) -> Bool {
+        if let last = lastRequestedAt, now.timeIntervalSince(last) < interval {
+            return false
+        }
+        lastRequestedAt = now
+        return true
+    }
+}
+
 @MainActor
 final class ReaderSyncCoordinator: ObservableObject {
     static let shared = ReaderSyncCoordinator()
@@ -251,8 +274,10 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     private static let lastFullSyncAtKey = "bookself.sync.lastFullSyncAt"
     private static let lastFullSyncSummaryKey = "bookself.sync.lastFullSyncSummary"
-    /// 前台被动拉取间隔：用户口径「每 ~3 分钟」。
-    private let passivePullInterval: TimeInterval = 180
+    /// 前台被动拉取间隔：30 秒一轮（拉取本身是增量的：一次 list 只读变化的书）。
+    /// 本机保存推送成功后还会立刻补一轮，见 `requestPassiveWake`。
+    /// 非 private：测试直接断言这个常量，防止以后被悄悄改回分钟级。
+    static let passivePullInterval: TimeInterval = 30
     /// 被动拉取一次最多读多少本记录：274 本全量读会让后台 SMB 一直忙，
     /// 只按 home.json 里「另一台设备刚更新过」的书做增量拉取，剩下的下一轮补。
     private let passivePullLimit = 10
@@ -261,6 +286,8 @@ final class ReaderSyncCoordinator: ObservableObject {
     private var passiveLoop: Task<Void, Never>?
     /// 被动循环生命周期（防重入 / 自然退出后重启 / immediate 唤醒）。见 `PassiveLoopState`。
     private var passiveState = PassiveLoopState()
+    /// 阅读器保存推送成功 → 立刻补一轮被动拉取；连续翻页由 15s 窗口压成一轮。
+    private var passiveWakeThrottle = PassiveWakeThrottle(interval: 15)
     private var passiveRunning = false
     private var foregroundActive = true
 
@@ -661,6 +688,12 @@ final class ReaderSyncCoordinator: ObservableObject {
                 sync: { await self.syncer(for: target).sync(bookKey: key, local: $0) }
             )
             self.handle(outcome, bookID: bookID, key: key, trigger: .reader, target: target)
+            // 推送完成：本机刚写进服务器的进度，另一台设备按 30s 被动间隔就能看到；
+            // 本机也顺带立刻拉一轮，看到对方在上一次间隔里写进来的更新。
+            // 只对真正同步成功的保存补拉（离线 / 冲突时拉也拉不到，别白敲服务器）。
+            if case .synchronized = outcome {
+                self.requestPassiveWake()
+            }
             return outcome
         }
     }
@@ -983,6 +1016,19 @@ final class ReaderSyncCoordinator: ObservableObject {
         }
     }
 
+    /// 本机阅读记录推送成功后调用：让正在等待的被动循环立刻补一轮增量拉取。
+    ///
+    /// 复用 `PassiveLoopState` 已有的 wake 机制：循环正在 sleep 时置 `wakeRequested`，
+    /// `passiveWait` 的分段检查点在 0.5s 内消费并立刻跑一轮；循环没在跑（刚回前台 /
+    /// 刚 attach）时按 immediate 新建。连续翻页每页都会保存，靠 `passiveWakeThrottle`
+    /// 的 15s 窗口压成「最多每 15s 一轮」，不会每页都 list 服务器目录。
+    /// 仅前台 + 已挂书库时才有意义：后台循环已停，回前台本来就会 immediate 补一次。
+    private func requestPassiveWake() {
+        guard foregroundActive, attachedLibrary != nil else { return }
+        guard passiveWakeThrottle.shouldRequest(now: Date()) else { return }
+        startPassiveLoop(immediate: true)
+    }
+
     private func startPassiveLoop(immediate: Bool) {
         let canRun = foregroundActive
             && attachedLibrary != nil
@@ -1014,13 +1060,13 @@ final class ReaderSyncCoordinator: ObservableObject {
                 guard !Task.isCancelled else { break }
                 // 循环里书库被卸下（attach 还没来）：退出，让下一次 attach 重启。
                 guard self.attachedLibrary != nil else { break }
-                guard await self.passiveWait(self.passivePullInterval) else { break }
+                guard await self.passiveWait(Self.passivePullInterval) else { break }
             }
         }
     }
 
     /// 分段等待：每 0.5s 检查取消与「立刻补一次」请求（换服务器 / 回前台要 immediate
-    /// 语义，不能干等满 180s）。返回 false = 已取消 / 循环应退出。
+    /// 语义，不能干等满一个间隔）。返回 false = 已取消 / 循环应退出。
     private func passiveWait(_ seconds: TimeInterval) async -> Bool {
         var remaining = seconds
         while remaining > 0 {
@@ -1044,7 +1090,8 @@ final class ReaderSyncCoordinator: ObservableObject {
         passiveLoop = nil
     }
 
-    /// 前台每 ~3 分钟一次：先推本机待重试，再拉阅读计划 / home.json / 记录。
+    /// 前台每 30s 一次（阅读器保存推送成功后还会立刻补一轮）：先推本机待重试，
+    /// 再拉阅读计划 / home.json / 记录。
     /// 自动路径绝不弹冲突面板：失败落 pending，卡片状态图标提示（下一轮再试）。
     private func runPassivePull(library: LibraryStore) async {
         guard !passiveRunning, !isFullSyncRunning else { return }
