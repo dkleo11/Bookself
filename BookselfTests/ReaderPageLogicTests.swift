@@ -467,6 +467,67 @@ final class ReaderPageLogicTests: XCTestCase {
         XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 195, trackMinX: 90, trackWidth: -.infinity), 0)
     }
 
+    /// 预览 target 与提交 target 必须同源：拖动时把 target 固化下来后，
+    /// 抬手帧 1–2pt 的位移不能再让提交页跳走。
+    ///
+    /// 210pt 轨道 / 637 页：每 pt ≈ 3.03 页（637 ÷ 210）。1.5pt 的抬手位移
+    /// 就是 4.55 页，足以把预览第 299 页（0 基 298）推到第 304 页（0 基 303）——
+    /// 正是用户实测的 299 → 304。提交函数只认固化 target。
+    func testScrubCommitTargetKeepsFrozenPreviewAcrossEndJitter() {
+        let pageCount = 637
+        let trackWidth: CGFloat = 210
+        let pagesPerPoint = Double(pageCount) / Double(trackWidth)
+        XCTAssertEqual(pagesPerPoint, 3.033, accuracy: 0.001)
+
+        let previewFraction = 298.6 / Double(pageCount)
+        let frozenTarget = ReaderPageLogic.scrubTargetIndex(fraction: previewFraction, pageCount: pageCount)
+        XCTAssertEqual(frozenTarget, 298, "0 基 298 = 第 299 页")
+        XCTAssertEqual(
+            ReaderPageLogic.scrubPreviewLabel(pageNumber: frozenTarget + 1, pageCount: pageCount, chapterHint: nil),
+            "299 / 637",
+            "页脚显示的预览页码"
+        )
+
+        let endFraction = previewFraction + 1.5 / Double(trackWidth)
+        XCTAssertEqual(
+            ReaderPageLogic.scrubTargetIndex(fraction: endFraction, pageCount: pageCount),
+            303,
+            "抬手坐标本身会落到第 304 页（0 基 303），这就是旧实现的跳页来源"
+        )
+        XCTAssertEqual(
+            ReaderPageLogic.scrubCommitTarget(previewTarget: frozenTarget, endFraction: endFraction, pageCount: pageCount),
+            frozenTarget,
+            "预览已固化：抬手抖动 fraction 不得改写提交页"
+        )
+    }
+
+    /// 0.5% 轨道宽（210pt ≈ 1.05pt）以内的抬手位移判定为抖动，明确不重算。
+    func testScrubEndJitterToleranceCoversAboutOnePointOnPhoneTrack() {
+        let tolerance = ReaderPageLogic.scrubEndJitterTolerance
+        XCTAssertEqual(Double(210) * tolerance, 1.05, accuracy: 0.0001)
+
+        XCTAssertTrue(ReaderPageLogic.scrubEndDeltaIsJitter(
+            previewFraction: 0.47,
+            endFraction: 0.47 + 0.5 / 210
+        ), "0.5pt 位移在容忍范围内")
+        XCTAssertFalse(ReaderPageLogic.scrubEndDeltaIsJitter(
+            previewFraction: 0.47,
+            endFraction: 0.47 + 1.5 / 210
+        ), "1.5pt 已超出 0.5%；即使如此提交页仍取预览 target")
+        XCTAssertFalse(ReaderPageLogic.scrubEndDeltaIsJitter(previewFraction: nil, endFraction: 0.5))
+        XCTAssertFalse(ReaderPageLogic.scrubEndDeltaIsJitter(previewFraction: .nan, endFraction: 0.5))
+    }
+
+    /// 没有预览（VoiceOver adjustable）时仍按 fraction 换算；
+    /// 有预览时 target 按当前页数夹紧，非法 fraction 不产生提交值。
+    func testScrubCommitTargetFallsBackToFractionWithoutPreview() {
+        XCTAssertEqual(ReaderPageLogic.scrubCommitTarget(previewTarget: nil, endFraction: 0.5, pageCount: 200), 99)
+        XCTAssertEqual(ReaderPageLogic.scrubCommitTarget(previewTarget: nil, endFraction: 1.8, pageCount: 200), 199)
+        XCTAssertNil(ReaderPageLogic.scrubCommitTarget(previewTarget: nil, endFraction: nil, pageCount: 200))
+        XCTAssertNil(ReaderPageLogic.scrubCommitTarget(previewTarget: nil, endFraction: .nan, pageCount: 200))
+        XCTAssertEqual(ReaderPageLogic.scrubCommitTarget(previewTarget: 999, endFraction: 0.5, pageCount: 200), 199)
+    }
+
     // MARK: - 双页页脚页码（iPad 横屏）
 
     /// 正常跨页：取左页 147，两页可见时显示范围 147–148 / 340。

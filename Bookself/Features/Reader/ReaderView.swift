@@ -233,6 +233,10 @@ struct ReaderView: View {
     @State private var turnEvents: [ReaderPageLogic.TurnEvent] = []
     /// 进度条拖动预览位置（0...1）；nil = 未在拖动。
     @State private var scrubFraction: Double?
+    /// 拖动预览目标页（0 基）：`handleScrubChanged` 与 `scrubFraction` 同时固化。
+    /// 页脚页码 / 章节提示 / 松手提交都读它，保证「看到哪页就提交哪页」，
+    /// 不再让 onEnded 的手指坐标在最后一帧后多跨几页。
+    @State private var scrubPreviewTarget: Int?
     /// 进度拖动开始前的页号：提交后「回到拖动前位置」用它设跳回锚点。
     @State private var scrubPrePage: Int?
     /// 本次拖动已被判定为竖滑而取消，结束后不再提交。
@@ -2423,8 +2427,8 @@ struct ReaderView: View {
     private func footerPageLabelText(spread: Bool) -> String {
         guard spread else { return pageLabelText }
         let anchor: Int
-        if let fraction = scrubFraction {
-            anchor = ReaderPageLogic.scrubTargetIndex(fraction: fraction, pageCount: pages.count)
+        if let target = scrubPreviewTarget {
+            anchor = target
         } else {
             anchor = pageIndex
         }
@@ -2432,9 +2436,10 @@ struct ReaderView: View {
     }
 
     /// 拖动预览时页脚先显示目标页号；松手才真正翻页。
+    /// 目标页在 `handleScrubChanged` 已固化为 `scrubPreviewTarget`，这里只读不算，
+    /// 页脚显示的页码与松手提交的页码因此严格同源。
     private var pageLabelText: String {
-        if let fraction = scrubFraction {
-            let target = ReaderPageLogic.scrubTargetIndex(fraction: fraction, pageCount: pages.count)
+        if let target = scrubPreviewTarget {
             // 保留已有页码；EPUB 有章节元数据时在页码前实时显示「第 N 章」（附真实标题）。
             return ReaderPageLogic.scrubPreviewLabel(
                 pageNumber: target + 1,
@@ -2460,8 +2465,7 @@ struct ReaderView: View {
 
     /// 双页拖动时在进度条上方浮出章节提示（页脚页码已显示预览跨页，不再重复页码）。
     private var spreadScrubHint: String? {
-        guard let fraction = scrubFraction else { return nil }
-        let target = ReaderPageLogic.scrubTargetIndex(fraction: fraction, pageCount: pages.count)
+        guard let target = scrubPreviewTarget else { return nil }
         return scrubChapterHint(forPage: target)
     }
 
@@ -2576,9 +2580,11 @@ struct ReaderView: View {
     private func handleScrubChanged(_ value: DragGesture.Value, trackRect: CGRect) {
         // 旋转 / 首布局瞬间轨道可能变成 0 宽：此时没有可映射的落点，
         // 直接忽略本次拖动，不进入预览；若拖动中途宽度归零，同时清掉
-        // 预览状态，避免松手时拿旧比例或 0 兜底去提交（会误跳首页）。
+        // 预览状态（比例 + 固化目标页），避免松手时拿旧比例或 0 兜底去
+        // 提交（会误跳首页）。
         guard trackRect.width.isFinite, trackRect.width > 0 else {
             scrubFraction = nil
+            scrubPreviewTarget = nil
             scrubPrePage = nil
             return
         }
@@ -2596,33 +2602,63 @@ struct ReaderView: View {
         } else if ReaderPageLogic.shouldCancelScrub(dx: dx, dy: dy) {
             scrubCanceled = true
             scrubFraction = nil
+            scrubPreviewTarget = nil
             return
         }
         // 落点是页脚坐标：减去轨道左边缘再除以轨道宽，轨道最左 = 0、最右 = 1。
-        scrubFraction = ReaderPageLogic.scrubFraction(
+        let fraction = ReaderPageLogic.scrubFraction(
             locationX: value.location.x,
             trackMinX: trackRect.minX,
             trackWidth: trackRect.width
         )
+        // 同一帧只算一次目标页，比例与目标页一起固化：页脚预览与松手提交
+        // 都读 scrubPreviewTarget，二者不会再各自重算而分叉。
+        scrubFraction = fraction
+        scrubPreviewTarget = ReaderPageLogic.scrubTargetIndex(
+            fraction: fraction,
+            pageCount: pages.count
+        )
     }
 
     private func handleScrubEnded(_ value: DragGesture.Value, trackRect: CGRect) {
-        let fraction = scrubFraction
+        let preview = scrubPreviewTarget
+        let previewFraction = scrubFraction
         let pre = scrubPrePage
         let canceled = scrubCanceled
         scrubFraction = nil
+        scrubPreviewTarget = nil
         scrubPrePage = nil
         scrubCanceled = false
         // 0 宽轨道没有有效映射：只清理状态，绝不把纯函数的 0 兜底当成
         // 0% 提交（否则松手会误跳首页）。取消（竖滑）或从未进入预览也不跳。
         guard trackRect.width.isFinite, trackRect.width > 0 else { return }
-        guard !canceled, let fraction, let pre else { return }
-        commitScrub(fraction: fraction, prePage: pre)
+        guard !canceled, let preview, let pre else { return }
+        // 抬手落点只作为「预览未建立时」的兜底候选；预览 target 一旦存在，
+        // `scrubCommitTarget` 就原样提交它。最后一帧到 onEnded 之间 1–2pt 的
+        // 位移（210pt 轨道 ≈ 3–6 页）不再改变提交页。
+        let measuredEnd = ReaderPageLogic.scrubFraction(
+            locationX: value.location.x,
+            trackMinX: trackRect.minX,
+            trackWidth: trackRect.width
+        )
+        // 微位移容忍：0.5% 轨道宽（约 1pt）以内的抬手位移连测量值都丢弃，
+        // 明确「不重新算」；更大的位移也只留在兜底路径，预览页始终优先。
+        let endFraction = ReaderPageLogic.scrubEndDeltaIsJitter(
+            previewFraction: previewFraction,
+            endFraction: measuredEnd
+        ) ? nil : measuredEnd
+        guard let target = ReaderPageLogic.scrubCommitTarget(
+            previewTarget: preview,
+            endFraction: endFraction,
+            pageCount: pages.count
+        ) else { return }
+        commitScrub(target: target, prePage: pre)
     }
 
     /// 松手提交一次：只在这里改页号；提交后把「拖动前位置」压进回跳栈（最近来路优先）。
-    private func commitScrub(fraction: Double, prePage: Int) {
-        let target = ReaderPageLogic.scrubTargetIndex(fraction: fraction, pageCount: pages.count)
+    /// 提交页由调用方给定（拖动路径传固化的预览 target，VoiceOver 传按 fraction
+    /// 换算的目标页），避免两套落点口径。
+    private func commitScrub(target: Int, prePage: Int) {
         guard target != pageIndex else { return }
         jumpBackHistory.push(
             pageIndex: prePage,
@@ -2645,7 +2681,12 @@ struct ReaderView: View {
         let delta = direction == .increment ? 1 : (direction == .decrement ? -1 : 0)
         guard delta != 0 else { return }
         let fraction = Double(pageIndex + 1 + delta) / Double(max(pages.count, 1))
-        commitScrub(fraction: fraction, prePage: pageIndex)
+        guard let target = ReaderPageLogic.scrubCommitTarget(
+            previewTarget: nil,
+            endFraction: fraction,
+            pageCount: pages.count
+        ) else { return }
+        commitScrub(target: target, prePage: pageIndex)
     }
 
     // MARK: Swipe
