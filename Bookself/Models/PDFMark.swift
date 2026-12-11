@@ -322,9 +322,14 @@ enum PDFReadingModeStore {
     }
 }
 
-/// 标注工具：阅读（文本选择/滚动）、手划、橡皮（点按删除）。
+/// 标注工具。四个语义彼此独立：
+/// - `read`：浏览（滚动 / 双击缩放）；
+/// - `text`：文字划线（允许 PDF 文本选择，选中后点「高亮」落标注）；
+/// - `ink`：自由划线（任意手写，扫描件也能画；接管页面手势）；
+/// - `erase`：橡皮（点按划线删除，先二次确认）。
 enum PDFReaderTool: String, CaseIterable, Identifiable, Hashable {
     case read
+    case text
     case ink
     case erase
 
@@ -333,7 +338,8 @@ enum PDFReaderTool: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .read: return "阅读"
-        case .ink: return "手划"
+        case .text: return "文字划线"
+        case .ink: return "自由划线"
         case .erase: return "橡皮"
         }
     }
@@ -341,8 +347,19 @@ enum PDFReaderTool: String, CaseIterable, Identifiable, Hashable {
     var icon: String {
         switch self {
         case .read: return "hand.tap"
+        case .text: return "highlighter"
         case .ink: return "pencil.tip"
         case .erase: return "eraser"
+        }
+    }
+
+    /// 顶栏无障碍提示：把「文字划线」与「自由划线」的差别讲清楚。
+    var accessibilityHint: String {
+        switch self {
+        case .read: return "正常浏览，滚动和缩放页面"
+        case .text: return "选中文字后点高亮；再点一次退出"
+        case .ink: return "在页面上任意手写；再点一次退出"
+        case .erase: return "点按划线删除，删除前会确认；再点一次退出"
         }
     }
 }
