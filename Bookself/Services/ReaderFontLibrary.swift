@@ -164,7 +164,7 @@ final class ReaderFontLibrary {
     }
 
     /// 本机用户导入的字体（不含内置 / 系统字体族），供设置页与阅读主题菜单展示。
-    /// 「仓耳今楷04」这类有固定槽位的导入字体仍走静态目录，不在这里重复一遍。
+    /// 一律用通用「导入字体」命名；同时导入多款时带序号，不写死任何商业字体名。
     func importedFontOptions() -> [ReaderFontOption] {
         lock.lock()
         defer { lock.unlock() }
@@ -172,16 +172,24 @@ final class ReaderFontLibrary {
 
         let catalogImportIds = Set(ReaderFontCatalog.options.filter { $0.supportsImport }.map { $0.id })
         let groups = Dictionary(grouping: installed, by: { $0.optionId })
-        var result: [ReaderFontOption] = []
+        var entries: [(id: String, displayName: String, faceCount: Int)] = []
         for (optionId, faces) in groups {
             guard !catalogImportIds.contains(optionId), let first = faces.first else { continue }
             let family = first.info.familyName.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = family.isEmpty ? first.info.displayName : family
-            result.append(
-                ReaderFontCatalog.importedOption(id: optionId, displayName: name, faceCount: faces.count)
+            entries.append((optionId, name, faces.count))
+        }
+        entries.sort { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+        let total = entries.count
+        return entries.enumerated().map { index, entry in
+            ReaderFontCatalog.importedOption(
+                id: entry.id,
+                displayName: entry.displayName,
+                faceCount: entry.faceCount,
+                index: index,
+                total: total
             )
         }
-        return result.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
     }
 
     /// 目录选项或本机导入字体选项。导入字体不在静态目录里，必须一起查。
@@ -202,10 +210,58 @@ final class ReaderFontLibrary {
             || installedFonts().contains { $0.optionId == id }
     }
 
+    /// 历史存值的迁移入口：把 UserDefaults 里可能已下线的字体 id 归一到当前可用选项。
+    ///
+    /// - 目录 / 本机导入的 id 原样保留（导入文件被删时也保留，界面会明确提示回退）；
+    /// - 旧固定导入槽位（例如仓耳今楷04）已下线：优先接上本机仍安装的同一款导入
+    ///   字体（按字体文件真实名字匹配，不写死展示名），找不到文件就回退系统默认；
+    /// - 其他未知值回退系统默认。
+    ///
+    /// 只改字体选择本身，不动字号 / 行距等其它阅读偏好。
+    func normalizeSelection(_ raw: String?) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return ReaderFontCatalog.defaultId }
+        if let option = ReaderFontCatalog.option(id: trimmed) {
+            if option.supportsImport && !isInstalled(optionId: option.id) {
+                return ReaderFontCatalog.defaultId
+            }
+            return option.id
+        }
+        if ReaderFontCatalog.isImportedFontId(trimmed) {
+            return trimmed
+        }
+        if let tokens = ReaderFontCatalog.retiredTokens(for: trimmed) {
+            if let face = installedFont(matchingTokens: tokens) {
+                return face.optionId
+            }
+            return ReaderFontCatalog.defaultId
+        }
+        if let alias = ReaderFontCatalog.aliasTarget(id: trimmed),
+           ReaderFontCatalog.option(id: alias) != nil {
+            return alias
+        }
+        return ReaderFontCatalog.defaultId
+    }
+
+    /// 本机已安装字体里名字命中 tokens 的那一款（旧槽位迁移 / 解析共用）。
+    private func installedFont(matchingTokens tokens: [String]) -> InstalledFont? {
+        lock.lock()
+        defer { lock.unlock() }
+        refreshIfDirectoryChangedLocked()
+        let words = tokens.map(ReaderFontCatalog.normalizedToken).filter { !$0.isEmpty }
+        guard !words.isEmpty else { return nil }
+        return installed.first { face in
+            let names = [face.info.familyName, face.info.fullName] + face.info.familyAliases
+            return names.map(ReaderFontCatalog.normalizedToken).contains { name in
+                words.contains { name.contains($0) }
+            }
+        }
+    }
+
     // MARK: - 导入 / 删除
 
     /// 导入任意用户有权使用的字体文件（任何 CoreText 可注册的格式）。
-    /// 与「仓耳今楷04」专用槽位不同，这里不绑定任何固定字体名：
+    /// 通用导入：不绑定任何固定字体名，
     /// 字体名、族名、字重全部从文件自身的 name 表读取，id 由真实 family name 生成。
     func importFont(from url: URL) throws -> InstalledFont {
         let scoped = url.startAccessingSecurityScopedResource()
@@ -230,7 +286,7 @@ final class ReaderFontLibrary {
         }
         guard !info.postScriptName.isEmpty else { throw ImportError.missingPostScriptName }
 
-        // 如果导入的正好是目录里已有固定槽位的字体（例如仓耳今楷04），
+        // 历史上目录里可能有固定导入槽位：命中槽位的文件归到槽位，
         // 归到那个槽位，阅读主题菜单里不会出现两份同名条目；其他字体走通用槽位。
         let names = [info.familyName, info.fullName] + info.familyAliases
         let catalogTargets = ReaderFontCatalog.options.compactMap {
@@ -285,7 +341,7 @@ final class ReaderFontLibrary {
         }
 
         // 只认族名 / 完整名（与 Android 一致）：PostScript 名可以单独被改，
-        // 拿它当唯一依据就能把别的字体改名冒充成仓耳今楷04。
+        // 拿它当唯一依据就能把别的字体改名冒充成指定字体。
         let names = [info.familyName, info.fullName] + info.familyAliases
         guard target.matches(fontNames: names) else {
             throw ImportError.wrongFamily(actual: info.displayName, expected: target.label)
@@ -409,6 +465,18 @@ final class ReaderFontLibrary {
         if let option = ReaderFontCatalog.option(id: raw)
             ?? ReaderFontCatalog.option(id: ReaderFontCatalog.aliasTarget(id: raw) ?? "") {
             return resolve(option: option, requested: raw, bold: bold, size: size)
+        }
+        // 已下线的旧固定槽位：本机还留着同一款导入字体就接着用，否则明确回退。
+        // ReaderView 直接读 @AppStorage 原始值，这一层保证未迁移的旧值也不会画错。
+        if let tokens = ReaderFontCatalog.retiredTokens(for: raw) {
+            if let face = installedFont(matchingTokens: tokens) {
+                return resolveAdHocSlot(optionId: face.optionId, bold: bold, size: size)
+            }
+            let pointSize = max(size, 1)
+            let font = UIFont.systemFont(ofSize: pointSize, weight: bold ? .bold : .regular)
+            return Resolution(requestedId: raw, resolvedId: ReaderFontCatalog.defaultId, font: font,
+                              faceName: font.familyName, source: .systemDefault,
+                              fallbackReason: "所选字体已不再提供，已用系统字体显示")
         }
         return resolveAdHocSlot(optionId: raw, bold: bold, size: size)
     }
@@ -595,7 +663,7 @@ final class ReaderFontLibrary {
             }
 
             let names = [info.familyName, info.fullName] + info.familyAliases
-            // 固定槽位（仓耳今楷04 / 测试槽位）优先；其余任何 ttf / otf / ttc 都作为
+            // 固定槽位（若将来重新启用 / 测试槽位）优先；其余任何 ttf / otf / ttc 都作为
             // 用户自导入字体收下，id 由真实 family name 生成，重启后仍能对上。
             let optionId = targets.first(where: { $0.matches(fontNames: names) })?.optionId
                 ?? ReaderFontCatalog.importedFontId(familyName: info.familyName)

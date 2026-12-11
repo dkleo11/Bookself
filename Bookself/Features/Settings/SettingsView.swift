@@ -940,7 +940,7 @@ private struct ReaderFontSettingsView: View {
         return systemOptions + importedOptions
     }
 
-    /// 已导入字体（含固定槽位的仓耳今楷04）统一在管理区展示，便于删除。
+    /// 已导入字体统一在管理区展示，便于删除。
     private var managedImportedOptions: [ReaderFontOption] {
         let catalogImports = ReaderFontCatalog.options.filter {
             $0.supportsImport && ReaderFontLibrary.shared.isInstalled(optionId: $0.id)
@@ -1208,12 +1208,11 @@ private struct ReaderFontSettingsView: View {
         importedOptions = ReaderFontLibrary.shared.importedFontOptions()
     }
 
-    /// 旧版本 / Android 别名（serif、sans-serif 等）落到目录里的标准 id；
-    /// 导入字体 id 保留原样，等文件被删除时再明确回退系统字体。
+    /// 旧版本 / Android 别名与已下线固定槽位的存值都交给字体库统一迁移：
+    /// 已导入的字体保留（文件被删时界面会明确提示回退），旧槽位尽量接回本机同款字，
+    /// 其他未知值回退系统默认。字号 / 行距等其它偏好不受影响。
     private func normalizeSelection() {
-        guard ReaderFontCatalog.option(id: selectedFontId) == nil,
-              !ReaderFontCatalog.isImportedFontId(selectedFontId) else { return }
-        selectedFontId = ReaderFontCatalog.normalize(id: selectedFontId)
+        selectedFontId = ReaderFontLibrary.shared.normalizeSelection(selectedFontId)
     }
 
     private static let acceptedFontTypes: [UTType] = {

@@ -73,11 +73,11 @@ struct ReaderCustomThemeView: View {
 
     /// 本机已导入的字体清单（导入 / 删除后刷新）。
     @State private var installedFonts: [ReaderFontLibrary.InstalledFont] = []
-    /// 用户自己导入的任意字体（不在固定目录里，按真实 family name 展示）。
+    /// 用户自己导入的任意字体（以通用「导入字体」命名，不写死商业字体名）。
     @State private var importedOptions: [ReaderFontOption] = []
     @State private var importCandidate: ReaderFontOption?
     /// 用户点了「选择字体文件」后真正要导入到的固定槽位。alert 关闭时
-    /// `importCandidate` 会被清空，所以必须单独记住它，否则仓耳校验会被当成通用导入。
+    /// `importCandidate` 会被清空，所以必须单独记住它，否则指定槽位的校验会被当成通用导入。
     @State private var pendingImportOption: ReaderFontOption?
     @State private var removeCandidate: ReaderFontOption?
     @State private var showFileImporter = false
@@ -179,6 +179,7 @@ struct ReaderCustomThemeView: View {
         .modifier(OfficialGlassPanel(cornerRadius: cardCorner))
         .onAppear {
             normalizeStoredValues()
+            normalizeFontSelection()
             refreshInstalledFonts()
         }
         .onChange(of: fontRevision) { _, _ in
@@ -207,6 +208,13 @@ struct ReaderCustomThemeView: View {
         if spacing != characterSpacing { characterSpacing = spacing }
         if kern != kerning { kerning = kern }
         if margin != pageMargin { pageMargin = margin }
+    }
+
+    /// 旧存值（Android 别名 / 已下线的固定槽位）→ 当前可用字体。
+    /// 只改字体 id；字号 / 行距 / 字距等偏好原样保留。
+    private func normalizeFontSelection() {
+        let normalized = ReaderFontLibrary.shared.normalizeSelection(fontFamily)
+        if normalized != fontFamily { fontFamily = normalized }
     }
 
     // MARK: - Header
@@ -459,11 +467,12 @@ struct ReaderCustomThemeView: View {
                     }
                 }
 
-                // 用户自己导入的字体：不再写死任何一个字体名，导入什么就列出什么。
+                // 用户自己导入的字体：统一用通用「导入字体」命名（多个时带序号），
+                // 不写死任何一个商业字体名。
                 if !importedOptions.isEmpty {
                     Divider()
                     ForEach(importedOptions) { option in
-                        menuChoice("\(option.label)（已导入）",
+                        menuChoice(option.menuLabel,
                                    isSelected: selectedFont.id == option.id) {
                             select(option)
                         }

@@ -3,7 +3,7 @@ import Foundation
 /// 字体文件自身的 `name` / `OS/2` 表读取结果。
 ///
 /// 用途只有一个：**不照着文件名猜字体**。面板上要显示「实际用的这一款字叫什么」、
-/// 导入时要核对「这到底是不是仓耳今楷04」，都必须从字体文件的 name 表读出真名。
+/// 导入时要核对「这个文件到底是不是用户所说的那款字」，都必须从字体文件的 name 表读出真名。
 /// 纯 Foundation 实现，可脱离 iOS/模拟器直接跑（见 `probes/fontface`）。
 struct FontFaceInfo: Equatable, Sendable {
     /// 排版族名（name ID 16，没有则 ID 1）。界面显示用的首选名。
@@ -29,7 +29,7 @@ struct FontFaceInfo: Equatable, Sendable {
 
     var embeddable: Bool { (fsType & 0x000F) == 0 }
 
-    /// 「仓耳今楷04 W02」这样的展示名；字重名已经在族名里时不重复拼接。
+    /// 「字体族 字重」这样的展示名；字重名已经在族名里时不重复拼接。
     var displayName: String {
         let family = familyName.isEmpty ? fullName : familyName
         let style = styleName.trimmingCharacters(in: .whitespaces)
@@ -113,8 +113,8 @@ enum FontNameTable {
             || style.range(of: "heavy", options: .caseInsensitive) != nil
             || style.range(of: "demi", options: .caseInsensitive) != nil
 
-        // 所有名字都留一份：中文字体常用中文族名（仓耳今楷04），英文名可能是
-        // TsangerJinKai04 W02，两边都要能对上。
+        // 所有名字都留一份：中文字体常用中文族名，英文名可能带空格 / 型号后缀，
+        // 两边都要能对上。
         let aliases = Set(entries.filter { [1, 2, 4, 6, 16, 17, 18, 21, 22].contains($0.nameId) }
             .map { $0.text.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty })
