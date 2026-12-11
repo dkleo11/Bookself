@@ -219,7 +219,7 @@ struct BookDetailView: View {
                 // .primary 覆盖，已读完的勾选永远不变色。
                 .foregroundStyle(tint)
                 .frame(width: BooksTheme.Metric.headerCircle, height: BooksTheme.Metric.headerCircle)
-                .background(BooksTheme.circleButtonFill, in: Circle())
+                .modifier(OfficialGlassCircle())
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -235,10 +235,11 @@ struct BookDetailView: View {
         } label: {
             Text(actionTitle)
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
+                // 强调色（橙）偏亮，浅色模式白字对比度不足；`.primary` 随系统明暗切换。
+                .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
-                .background(BooksTheme.accent, in: Capsule())
+                .modifier(OfficialGlassTintedCapsule(tint: BooksTheme.accent))
         }
         .buttonStyle(.plain)
         .disabled(isPreparing || isDownloading)
@@ -263,13 +264,10 @@ struct BookDetailView: View {
                 }
             }
             .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(BooksTheme.accent)
+            .foregroundStyle(.primary)
             .frame(maxWidth: .infinity)
             .frame(height: 46)
-            .background(BooksTheme.accent.opacity(0.08), in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(BooksTheme.accent.opacity(0.7), lineWidth: 1)
-            }
+            .modifier(OfficialGlassCapsule(interactive: true))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
