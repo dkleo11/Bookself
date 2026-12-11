@@ -428,6 +428,12 @@ struct ReaderView: View {
         contentUnavailableMessage == nil && loadedPages != nil
     }
 
+    /// 这次打开的是「已读完」的书：恢复落页不写书架进度，等用户真的翻页时
+    /// `markOpened` 才自动取消已读完并写入新进度。
+    private var isOpeningFinishedBook: Bool {
+        (library.books.first(where: { $0.id == book.id }) ?? book).isFinished
+    }
+
     private var currentPageNumber: Int { pageIndex + 1 }
 
     // MARK: 跨排版定位（章节 key + 章内字符偏移）
@@ -1264,12 +1270,21 @@ struct ReaderView: View {
                 }
             }
 
+            // 打开时这本书是不是「已读完」：决定恢复落页与是否把记录进度回写书架。
+            // 已读完的书重新打开时先按完成前进度落页，等用户真的翻页再取消已读完。
+            let openingBook = library.books.first(where: { $0.id == book.id }) ?? book
+            let resumingFinished = openingBook.isFinished
+
             if let record {
                 applyRecord(record)
                 // 服务器记录（66%）与本机 library.json（2%）经常不一致：打开就
                 // 以记录为准回写书架，详情页 / 书库卡片立刻显示服务器进度，
                 // 不等分页完成（分页失败时也不会停在 2%）。
-                applyRecordProgressToLibrary(record)
+                // 已读完的书例外：记录里的 progress 往往是 100%，回写会让书库
+                // 在用户翻页前就被改成中间百分比，状态仍是「已读完」自相矛盾。
+                if !resumingFinished {
+                    applyRecordProgressToLibrary(record)
+                }
             } else {
                 loadBookmarks()
                 // 服务器记录被删除（墓碑）或本机还没有记录：本机 UserDefaults 里可能
@@ -1283,6 +1298,10 @@ struct ReaderView: View {
                 if let legacy = LegacyRecordSeed.legacyPageIndex(bookID: book.id) {
                     recordPageNumber = legacy + 1
                 }
+            }
+
+            if resumingFinished {
+                applyFinishedResumePosition(from: openingBook)
             }
 
             let content = await loadContent()
@@ -1429,6 +1448,23 @@ struct ReaderView: View {
         )
     }
 
+    /// 重新打开一本「已读完」的书：恢复落页优先用标记完成前的进度快照，
+    /// 没有快照就回到第一页，绝不按记录里的 100% / 末页页码直接落到书末。
+    ///
+    /// 只覆盖本次恢复用的页码 / locator / progress，不改书架状态：`isFinished`
+    /// 保持到用户真的翻页（`markOpened` 在写入 progress < 1 时才自动取消）。
+    private func applyFinishedResumePosition(from current: Book) {
+        let resume = ReaderPageLogic.resumeProgressAfterFinish(
+            progressBeforeFinish: current.progressBeforeFinish
+        )
+        recordProgress = resume
+        recordPageNumber = nil
+        // locator 指向的是「读完时」的末页位置，重新阅读不能用它恢复。
+        recordLocator = nil
+        // 旧版本 UserDefaults 里缓存的页号同样是末页口径，清掉避免下次无记录时复活。
+        UserDefaults.standard.removeObject(forKey: pageProgressKey)
+    }
+
     /// 页内容解析完成后才落页号：解析期间 `pages` 只有占位，提前 clamp 会丢页号。
     /// 正文可用时一律等分页结果（分页成功或保守估算成功）再把记录里的位置落成页号；
     /// 还没算出可用页时保持「正在排版…」，绝不把「章」当成「页」显示。
@@ -1444,7 +1480,9 @@ struct ReaderView: View {
         // 程序化落页（恢复 / 重排）不进入快速翻页统计。
         turnEvents.removeAll()
         // 整页「尚未下载」时 loadedPages 只是占位空串，绝不能把 0/1 反而写成 100%。
-        if isContentAvailable {
+        // 已读完的书重新打开也一样：恢复落页是程序化定位，不写书架进度，
+        // 等用户真的翻页（persistPageProgress）再取消已读完。
+        if isContentAvailable, !isOpeningFinishedBook {
             UserDefaults.standard.set(clamped, forKey: pageProgressKey)
             library.markOpened(book, progress: Double(clamped + 1) / Double(count))
         }

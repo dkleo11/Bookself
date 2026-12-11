@@ -519,11 +519,33 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    func markOpened(_ book: Book, progress: Double? = nil) {
+    /// 打开书 / 阅读页写进度。
+    ///
+    /// - Parameters:
+    ///   - progress: 新的阅读进度（0…1）；nil = 只刷新「最近打开」。
+    ///   - resumeIfFinished: 这次写入是否来自用户真实阅读（翻页 / 拖进度条）。
+    ///     为 true 且新进度 < 1 时，一本「已读完」的书会自动回到未读完：
+    ///     `isFinished = false`、`progressBeforeFinish = nil`，书库 / 详情页
+    ///     立即显示新百分比，home.json 也按未读完写回服务器。
+    ///     程序化落页（恢复位置 / 重排）必须传 false：打开书本身不是重新阅读。
+    func markOpened(_ book: Book, progress: Double? = nil, resumeIfFinished: Bool = true) {
         guard let idx = books.firstIndex(where: { $0.id == book.id }) else { return }
         books[idx].lastOpened = Date()
+        var clearedFinished = false
         if let progress, progress.isFinite {
-            books[idx].progress = min(max(progress, 0), 1)
+            let clamped = min(max(progress, 0), 1)
+            books[idx].progress = clamped
+            if resumeIfFinished, books[idx].isFinished, clamped < 1 {
+                // 重新阅读已读完的书：翻页即取消已读完。完成前快照只服务于
+                // 「取消已读完」按钮，这里已经用新进度接续阅读，必须清掉，
+                // 否则下一次取消会跳回标记完成前的旧位置。
+                books[idx].isFinished = false
+                books[idx].progressBeforeFinish = nil
+                // 与 toggleFinished 的取消分支同一口径：完成状态时间戳只在
+                // 状态真正变化时更新，普通翻页不碰它。
+                setFinishedStateDate(books[idx].id, Date())
+                clearedFinished = true
+            }
         }
         save()
         if books[idx].originResolved == .server {
@@ -531,7 +553,9 @@ final class LibraryStore: ObservableObject {
             // 点击「继续阅读 / 标记已读完」立刻生效，不等防抖 + SMB 往返。
             // 合并在后台队列执行（实测 850ms），主线程不阻塞。
             Task { [weak self] in await self?.publishLocalHomeIndexChange() }
-            scheduleHomeSync()
+            // 取消已读完要尽快写回 home.json（isFinished=false），和标记完成一样
+            // 不走 3 秒翻页防抖；普通翻页仍合并成一次写入。
+            scheduleHomeSync(delay: clearedFinished ? 0 : 3)
         }
     }
 
@@ -962,11 +986,28 @@ final class LibraryStore: ObservableObject {
         return HomeIndex(version: 1, books: entries, updatedAt: Self.homeStamp(Date()))
     }
 
+    /// 本机是否正在「重新阅读」这本书，而远端条目还停在更早的「已读完」。
+    ///
+    /// 判定只覆盖真实冲突：本机未读完、读到一半（0 < progress < 1），本机最后一次
+    /// 打开不早于这条 home 记录，且远端这条标了已读完。满足时阅读位置 / 完成状态
+    /// 都以本机新进度为准——用户刚翻开的书不能被另一台设备的旧完成状态打回 100%。
+    ///
+    /// 纯函数，便于单测锁定「服务器 isFinished=true 不覆盖本机重新阅读」的口径。
+    nonisolated static func keepsLocalResumeState(local: Book, entry: HomeIndexEntry) -> Bool {
+        guard !local.isFinished, entry.isFinished else { return false }
+        guard local.progress.isFinite, local.progress > 0, local.progress < 1 else { return false }
+        let localOpened = local.lastOpened ?? .distantPast
+        let remoteOpened = HomeTimestampParser.date(from: entry.lastOpened) ?? .distantPast
+        return localOpened >= remoteOpened
+    }
+
     /// 把合并后的最近阅读写回当前书架。
     ///
     /// 阅读位置只接受「比本机更晚打开」的条目，本机刚读过的书不会被另一台设备的
     /// 旧记录盖回去；已读完状态独立决胜，只接受「比本机已知状态修改时间更新」的
     /// 条目，所以取消已读也能跨端生效，且普通翻页不会把远端更新的完成状态冲掉。
+    /// 唯一的例外见 `keepsLocalResumeState`：本机正在重新阅读时，远端更早的
+    /// 「已读完」不会把本机打回 100%。
     ///
     /// internal 而非 private：进度方向（home 镜像不倒退本机已确定进度）要能被
     /// `ReaderProgressRestoreTests` 直接锁定，避免再靠 UI 复现。
@@ -1014,20 +1055,28 @@ final class LibraryStore: ObservableObject {
                 ?? (book.isFinished ? book.lastOpened : nil)
                 ?? .distantPast
             if stateStamp > knownState {
-                if updated.isFinished != entry.isFinished {
-                    if entry.isFinished {
-                        updated.isFinished = true
-                        if updated.progress.isFinite, updated.progress < 1 {
-                            updated.progressBeforeFinish = updated.progress
+                if Self.keepsLocalResumeState(local: book, entry: entry) {
+                    // 本机正在重新阅读（未读完、读到一半，且打开时间不早于这条记录）：
+                    // 服务器上更早写下的「已读完」不能把本机打回 100% / 已读完。
+                    // 把本机状态时间抬到这条记录之后，后续合并以本机新进度为准；
+                    // 真正更晚的远端完成状态（用户后来确实读完了）仍然能覆盖。
+                    setFinishedStateDate(book.id, stateStamp.addingTimeInterval(1))
+                } else {
+                    if updated.isFinished != entry.isFinished {
+                        if entry.isFinished {
+                            updated.isFinished = true
+                            if updated.progress.isFinite, updated.progress < 1 {
+                                updated.progressBeforeFinish = updated.progress
+                            }
+                        } else {
+                            let restored = updated.progressBeforeFinish ?? updated.progress
+                            updated.isFinished = false
+                            updated.progress = restored.isFinite ? min(max(restored, 0), 1) : 0.99
+                            updated.progressBeforeFinish = nil
                         }
-                    } else {
-                        let restored = updated.progressBeforeFinish ?? updated.progress
-                        updated.isFinished = false
-                        updated.progress = restored.isFinite ? min(max(restored, 0), 1) : 0.99
-                        updated.progressBeforeFinish = nil
                     }
+                    setFinishedStateDate(book.id, stateStamp)
                 }
-                setFinishedStateDate(book.id, stateStamp)
             }
 
             if updated != book {

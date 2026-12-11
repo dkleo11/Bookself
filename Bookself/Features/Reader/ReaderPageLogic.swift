@@ -87,6 +87,20 @@ enum ReaderPageLogic {
         return min(max(readPages - 1, 0), count - 1)
     }
 
+    // MARK: 重新阅读已读完的书
+
+    /// 打开一本「已读完」的书时，恢复落页用的进度。
+    ///
+    /// 已读完的书，记录里的 progress 通常是 1（或末页页码），直接恢复会落到书末
+    /// 100%，用户从第一页重新读起反而被顶到最后一页。重新阅读必须优先用标记完成
+    /// 前保存的 `progressBeforeFinish`；没有快照（旧数据 / 在末页直接标记）或快照
+    /// 本身已经是 100% 时回到第一页（0），绝不落到末页。
+    static func resumeProgressAfterFinish(progressBeforeFinish: Double?) -> Double {
+        guard let value = progressBeforeFinish, value.isFinite else { return 0 }
+        let clamped = min(max(value, 0), 1)
+        return clamped >= 1 ? 0 : clamped
+    }
+
     // MARK: 进度落盘
 
     /// 能不能把当前页写进阅读记录。
