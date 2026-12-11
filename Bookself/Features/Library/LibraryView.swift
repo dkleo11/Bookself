@@ -804,6 +804,7 @@ private struct LibraryListRow: View {
     var onToggleCollection: (ShelfCollection) -> Void
 
     @EnvironmentObject private var library: LibraryStore
+    @ObservedObject private var server = ServerSettingsStore.shared
     @ObservedObject private var sync = ReaderSyncCoordinator.shared
 
     var body: some View {
@@ -817,7 +818,10 @@ private struct LibraryListRow: View {
                             .font(.system(size: 16, weight: .semibold))
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
-                        Text(book.author.isEmpty ? "未知作者" : book.author)
+                        Text(Book.displayAuthor(
+                            author: book.author,
+                            sourceName: server.sourceDisplayName(for: book)
+                        ))
                             .font(BooksTheme.captionStrong)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)

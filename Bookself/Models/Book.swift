@@ -79,6 +79,22 @@ struct Book: Identifiable, Codable, Hashable {
         ))
     }
 
+    /// 服务器书建书时的旧占位作者。只在识别老数据 / 补全候选时使用，绝不再写入。
+    static let legacyServerAuthorPlaceholder = "家庭服务器"
+
+    /// 作者栏文案：作者与来源用「-」相连；作者为空只显示来源；
+    /// 两者都没有时才显示「未知作者」。`sourceName` 为 nil 时只显示作者。
+    static func displayAuthor(author: String, sourceName: String?) -> String {
+        let trimmedAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSource = sourceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedAuthor.isEmpty, !trimmedSource.isEmpty {
+            return "\(trimmedAuthor)-\(trimmedSource)"
+        }
+        if !trimmedAuthor.isEmpty { return trimmedAuthor }
+        if !trimmedSource.isEmpty { return trimmedSource }
+        return "未知作者"
+    }
+
     var progressText: String {
         if isFinished { return "已读完" }
         // progress 可能是 NaN/±inf（用 0 页数做除法、坏数据导入），

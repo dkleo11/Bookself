@@ -348,9 +348,10 @@ final class LibraryStore: ObservableObject {
     private var emptyListingGuard = RemoteShelfEmptyListingGuard()
     /// 上面那个计数属于哪台服务器：换服务器就重新计。
     private var emptyListingGuardIdentity = ""
-    /// 服务器书封面提取任务 + 本次运行已试过的书（失败的不反复重试）。
+    /// 服务器书封面 / 作者补全任务 + 本次运行已试过的书（失败的不反复重试）。
     private var serverCoverTask: Task<Void, Never>?
     private var attemptedCoverIDs: Set<UUID> = []
+    private var attemptedMetadataIDs: Set<UUID> = []
     private var attemptedCoverIdentity = ""
     /// 首页记录同步的防抖任务（阅读器每翻页都会 markOpened，不能每次都写 SMB）。
     private var homeSyncTask: Task<Void, Never>?
@@ -365,6 +366,7 @@ final class LibraryStore: ObservableObject {
             defaults.set(remoteEndpoint(settings), forKey: lastEndpointKey)
         }
         adoptLegacyServerIdentity()
+        migrateLegacyServerAuthors()
         applyOfflineHomeIndex()
         ensureCovers()
     }
@@ -701,30 +703,11 @@ final class LibraryStore: ObservableObject {
                 uniquingKeysWith: { first, _ in first }
             )
             let remote = entries.filter(\.isBookFile).map { entry -> Book in
-                let ext = (entry.name as NSString).pathExtension.lowercased()
-                var book: Book
-                if let existing = existingByPath[entry.path] {
-                    // Keep the same id and reading state when the shelf is refreshed,
-                    // otherwise local bookmarks/highlights (keyed by book id) vanish.
-                    book = existing
-                } else {
-                    book = Book(
-                        title: (entry.name as NSString).deletingPathExtension,
-                        author: "家庭服务器",
-                        progress: 0
-                    )
-                    book.id = Self.stableRemoteID(for: shelfIdentity + "\u{0}" + entry.path)
-                }
-                book.origin = .server
-                book.format = ext == "pdf" ? .pdf : .epub
-                book.remotePath = entry.path
-                book.remoteSize = entry.size
-                book.remoteShelfIdentity = shelfIdentity
-                book.fileName = nil
-                if let modified = entry.modified, existingByPath[entry.path] == nil {
-                    book.dateAdded = modified
-                }
-                return book
+                Self.remoteBook(
+                    for: entry,
+                    shelfIdentity: shelfIdentity,
+                    existing: existingByPath[entry.path]
+                )
             }
             defaults.set(SMBClient.normalizedPath(settings.folderPath), forKey: lastFolderPathKey)
             defaults.set(remoteEndpoint(settings), forKey: lastEndpointKey)
@@ -1297,9 +1280,13 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// 服务器书的真封面：用 SMB range 只读 EPUB 的 ZIP 结构，一本几十 KB，
-    /// 不用整本下载。串行跑（AMSMB2 的连接不是并发安全的），每抽到一张立刻
-    /// save —— 网格里的封面会逐张从生成封面换成真封面。
+    /// 服务器书后台补全：真封面 + 真实作者。
+    ///
+    /// 封面用 SMB range 只读 EPUB 的 ZIP 结构，一本几十 KB，不用整本下载；
+    /// 同一趟顺带把 author 为空（或仍是旧占位「家庭服务器」）的 EPUB 从 OPF 的
+    /// `dc:creator` 补全。串行跑（AMSMB2 的连接不是并发安全的），攒够 6 处改动
+    /// 落盘一次 —— 网格里的封面会逐张从生成封面换成真封面，作者栏随之更新。
+    /// 补全失败静默跳过，不阻断封面与书架流程。
     func ensureServerCovers() {
         guard serverCoverTask == nil else { return }
         let settingsStore = ServerSettingsStore.shared
@@ -1311,14 +1298,18 @@ final class LibraryStore: ObservableObject {
         if identity != attemptedCoverIdentity {
             attemptedCoverIdentity = identity
             attemptedCoverIDs.removeAll()
+            attemptedMetadataIDs.removeAll()
         }
 
-        // 本机已有缓存文件的优先（本地提取最快）。
-        let candidates = books.filter {
-            $0.originResolved == .server
-                && $0.remoteShelfIdentity == identity
-                && CoverStore.existingCoverName(for: $0) == nil
-                && !attemptedCoverIDs.contains($0.id)
+        // 缺封面，或缺作者（服务器书首次建书时作者为空 / 老数据占位）都要补。
+        let candidates = books.filter { book in
+            guard book.originResolved == .server,
+                  book.remoteShelfIdentity == identity else { return false }
+            let needsCover = CoverStore.existingCoverName(for: book) == nil
+                && !attemptedCoverIDs.contains(book.id)
+            let needsAuthor = Self.needsServerAuthorCompletion(book)
+                && !attemptedMetadataIDs.contains(book.id)
+            return needsCover || needsAuthor
         }
         guard !candidates.isEmpty else { return }
 
@@ -1327,12 +1318,33 @@ final class LibraryStore: ObservableObject {
             var changedCount = 0
             for book in candidates {
                 guard let self else { return }
-                self.attemptedCoverIDs.insert(book.id)
-                guard let name = await Self.extractServerCover(for: book, client: client) else { continue }
-                guard let index = self.books.firstIndex(where: { $0.id == book.id }) else { continue }
-                self.books[index].coverName = name
+                var changed = false
+
+                if CoverStore.existingCoverName(for: book) == nil,
+                   !self.attemptedCoverIDs.contains(book.id) {
+                    self.attemptedCoverIDs.insert(book.id)
+                    if let name = await Self.extractServerCover(for: book, client: client),
+                       let index = self.books.firstIndex(where: { $0.id == book.id }),
+                       self.books[index].coverName != name {
+                        self.books[index].coverName = name
+                        changed = true
+                    }
+                }
+
+                if Self.needsServerAuthorCompletion(book),
+                   !self.attemptedMetadataIDs.contains(book.id) {
+                    self.attemptedMetadataIDs.insert(book.id)
+                    if let author = await RemoteMetadataExtractor.author(client: client, book: book),
+                       let index = self.books.firstIndex(where: { $0.id == book.id }),
+                       self.books[index].author != author {
+                        self.books[index].author = author
+                        changed = true
+                    }
+                }
+
+                guard changed else { continue }
                 changedCount += 1
-                // 每抠到 6 张再落盘一次：原来每张都整库 encode + 写盘（一次 2–5ms），
+                // 每攒够 6 处再落盘一次：原来每张封面都整库 encode + 写盘（一次 2–5ms），
                 // 在首页滚动时就是连续的主线程小卡顿。界面靠 @Published 已经即时更新。
                 if changedCount % 6 == 0 { self.save() }
             }
@@ -1419,6 +1431,65 @@ final class LibraryStore: ObservableObject {
         NSLog("[PERF] %@ %.1fms", label, (CFAbsoluteTimeGetCurrent() - start) * 1000)
     }
     #endif
+
+    /// 老版本把「家庭服务器」写进了服务器书的作者字段：启动时迁移为空。
+    /// 真实作者由 `ensureServerCovers` 的后台任务从远端 OPF 补全；补全失败时
+    /// 作者栏只显示来源，也绝不会出现「家庭服务器-家庭服务器」。
+    private func migrateLegacyServerAuthors() {
+        var changed = false
+        for index in books.indices where books[index].originResolved == .server {
+            if books[index].author.trimmingCharacters(in: .whitespacesAndNewlines)
+                == Book.legacyServerAuthorPlaceholder {
+                books[index].author = ""
+                changed = true
+            }
+        }
+        if changed { save() }
+    }
+
+    /// 服务器目录项 → 书架条目。新书作者从空串起步（真实作者交给后台元数据补全，
+    /// 绝不把服务器名写进作者字段）；老数据里遗留的占位作者顺手迁移为空。
+    static func remoteBook(
+        for entry: RemoteEntry,
+        shelfIdentity: String,
+        existing: Book?
+    ) -> Book {
+        var book: Book
+        if let existing {
+            // Keep the same id and reading state when the shelf is refreshed,
+            // otherwise local bookmarks/highlights (keyed by book id) vanish.
+            book = existing
+        } else {
+            book = Book(
+                title: (entry.name as NSString).deletingPathExtension,
+                author: "",
+                progress: 0
+            )
+            book.id = stableRemoteID(for: shelfIdentity + "\u{0}" + entry.path)
+        }
+        book.origin = .server
+        book.format = entry.fileExtension == "pdf" ? .pdf : .epub
+        book.remotePath = entry.path
+        book.remoteSize = entry.size
+        book.remoteShelfIdentity = shelfIdentity
+        book.fileName = nil
+        if let modified = entry.modified, existing == nil {
+            book.dateAdded = modified
+        }
+        if book.author.trimmingCharacters(in: .whitespacesAndNewlines)
+            == Book.legacyServerAuthorPlaceholder {
+            book.author = ""
+        }
+        return book
+    }
+
+    /// 这本书的作者是否还需要从远端 EPUB 补全：服务器 EPUB，作者为空
+    /// 或仍是旧占位「家庭服务器」。PDF 不整本下载，不参与补全。
+    nonisolated static func needsServerAuthorCompletion(_ book: Book) -> Bool {
+        guard book.originResolved == .server, book.format == .epub else { return false }
+        let author = book.author.trimmingCharacters(in: .whitespacesAndNewlines)
+        return author.isEmpty || author == Book.legacyServerAuthorPlaceholder
+    }
 
     /// Stable across shelf refreshes and devices: the same remote path always
     /// maps to the same book id, so local bookmark/highlight keys don't reset.

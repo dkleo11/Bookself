@@ -18,6 +18,7 @@ struct BookDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var library: LibraryStore
+    @ObservedObject private var serverSettings = ServerSettingsStore.shared
 
     @State private var showReader = false
     @State private var notice: DetailNotice?
@@ -91,7 +92,10 @@ struct BookDetailView: View {
                         Text(current.title)
                             .font(.system(size: 26, weight: .bold))
                             .multilineTextAlignment(.center)
-                        Text(current.author.isEmpty ? "未知作者" : current.author)
+                        Text(Book.displayAuthor(
+                            author: current.author,
+                            sourceName: serverSettings.sourceDisplayName(for: current)
+                        ))
                             .font(.system(size: 15))
                             .foregroundStyle(.secondary)
                     }
