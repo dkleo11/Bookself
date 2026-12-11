@@ -172,9 +172,17 @@ final class PDFReaderController: NSObject, ObservableObject {
         }
         record = loadedRecord
         marks = Self.sanitizedMarks(loadedRecord?.pdfMarks ?? [], pageCount: loaded.pageCount)
+        // 已读完的书重读：从标记前的进度开始，不要按记录里的 100%/末页落页
+        // （LibraryStore 在用户翻页写进度时会自动取消 isFinished）。
+        var resumePage = loadedRecord?.page
+        var resumeProgress = loadedRecord?.progress ?? 0
+        if book.isFinished || resumeProgress >= 1 {
+            resumePage = nil
+            resumeProgress = book.progressBeforeFinish ?? 0
+        }
         pageIndex = PDFReaderProgress.pageIndex(
-            recordPage: loadedRecord?.page,
-            progress: loadedRecord?.progress ?? 0,
+            recordPage: resumePage,
+            progress: resumeProgress,
             pageCount: loaded.pageCount
         )
         pendingInitialJump = true
