@@ -1471,6 +1471,17 @@ final class ReaderSyncCoordinator: ObservableObject {
                 // 指纹与上次成功拉取一致 = 服务器这份就是上次接受的 baseline。
                 // 增量跳过的书同样要对齐状态：服务器有记录 → 已同步。
                 scanStates[key] = .upToDate
+                // 但指纹没变也不能直接跳过：本机书库进度可能已漂移（旧版本打开书
+                // 只按章节级 locator 落到章首，把 2% 写回 library.json，服务器记录
+                // 却早已是 66%）。用 baseline（上次接受的服务器记录，内容等于当前
+                // 服务器文件）纠正卡片，不逐本读侧车；pending 已在上面跳过，不会
+                // 覆盖未上传的改动。
+                //
+                if let baseline = meta.readBaseline(key),
+                   RecordPullGate.driftedProgress(baseline: baseline, local: book.progress, pageCount: book.pageCount) != nil,
+                   RecordSyncUI.apply(baseline, bookID: book.id, library: library) {
+                    pulled += 1
+                }
                 continue
             }
 
@@ -1878,18 +1889,18 @@ enum RecordSyncUI {
         apply(record, bookID: book.id, library: library)
     }
 
-    /// 把服务器记录写回书架进度。返回 `false` = 这本书不在当前书库（列表刷新窗口 /
-    /// 已被移除），调用方不能据此推进同步基线，下一轮要再试。
+    /// 把服务器记录写回书架进度（含页码）。返回 `false` = 这本书不在当前书库
+    /// （列表刷新窗口 / 已被移除），调用方不能据此推进同步基线，下一轮要再试。
     /// 进度相同时返回 `true`：记录本身已确认，基线应当推进。
     @discardableResult
     static func apply(_ record: BookRecord, bookID: UUID, library: LibraryStore) -> Bool {
-        guard let index = library.books.firstIndex(where: { $0.id == bookID }) else { return false }
+        guard library.books.contains(where: { $0.id == bookID }) else { return false }
         guard record.progress.isFinite else { return false }
-        var updated = library.books[index]
-        let progress = min(max(record.progress, 0), 1)
-        guard abs(updated.progress - progress) > 0.0001 else { return true }
-        updated.progress = progress
-        library.update(updated)
+        library.applyReadingRecord(
+            bookID: bookID,
+            progress: record.progress,
+            page: record.page
+        )
         return true
     }
 }

@@ -35,9 +35,48 @@ enum ReaderPageLogic {
                 return indexFor(progress: safeProgress, pageCount: count)
             }
             if safeProgress > 0 { return indexFor(progress: safeProgress, pageCount: count) }
-            return count - 1
+            // 页号越界且没有任何进度信息：落第一页，绝不落末页。
+            // 落末页会被 adoptRestoredPage 当成 100% 写回书库，退出时还会
+            // markFinished 并把「已读完」推给服务器，覆盖另一台设备的位置。
+            return 0
         }
         return indexFor(progress: safeProgress, pageCount: count)
+    }
+
+    /// locator 与 progress 的允许偏差：max(2 页, 总页数的 2%)。
+    /// 书末大量插图 / 附录页会让「字符比例」和「页数比例」差出十几个百分点；
+    /// 落在这个容差之外说明两者锚的不是同一处，恢复位置必须以 progress 为准。
+    static let locatorProgressTolerance = 0.02
+
+    /// 打开书时的最终落页：`progress` / `page` 是主口径，locator 只在
+    /// 「progress 缺失（<=0，老记录或外部工具只写了 locator）」时兜底。
+    ///
+    /// 背景（《伦敦蒙难记》实测）：服务器记录 progress=0.655 / page=154 /
+    /// locator=ep:…text00012.html:3470…，但 locator 解析时 `paginated` 还没赋值，
+    /// `pageAnchors()` 回退成「每章一条、startOffset=0」的章节级锚点，只解到该章
+    /// 起始页 12（2%）。书库卡片显示 66%，打开却回到 2%。恢复位置不能以这种
+    /// 不可靠的 locator 为准：
+    /// - 先按 `restorePosition(pageNumber:progress:pageCount:)` 得到主值（同排版
+    ///   且与 progress 自洽时直接采用记录页号，否则按 progress 换算）；
+    /// - locator 只在与主值相差不超过 `max(2, 2% 总页数)` 时采用（同排版下它更精确，
+    ///   能消掉 progress 的取整差）；
+    /// - 偏差大（旧章节级锚点 / 字符比例与页数比例口径不同）→ 弃用 locator。
+    static func resolveRestoredPage(
+        pageNumber: Int?,
+        progress: Double,
+        pageCount: Int,
+        locatorPage: Int?
+    ) -> Int {
+        let count = max(pageCount, 1)
+        let safeProgress = progress.isFinite ? min(max(progress, 0), 1) : 0
+        let primary = restorePosition(pageNumber: pageNumber, progress: safeProgress, pageCount: count)
+        guard let locatorPage, locatorPage >= 0, locatorPage < count else { return primary }
+        // progress 缺失：locator 是唯一精确来源（上一版可能只写 `page:`，
+        // 也可能只写了 locator），此时必须按字符落页，不能退回第一页。
+        if safeProgress <= 0 { return locatorPage }
+        let tolerance = max(2, Int((Double(count) * locatorProgressTolerance).rounded()))
+        if abs(locatorPage - primary) <= tolerance { return locatorPage }
+        return primary
     }
 
     /// progress = 已读页数 / 总页数（页脚、书库卡片与记录都用这个口径）。

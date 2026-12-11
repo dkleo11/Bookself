@@ -512,6 +512,35 @@ enum RecordPullGate {
         guard let server else { return false }
         return server.byteCount == 0
     }
+
+    /// 文件指纹没变时，baseline（上次接受的服务器记录）仍是权威；但本机
+    /// `library.json` 的 `book.progress` 可能因为旧版本「打开书没回写服务器进度」
+    /// 而残留（实测服务器 66%、本机 2%）。返回要让书库采用的进度（与记录一致），
+    /// 一致或记录没有可信进度时返回 nil。
+    ///
+    /// 只在本机**明显落后**时纠正：
+    /// - `local >= server` 一律 nil。服务器书在阅读中只写 library、不落 pending，
+    ///   本机领先 baseline 是常态；无条件纠正等于把卡片改回上次同步点（并随
+    ///   home.json 写回服务器，另一台设备的「继续阅读」也跟着回退）。
+    /// - 差值不到 `pageCount` 一页（缺页数时按 0.1%）也不纠正：1 页取整差是
+    ///   `adoptRestoredPage` 写页派值的正常结果，每轮「纠正」只会让卡片 ±1 页抖动。
+    /// progress <= 0 的空记录不是权威：不能把本机有效进度抹成 0。
+    static func driftedProgress(
+        baseline: BookRecord?,
+        local: Double,
+        pageCount: Int = 0
+    ) -> Double? {
+        guard let baseline, baseline.progress.isFinite else { return nil }
+        let server = min(max(baseline.progress, 0), 1)
+        guard server > 0 else { return nil }
+        let localProgress = local.isFinite ? min(max(local, 0), 1) : 0
+        guard server > localProgress else { return nil }
+        let tolerance = pageCount > 0
+            ? max(1.0 / Double(pageCount), 0.001)
+            : 0.001
+        guard server - localProgress > tolerance else { return nil }
+        return server
+    }
 }
 
 /// 阅读计划写入的纯决策层：SMB 不可单测，把「写前合并 / 回读确认」抽出来锁定。
