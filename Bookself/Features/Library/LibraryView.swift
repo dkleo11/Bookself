@@ -419,7 +419,9 @@ struct LibraryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(BooksTheme.circleButtonFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        // 页面级 chrome（服务器刷新失败提示）：官方玻璃面板；
+        // 不自建填充色、描边、高光或投影。
+        .modifier(OfficialGlassPanel(cornerRadius: 10))
         .padding(.horizontal, contentPadding)
     }
 
@@ -564,7 +566,8 @@ struct LibraryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(BooksTheme.circleButtonFill, in: Capsule())
+        // 筛选胶囊是 chrome：官方玻璃胶囊（静态展示，只有内部 × 可点，不挂 interactive）。
+        .modifier(OfficialGlassCapsule())
         .padding(.horizontal, contentPadding)
     }
 
@@ -654,7 +657,8 @@ private struct LibraryCircleButton: View {
             .font(.system(size: 19, weight: .semibold))
             .foregroundStyle(.primary)
             .frame(width: BooksTheme.Metric.headerCircle, height: BooksTheme.Metric.headerCircle)
-            .background(BooksTheme.circleButtonFill, in: Circle())
+            // 顶部圆钮 = 页面 chrome：官方玻璃圆钮（iOS 26 系统 Liquid Glass，旧系统 system material）。
+            .modifier(OfficialGlassCircle())
             .contentShape(Circle())
     }
 }
@@ -936,9 +940,12 @@ private struct LibraryEmptyShelf: View {
                     Button(action: onRetry) {
                         Text("重新载入")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(BooksTheme.accent)
+                            // 强调色（橙）偏亮，玻璃底上不再用同色文字；
+                            // `.primary` 随系统明暗切换，保证可读。
+                            .foregroundStyle(.primary)
                             .frame(minWidth: 120, minHeight: 44)
-                            .background(BooksTheme.accent.opacity(0.10), in: Capsule())
+                            // 主行动钮走官方「强调色 tint 玻璃胶囊」，不画实心色块。
+                            .modifier(OfficialGlassTintedCapsule(tint: BooksTheme.accent))
                     }
                     .buttonStyle(.plain)
                     .padding(.top, 4)
@@ -1079,7 +1086,8 @@ private struct LibraryCollectionsSheet: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.primary)
                         .frame(width: 32, height: 32)
-                        .background(BooksTheme.circleButtonFill, in: Circle())
+                        // 关sheet的圆钮也是 chrome：官方玻璃圆钮，保持 32pt 热区不变。
+                        .modifier(OfficialGlassCircle())
                 }
                 .buttonStyle(.plain)
             }
