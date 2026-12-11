@@ -127,6 +127,26 @@ struct ReaderContentsTabState: Equatable {
     mutating func select(_ tab: ReaderContentsTab) { selected = tab }
 }
 
+/// 进度条命中层的可起手形状：把整页宽的命中带拆成若干横向分段（页面坐标，
+/// 调用方已减去命中层自身原点）。分段之间的空隙正是左右两个 44pt 按钮，
+/// 既不挡按钮点击，也保留整页宽的左右拖动余量。
+private struct ReaderScrubHitShape: Shape {
+    let rects: [CGRect]
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        for item in rects {
+            path.addRect(CGRect(
+                x: rect.minX + item.minX,
+                y: rect.minY + item.minY,
+                width: item.width,
+                height: item.height
+            ))
+        }
+        return path
+    }
+}
+
 /// Reader screen modelled on Apple Books (Leo's device screenshots):
 /// - iPhone: single page, 48pt margins, running-head in the chrome, page label at bottom.
 /// - iPad landscape: two-page spread with running heads, per-page numbers and a gutter progress bar.
@@ -233,6 +253,10 @@ struct ReaderView: View {
     @State private var turnEvents: [ReaderPageLogic.TurnEvent] = []
     /// 进度条拖动预览位置（0...1）；nil = 未在拖动。
     @State private var scrubFraction: Double?
+    /// 本次触摸已被判定为「拖动进度条」的会话锁。pageDeck 的翻页 DragGesture
+    /// 与 scrub 同时识别时，它必须先看这把锁：拖动期间翻页手势完全不动作，
+    /// 不置 isTurning / isSettling，否则 scrub 会被自己的 guard 卡死（自动松开）。
+    @State private var scrubSessionActive = false
     /// 拖动预览目标页（0 基）：`handleScrubChanged` 与 `scrubFraction` 同时固化。
     /// 页脚页码 / 章节提示 / 松手提交都读它，保证「看到哪页就提交哪页」，
     /// 不再让 onEnded 的手指坐标在最后一帧后多跨几页。
@@ -526,19 +550,20 @@ struct ReaderView: View {
                     .contentShape(Rectangle())
                     .simultaneousGesture(
                         SpatialTapGesture().onEnded { value in
-                            handleTap(value.location, size: geo.size)
+                            handleTap(value.location, size: geo.size, box: metrics.box)
                         }
                     )
                     // Simultaneous, so the body UITextView keeps its own long-press
                     // selection and drag handles; only horizontal-dominant drags
-                    // are allowed to move the page card.
+                    // are allowed to move the page card. 起点落在进度条命中带里的
+                    // 触摸一律交给 scrub（见 handleDragChanged 开头的互斥 guard）。
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 12)
                             .onChanged { value in
-                                handleDragChanged(value, size: geo.size, spread: spread)
+                                handleDragChanged(value, size: geo.size, spread: spread, box: metrics.box)
                             }
                             .onEnded { value in
-                                handleDragEnded(value, size: geo.size, spread: spread)
+                                handleDragEnded(value, size: geo.size, spread: spread, box: metrics.box)
                             }
                     )
 
@@ -2261,6 +2286,9 @@ struct ReaderView: View {
                 // 选区菜单收起后，重点标示 / 笔记可能刚被改过：按 id 合并推回记录。
                 if !active { syncAnnotationsIfNeeded() }
             },
+            // 拖动进度条期间正文 UITextView 完全不接收触摸：手指移出轨道进入
+            // 正文时，长按/选区/滚动等 UIKit 手势不会把这次拖动抢走。
+            interactionEnabled: scrubFraction == nil && !scrubSessionActive,
             links: linksForPage(index),
             images: imagesForPage(index),
             onOpenLink: { url in openInternalLink(url) },
@@ -2312,13 +2340,18 @@ struct ReaderView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
 
-            // 命中区是独立的 30pt 透明层：以轨道为中轴，但底部被夹在正文区之下
-            // (`scrubHitRect`)，不再像 overlay 那样向上探进最后一行字。
+            // 命中区是独立的 48pt 透明层：横向铺满整页（x = 0），纵向以轨道为
+            // 中轴但底部被夹在正文区之下 (`scrubHitRect` / `scrubHitLayerRect`)，
+            // 不再像 overlay 那样向上探进最后一行字。可起手区域再扣掉左右两个
+            // 44pt 按钮 (`scrubHitRects`)：按钮在上层优先接收点击，命中层不与其几何交叠。
             if chromeVisible {
                 Color.clear
-                    .frame(width: box.scrubHitRect.width, height: box.scrubHitRect.height)
-                    .contentShape(Rectangle())
-                    .position(x: box.scrubHitRect.midX, y: box.scrubHitRect.midY)
+                    .frame(width: box.scrubHitLayerRect.width, height: box.scrubHitLayerRect.height)
+                    .contentShape(ReaderScrubHitShape(rects: box.scrubHitRects.map {
+                        $0.offsetBy(dx: -box.scrubHitLayerRect.minX,
+                                    dy: -box.scrubHitLayerRect.minY)
+                    }))
+                    .position(x: box.scrubHitLayerRect.midX, y: box.scrubHitLayerRect.midY)
                     .gesture(scrubGesture(trackRect: box.trackRect))
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("阅读进度")
@@ -2515,8 +2548,12 @@ struct ReaderView: View {
 
     // MARK: Interaction
 
-    private func handleTap(_ location: CGPoint, size: CGSize) {
-        guard !isTurning, !isSettling else { return }
+    private func handleTap(_ location: CGPoint, size: CGSize, box: ReaderPageLayout.Box) {
+        guard !isTurning, !isSettling, !scrubSessionActive else { return }
+        // 整页宽的进度条命中带会与 pageDeck 的轻点手势重叠：落在页脚带里的
+        // 轻点不再触发 1/6 翻页或切工具栏（否则点进度条 / 页脚空白会误翻页）；
+        // 回跳与更多按钮由上层按钮自己处理。
+        guard !box.scrubHitLayerRect.contains(location) else { return }
         // 刚刚发生过内链点击（脚注 / 章节跳转）：这次轻点是同一次触摸的并行手势，
         // 不能再翻页或切工具栏，否则注释弹出的同时页码也被带走。
         if ReaderLinkRouter.shouldSuppressPageTap(lastLinkAction: lastLinkAction) { return }
@@ -2586,6 +2623,7 @@ struct ReaderView: View {
             scrubFraction = nil
             scrubPreviewTarget = nil
             scrubPrePage = nil
+            scrubSessionActive = false
             return
         }
         guard !isTurning, !isSettling, !textInteractionActive, !scrubCanceled else { return }
@@ -2599,6 +2637,9 @@ struct ReaderView: View {
             }
             guard ReaderPageLogic.shouldBeginScrub(dx: dx, dy: dy) else { return }
             scrubPrePage = pageIndex
+            // 会话锁在「判定为拖动进度」的第一帧就落下：pageDeck 的翻页手势
+            // 从这一刻起完全不动作，不会 beginTurn / 置 isTurning。
+            scrubSessionActive = true
         } else if ReaderPageLogic.shouldCancelScrub(dx: dx, dy: dy) {
             scrubCanceled = true
             scrubFraction = nil
@@ -2621,6 +2662,9 @@ struct ReaderView: View {
     }
 
     private func handleScrubEnded(_ value: DragGesture.Value, trackRect: CGRect) {
+        // 松手即解除会话锁：下一帧正文触摸与翻页手势立即恢复；提交只用
+        // 拖动期间已固化的预览 target，不再受后续手势影响。
+        scrubSessionActive = false
         let preview = scrubPreviewTarget
         let previewFraction = scrubFraction
         let pre = scrubPrePage
@@ -2691,7 +2735,27 @@ struct ReaderView: View {
 
     // MARK: Swipe
 
-    private func handleDragChanged(_ value: DragGesture.Value, size: CGSize, spread: Bool) {
+    private func handleDragChanged(_ value: DragGesture.Value, size: CGSize, spread: Bool,
+                                   box: ReaderPageLayout.Box) {
+        // 进度条拖动会话互斥：scrub 已建立预览 / 本次触摸已判定为拖进度时，
+        // pageDeck 的翻页手势完全不动作。绝不能在这里 beginTurn —— 它会把
+        // isTurning / isSettling 置位，而 scrub 的 handleScrubChanged 开头有
+        // `guard !isTurning, !isSettling`，结果是用户拖到一半「自动松开」。
+        guard ReaderPageLogic.pageDeckDragAllowed(
+            scrubSessionActive: scrubSessionActive,
+            scrubFraction: scrubFraction
+        ) else {
+            isDraggingPage = false
+            dragLockedOut = false
+            return
+        }
+        // 起点落在进度条命中带里的触摸一律归 scrub；这一条比会话锁更早生效，
+        // 覆盖 scrub 尚未到 12pt 起手阈值、pageDeck 已到 12pt 的同一帧竞态。
+        guard !box.scrubHitLayerRect.contains(value.startLocation) else {
+            isDraggingPage = false
+            dragLockedOut = false
+            return
+        }
         guard !isSettling else { return }
         // 直接切页模式不跟手：不显示卡片位移，松手时一次落定。
         if pageTurn == .direct { return }
@@ -2731,7 +2795,23 @@ struct ReaderView: View {
         }
     }
 
-    private func handleDragEnded(_ value: DragGesture.Value, size: CGSize, spread: Bool) {
+    private func handleDragEnded(_ value: DragGesture.Value, size: CGSize, spread: Bool,
+                                 box: ReaderPageLayout.Box) {
+        // 与 handleDragChanged 同一套互斥：拖动进度条的那次触摸绝不在这里
+        // 提交翻页（也不让残留的 isDraggingPage 状态影响下一次触摸）。
+        guard ReaderPageLogic.pageDeckDragAllowed(
+            scrubSessionActive: scrubSessionActive,
+            scrubFraction: scrubFraction
+        ) else {
+            isDraggingPage = false
+            dragLockedOut = false
+            return
+        }
+        guard !box.scrubHitLayerRect.contains(value.startLocation) else {
+            isDraggingPage = false
+            dragLockedOut = false
+            return
+        }
         let wasDragging = isDraggingPage
         isDraggingPage = false
         dragLockedOut = false

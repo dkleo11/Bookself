@@ -318,6 +318,14 @@ enum ReaderPageLogic {
         abs(dy) > max(abs(dx) * 1.2, 14)
     }
 
+    /// 翻页手势与进度拖动会话互斥：scrub 会话进行中（已建立预览或本次触摸已
+    /// 判定为拖进度）时，pageDeck 的 DragGesture 必须完全不动作，绝不能
+    /// `beginTurn` 把 `isTurning` / `isSettling` 置位——那会让 scrub 的
+    /// `guard !isTurning` 直接 return，用户感受就是「拖到一半自动松开」。
+    static func pageDeckDragAllowed(scrubSessionActive: Bool, scrubFraction: Double?) -> Bool {
+        !scrubSessionActive && scrubFraction == nil
+    }
+
     /// 拖动落点横坐标（页面 / 页脚坐标）→ 轨道比例 0...1。
     ///
     /// 轨道最左 = 0、最右 = 1：先把落点减去轨道左边缘，再除以轨道宽。
@@ -502,8 +510,9 @@ enum ReaderPageLayout {
     static let progressLabelHeight: CGFloat = 17
     /// 页码底边距页底的距离：原来靠 `offset(y: 10)` 下推，实际把页码顶出按钮带 0.7pt。
     static let footerLabelBottomGap: CGFloat = 8
-    /// 透明拖动层高度（视觉条只有 3pt，命中区 30pt）。
-    static let scrubHitHeight: CGFloat = 30
+    /// 透明拖动层高度（视觉条只有 3pt，命中区 48pt：手指向上/向下离开轨道后
+    /// 仍留在同一手势里，不再一出 30pt 条就断）。
+    static let scrubHitHeight: CGFloat = 48
 
     // MARK: 横向
     static let sideInset: CGFloat = 18
@@ -620,13 +629,41 @@ enum ReaderPageLayout {
                    width: trackWidth, height: ReaderPageLayout.progressLabelHeight)
         }
 
-        /// 30pt 透明拖动层：以轨道为中轴，但不许碰到正文（否则在正文上起手会被当成拖进度）。
+        /// 核心命中矩形（与轨道同宽）：纵向 48pt、以轨道为中轴，但不许碰到正文
+        /// （否则在正文上起手会被当成拖进度），底边停在内容底边之上 4pt。
+        /// 这是纯几何的保守基准（violations / 独立校验脚本直接断言它）；
+        /// 实际可起手的横向范围见 `scrubHitLayerRect`。
         var scrubHitRect: CGRect {
             let height = ReaderPageLayout.scrubHitHeight
             let lowestTop = textRect.maxY + 8
             let top = max(trackRect.midY - height / 2, lowestTop)
             let bottom = min(top + height, bottomAnchor - 4)
-            return CGRect(x: trackRect.minX, y: bottom - height, width: trackRect.width, height: height)
+            return CGRect(x: trackRect.minX, y: bottom - height,
+                          width: trackRect.width, height: height)
+        }
+
+        /// 实际命中层矩形：在核心矩形基础上横向铺满整页（x = 0、width = pageSize.width），
+        /// 手指左右滑出 210pt 轨道也不会离开可起手区域。
+        var scrubHitLayerRect: CGRect {
+            let core = scrubHitRect
+            return CGRect(x: 0, y: core.minY, width: pageSize.width, height: core.height)
+        }
+
+        /// 实际可起手拖动的横向分段：整页宽命中带扣掉左右两个 44pt 按钮所在的竖条。
+        /// 命中层是页脚 `ZStack` 的底层，按钮在上层本来就会优先接收点击；这里再把
+        /// 几何交叠也去掉，`violations` 才能继续断言「命中区不盖住按钮」。
+        var scrubHitRects: [CGRect] {
+            let band = scrubHitLayerRect
+            let leading = leadingButtonRect
+            let trailing = trailingButtonRect
+            let rects = [
+                CGRect(x: 0, y: band.minY, width: max(leading.minX, 0), height: band.height),
+                CGRect(x: leading.maxX, y: band.minY,
+                       width: max(trailing.minX - leading.maxX, 0), height: band.height),
+                CGRect(x: trailing.maxX, y: band.minY,
+                       width: max(pageSize.width - trailing.maxX, 0), height: band.height)
+            ]
+            return rects.filter { $0.width > 0.5 }
         }
 
         /// 底部浮层（Toast / 拖动预览）的横条：贴在按钮带内，不压正文。
@@ -665,7 +702,8 @@ enum ReaderPageLayout {
             if scrubHitRect.intersects(textRect) {
                 issues.append("进度拖动命中区侵入正文")
             }
-            if scrubHitRect.intersects(leadingButtonRect) || scrubHitRect.intersects(trailingButtonRect) {
+            for rect in scrubHitRects
+            where rect.intersects(leadingButtonRect) || rect.intersects(trailingButtonRect) {
                 issues.append("进度拖动命中区盖住按钮")
             }
             if scrubHitRect.maxY > bottomAnchor || scrubHitRect.minY < 0 {

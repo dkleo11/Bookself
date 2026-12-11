@@ -127,6 +127,10 @@ struct SelectableReaderText: View {
     var allowJustify: Bool = true
     /// 选区/菜单活跃时通知父视图：翻页拖拽必须让位给文字选择。
     var onInteractionActiveChange: (Bool) -> Void = { _ in }
+    /// 正文文本层是否接收触摸。拖动进度条期间由父视图置 false：手指从轨道
+    /// 移进正文时，UITextView 的选区 / 滚动 / 链接手势不会把拖动抢走；
+    /// 其余时间保持 true，长按选字与标注的既有路径不变。
+    var interactionEnabled: Bool = true
     /// 页内可点击的内部链接（目录章节、脚注等）。
     var links: [ReaderPageLink] = []
     /// 页内图片（含图注）；分页与渲染共用同一套尺寸。
@@ -326,6 +330,7 @@ struct SelectableReaderText: View {
             chapterStartOffset: chapterStartOffset,
             contentHeight: contentHeight,
             contentWidth: contentWidth,
+            interactionEnabled: interactionEnabled,
             fontSize: fontSize,
             lineSpacing: lineSpacing,
             tracking: tracking,
@@ -1135,6 +1140,8 @@ private struct SelectableReaderTextView: UIViewRepresentable {
     let chapterStartOffset: Int
     let contentHeight: CGFloat
     let contentWidth: CGFloat
+    /// 父视图拖动进度条时置 false：正文 UITextView 不接收触摸，避免抢手势。
+    let interactionEnabled: Bool
     let fontSize: CGFloat
     let lineSpacing: CGFloat
     let tracking: CGFloat
@@ -1203,6 +1210,7 @@ private struct SelectableReaderTextView: UIViewRepresentable {
         view.dataDetectorTypes = []
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.isUserInteractionEnabled = interactionEnabled
         handle.textView = view
         context.coordinator.textView = view
         context.coordinator.installHighlightTap(on: view)
@@ -1214,6 +1222,10 @@ private struct SelectableReaderTextView: UIViewRepresentable {
     func updateUIView(_ view: SelectableBodyTextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
+
+        // 进度条拖动期间关闭正文触摸：同一次拖动向上移进正文时，UITextView 的
+        // 选区 / 滚动 / 链接长按不会抢走手势；拖动结束后父视图立即恢复 true。
+        view.isUserInteractionEnabled = interactionEnabled
 
         // 尺寸/单双页切换可能改变 contentHeight：正文始终禁止竖向滚动。
         view.isScrollEnabled = false
