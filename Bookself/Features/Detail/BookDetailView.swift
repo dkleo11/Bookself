@@ -137,8 +137,15 @@ struct BookDetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .fullScreenCover(isPresented: $showReader) {
-            ReaderView(book: current)
-                .environmentObject(library)
+            // PDF 走独立的 PDFKit 阅读器（单页 / 连续、文本高亮 / 手划）；
+            // EPUB 继续走原来的文本重排 ReaderView。
+            if current.format == .pdf {
+                PDFReaderView(book: current)
+                    .environmentObject(library)
+            } else {
+                ReaderView(book: current)
+                    .environmentObject(library)
+            }
         }
         .task(id: current.id) {
             await refreshCacheState()
