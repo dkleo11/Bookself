@@ -282,4 +282,58 @@ final class IOSHomeP2Tests: XCTestCase {
         await cache.prefetch(coverName: name, maxPixel: 64)
         XCTAssertNotNil(cache.thumbnail(for: name, maxPixel: 64), "取消后必须还能重新加载")
     }
+
+    // MARK: - 标记已读完（详情页尾程入口 / 阅读器 100% 自动完成）
+
+    /// 未读完 → 已读完：记录完成前进度、进度置 1、文案变「已读完」。
+    func testMarkFinishedSnapshotsProgressAndSetsFinished() {
+        let store = LibraryStore()
+        var book = Book(title: "尾程测试", author: "作者", progress: 0.9)
+        book.id = UUID()
+        store.books = [book]
+
+        store.markFinished(book)
+
+        let finished = store.books.first { $0.id == book.id }
+        XCTAssertEqual(finished?.isFinished, true)
+        XCTAssertEqual(finished?.progress, 1)
+        XCTAssertEqual(finished?.progressBeforeFinish ?? 0, 0.9, accuracy: 0.0001,
+                       "取消已读完时要能恢复到完成前的进度")
+        XCTAssertEqual(finished?.progressText, "已读完", "已读完后不能再显示百分比")
+    }
+
+    /// 重复调用必须幂等：不覆盖 progressBeforeFinish，也不改回其他状态。
+    func testMarkFinishedIsIdempotent() {
+        let store = LibraryStore()
+        var book = Book(title: "幂等测试", author: "作者", progress: 0.88)
+        book.id = UUID()
+        store.books = [book]
+
+        store.markFinished(book)
+        store.markFinished(book)
+        store.markFinished(book)
+
+        let finished = store.books.first { $0.id == book.id }
+        XCTAssertEqual(finished?.progressBeforeFinish ?? 0, 0.88, accuracy: 0.0001,
+                       "重复标记不能把完成前进度改写成 1.0")
+        XCTAssertEqual(finished?.isFinished, true)
+        XCTAssertEqual(finished?.progress, 1)
+    }
+
+    /// 已经读完的书再调用：原样返回，保留原来的 progress / progressBeforeFinish。
+    func testMarkFinishedLeavesAlreadyFinishedBookUntouched() {
+        let store = LibraryStore()
+        var book = Book(title: "已读完测试", author: "作者", progress: 0.55,
+                        isFinished: true, progressBeforeFinish: 0.55)
+        book.id = UUID()
+        store.books = [book]
+
+        store.markFinished(book)
+
+        let unchanged = store.books.first { $0.id == book.id }
+        XCTAssertEqual(unchanged?.isFinished, true)
+        XCTAssertEqual(unchanged?.progress ?? 0, 0.55, accuracy: 0.0001,
+                       "已读完的书不应被强制改成 progress = 1")
+        XCTAssertEqual(unchanged?.progressBeforeFinish ?? 0, 0.55, accuracy: 0.0001)
+    }
 }

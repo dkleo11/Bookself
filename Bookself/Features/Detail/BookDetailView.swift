@@ -103,6 +103,10 @@ struct BookDetailView: View {
                         downloadButton
                     }
 
+                    if showsFinishPrompt {
+                        finishPromptButton
+                    }
+
                     if !current.blurb.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("简介")
@@ -272,6 +276,44 @@ struct BookDetailView: View {
         }
         .buttonStyle(.plain)
         .disabled(isDownloading)
+    }
+
+    /// 读到尾声（>85%）但还没标记完成时的入口：只差最后一步，替用户收尾。
+    private var showsFinishPrompt: Bool {
+        !current.isFinished && current.progress > 0.85
+    }
+
+    /// 与「下载到本机」同节奏的官方玻璃胶囊；勾选图标用强调色点题，
+    /// 文字仍用 `.primary`（强调色偏亮，浅色模式下不适合正文）。
+    private var finishPromptButton: some View {
+        VStack(spacing: 8) {
+            Text("已经读到这里，标记为已读完？")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                // 标题只作视觉提示；VoiceOver 的语义放在按钮自身的 label/hint。
+                .accessibilityHidden(true)
+
+            Button {
+                toggleFinished()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(BooksTheme.accent)
+                    Text("标记为已读完")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 46)
+                .modifier(OfficialGlassCapsule(interactive: true))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("标记为已读完")
+            .accessibilityHint("已经读到这里，标记后进度记为 100%，书库显示「已读完」")
+        }
+        .padding(.top, 2)
     }
 
     private var actionTitle: String {

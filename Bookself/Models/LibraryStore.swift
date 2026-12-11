@@ -579,6 +579,27 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    /// 幂等地标记「已读完」：进度到 100% 自动完成与详情页尾程 CTA 都走这里。
+    ///
+    /// 已经读完时直接返回，既不会把上一次的 `progressBeforeFinish` 改成 1.0，
+    /// 也不会重复写盘 / 触发首页同步。未读完时与 `toggleFinished` 的完成分支
+    /// 完全一致：先记下完成前进度，再把进度记为 100% 并打完成时间戳。
+    func markFinished(_ book: Book) {
+        guard let idx = books.firstIndex(where: { $0.id == book.id }) else { return }
+        guard !books[idx].isFinished else { return }
+        books[idx].progressBeforeFinish = books[idx].progress
+        books[idx].isFinished = true
+        books[idx].progress = 1
+        // 与 toggleFinished 相同：普通翻页不碰完成状态时间戳，只有这里写。
+        setFinishedStateDate(books[idx].id, Date())
+        let isServer = books[idx].originResolved == .server
+        save()
+        if isServer {
+            Task { [weak self] in await self?.publishLocalHomeIndexChange() }
+            scheduleHomeSync(delay: 0)
+        }
+    }
+
     // MARK: - Finished-state timestamp (per book)
 
     /// 每本书「已读完状态」的最后修改时间。iOS 的 `Book` 模型（不在本次改动

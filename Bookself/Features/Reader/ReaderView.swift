@@ -127,6 +127,17 @@ struct ReaderContentsTabState: Equatable {
     mutating func select(_ tab: ReaderContentsTab) { selected = tab }
 }
 
+/// 阅读器自动完成的纯判定：进度真正到 100% 且这本书还没标记已读完时才触发。
+///
+/// 抽成无状态逻辑便于单测，也明确排除 NaN/∞；真正的「只写一次」由
+/// `LibraryStore.markFinished` 的幂等 guard 兜底，已读完的书再翻到末页不会重复写。
+enum ReaderCompletionLogic {
+    static func shouldAutoFinish(progress: Double, isFinished: Bool) -> Bool {
+        guard !isFinished, progress.isFinite else { return false }
+        return progress >= 1.0
+    }
+}
+
 /// Reader screen modelled on Apple Books (Leo's device screenshots):
 /// - iPhone: single page, 48pt margins, running-head in the chrome, page label at bottom.
 /// - iPad landscape: two-page spread with running heads, per-page numbers and a gutter progress bar.
@@ -1687,6 +1698,14 @@ struct ReaderView: View {
         UserDefaults.standard.set(index, forKey: pageProgressKey)
         let progress = Double(index + 1) / Double(max(pages.count, 1))
         library.markOpened(book, progress: progress)
+        // 只有真实用户翻页会走到这里（恢复落页 / 重排 / 拖动预览都被
+        // canPersistProgress 挡掉）。读到最后一页即自动完成；已读完时
+        // markFinished 直接返回，不会因为重复翻到末页而循环写盘。
+        let isFinished = library.books.first(where: { $0.id == book.id })?.isFinished
+            ?? book.isFinished
+        if ReaderCompletionLogic.shouldAutoFinish(progress: progress, isFinished: isFinished) {
+            library.markFinished(book)
+        }
         // 本机记录随翻页即时落盘（纯本地文件，断网也不丢）；服务器记录只在退出 /
         // 进后台时写，避免每翻一页一次 SMB 往返。
         let route = RecordRouter.route(for: book)

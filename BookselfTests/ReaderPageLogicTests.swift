@@ -1147,4 +1147,17 @@ final class ReaderPageLogicTests: XCTestCase {
         XCTAssertEqual(orangePixels(in: withoutIcon, rect: anchor.rect), 0,
                        "清空锚点后图标必须消失（颜色来自绘制层而不是正文）")
     }
+
+    // MARK: - 100% 自动完成判定
+
+    /// 真正到 100% 且未读完才自动完成；已读完、差一页、坏数据都不能触发。
+    func testAutoFinishOnlyAtFullProgressAndNotFinished() {
+        XCTAssertTrue(ReaderCompletionLogic.shouldAutoFinish(progress: 1.0, isFinished: false))
+        XCTAssertFalse(ReaderCompletionLogic.shouldAutoFinish(progress: 0.999, isFinished: false))
+        XCTAssertFalse(ReaderCompletionLogic.shouldAutoFinish(progress: 0.85, isFinished: false))
+        XCTAssertFalse(ReaderCompletionLogic.shouldAutoFinish(progress: 1.0, isFinished: true),
+                       "已读完再翻到末页不能重复标记")
+        XCTAssertFalse(ReaderCompletionLogic.shouldAutoFinish(progress: .nan, isFinished: false))
+        XCTAssertFalse(ReaderCompletionLogic.shouldAutoFinish(progress: .infinity, isFinished: false))
+    }
 }
