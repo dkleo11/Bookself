@@ -2475,7 +2475,7 @@ struct ReaderView: View {
         DragGesture(minimumDistance: 8,
                     coordinateSpace: .named(ReaderPageLogic.scrubCoordinateSpaceName))
             .onChanged { handleScrubChanged($0, trackRect: trackRect) }
-            .onEnded { handleScrubEnded($0) }
+            .onEnded { handleScrubEnded($0, trackRect: trackRect) }
     }
 
     private var progressFraction: Double {
@@ -2574,6 +2574,14 @@ struct ReaderView: View {
     }
 
     private func handleScrubChanged(_ value: DragGesture.Value, trackRect: CGRect) {
+        // 旋转 / 首布局瞬间轨道可能变成 0 宽：此时没有可映射的落点，
+        // 直接忽略本次拖动，不进入预览；若拖动中途宽度归零，同时清掉
+        // 预览状态，避免松手时拿旧比例或 0 兜底去提交（会误跳首页）。
+        guard trackRect.width.isFinite, trackRect.width > 0 else {
+            scrubFraction = nil
+            scrubPrePage = nil
+            return
+        }
         guard !isTurning, !isSettling, !textInteractionActive, !scrubCanceled else { return }
         let dx = value.translation.width
         let dy = value.translation.height
@@ -2598,14 +2606,16 @@ struct ReaderView: View {
         )
     }
 
-    private func handleScrubEnded(_ value: DragGesture.Value) {
+    private func handleScrubEnded(_ value: DragGesture.Value, trackRect: CGRect) {
         let fraction = scrubFraction
         let pre = scrubPrePage
         let canceled = scrubCanceled
         scrubFraction = nil
         scrubPrePage = nil
         scrubCanceled = false
-        // 取消（竖滑）或从未进入预览：不跳。
+        // 0 宽轨道没有有效映射：只清理状态，绝不把纯函数的 0 兜底当成
+        // 0% 提交（否则松手会误跳首页）。取消（竖滑）或从未进入预览也不跳。
+        guard trackRect.width.isFinite, trackRect.width > 0 else { return }
         guard !canceled, let fraction, let pre else { return }
         commitScrub(fraction: fraction, prePage: pre)
     }

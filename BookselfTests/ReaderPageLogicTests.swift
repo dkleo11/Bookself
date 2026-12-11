@@ -452,6 +452,21 @@ final class ReaderPageLogicTests: XCTestCase {
         XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 195, trackMinX: .infinity, trackWidth: 210), 0)
     }
 
+    /// 0 宽（旋转 / 首布局瞬间）必须被调用方忽略，而不是当成合法的 0% 提交。
+    /// 纯函数 `scrubFraction` 对 0 宽只能返回数值安全的 0；真正阻止「误跳首页」的是
+    /// `ReaderView.handleScrubChanged` / `handleScrubEnded` 里的
+    /// `guard trackRect.width > 0`：0 宽时不进入预览，松手也不 `commitScrub`。
+    /// 这条用例锁住纯函数的 0 兜底契约，同时说明为什么 View 层不能省掉这个 guard——
+    /// 若把 0 直接喂给 `scrubTargetIndex`，就会得到 0 基第 0 页（首页）。
+    func testDegenerateTrackWidthReturnsZeroButCallerMustNotCommit() {
+        let fraction = ReaderPageLogic.scrubFraction(locationX: 195, trackMinX: 90, trackWidth: 0)
+        XCTAssertEqual(fraction, 0)
+        XCTAssertEqual(ReaderPageLogic.scrubTargetIndex(fraction: fraction, pageCount: 200), 0,
+                       "0 宽只是数值兜底；View 层已 guard，不会拿这个 0 去提交首页")
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 195, trackMinX: 90, trackWidth: .nan), 0)
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 195, trackMinX: 90, trackWidth: -.infinity), 0)
+    }
+
     // MARK: - 双页页脚页码（iPad 横屏）
 
     /// 正常跨页：取左页 147，两页可见时显示范围 147–148 / 340。
