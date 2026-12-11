@@ -18,6 +18,14 @@ final class RecordSyncCoreTests: XCTestCase {
         var preferScalarsCount = 0
         var overrideOnLoadCall: Int?
         var overrideRecord: BookRecord?
+        /// 删除墓碑（零字节文件）的服务器 mtime；非 nil 时 `recordTombstone` 报墓碑。
+        /// 复刻 `SidecarStore.recordTombstone`：区分「文件缺失」与「空文件墓碑」。
+        var tombstoneAt: Date?
+        var failOnTombstoneProbe: Error?
+        /// `deleteRecord` 写墓碑时用的服务器时间 / 是否失败 / 被调用次数。
+        var deleteStamp = Date(timeIntervalSince1970: 3_000_000)
+        var failOnDelete = false
+        var deleteCount = 0
         /// 复刻 `SidecarStore.saveRecord` 的 write-then-LWW：服务器那份 `updatedAt`
         /// 更晚时，标量会被换回服务器旧值。用来证明 push 路径没有走这条 LWW。
         var savesUseServerLWW = false
@@ -31,9 +39,24 @@ final class RecordSyncCoreTests: XCTestCase {
             return current
         }
 
+        func recordTombstone(bookKey: String) async throws -> RecordTombstoneProbe {
+            if let failOnTombstoneProbe { throw failOnTombstoneProbe }
+            if let tombstoneAt { return .tombstone(modifiedAt: tombstoneAt) }
+            return current == nil ? .absent : .alive
+        }
+
+        func deleteRecord(bookKey: String) async -> Bool {
+            guard !failOnDelete else { return false }
+            deleteCount += 1
+            current = nil
+            tombstoneAt = deleteStamp
+            return true
+        }
+
         func saveRecord(_ record: BookRecord) async throws {
             if let failOnSave { throw failOnSave }
             saveCount += 1
+            tombstoneAt = nil
             if savesUseServerLWW, let current {
                 // SidecarStore.saveRecord 的二次裁决：远端 updatedAt 更晚 → 标量取远端。
                 self.current = SidecarStore.recordForSave(local: record, remote: current)
@@ -46,6 +69,7 @@ final class RecordSyncCoreTests: XCTestCase {
             if let failOnSave { throw failOnSave }
             preferScalarsCount += 1
             saveCount += 1
+            tombstoneAt = nil
             if savesUseServerLWW, let existing = current {
                 current = SidecarStore.recordPreferringScalars(local: record, remote: existing)
             } else {
@@ -55,6 +79,9 @@ final class RecordSyncCoreTests: XCTestCase {
 
         func setFailOnSave(_ error: Error?) { failOnSave = error }
         func setFailOnLoad(_ error: Error?) { failOnLoad = error }
+        func setFailOnDelete(_ failed: Bool) { failOnDelete = failed }
+        func setTombstone(at date: Date?) { tombstoneAt = date; current = nil }
+        func setFailOnTombstoneProbe(_ error: Error?) { failOnTombstoneProbe = error }
         func setSavesUseServerLWW(_ enabled: Bool) { savesUseServerLWW = enabled }
         func setOverride(onLoadCall call: Int, record: BookRecord) {
             overrideOnLoadCall = call
@@ -159,6 +186,289 @@ final class RecordSyncCoreTests: XCTestCase {
         XCTAssertTrue(wroteRemote)
         XCTAssertEqual(result.progress, 0.3)
         XCTAssertEqual(meta.bases["key"]?.progress ?? -1, 0.3)
+    }
+
+    // MARK: - 整记录墓碑（一次性压制）
+
+    /// 墓碑 mtime。`makeSyncer` 的 now() 从 3_000_001 起；墓碑放在更早的 1_900_000，
+    /// 让「删除后重新阅读」重建写入的时间戳不会倒挂。
+    private static let tombstoneTime = Date(timeIntervalSince1970: 1_900_000)
+
+    /// 墓碑 + 早于墓碑的 pending：删除前的旧进度不能推上去，墓碑保持原样，
+    /// 本机 pending 保留（将来重读可重建），baseline 不推进。
+    func testTombstoneSuppressesOlderPending() async {
+        let remote = FakeRemote(current: nil)
+        await remote.setTombstone(at: Self.tombstoneTime)
+        let meta = MemMeta()
+        let old = record(
+            progress: 0.4, page: 4, locator: "page:4",
+            updatedAt: Self.tombstoneTime.addingTimeInterval(-60)
+        )
+        meta.pendings["key"] = PendingEdit(record: old, reason: "offline", stagedAt: old.updatedAt)
+        let syncer = makeSyncer(remote, meta)
+
+        let outcome = await syncer.retryPending(bookKey: "key")
+
+        guard case let .notSyncable(reason) = outcome else {
+            return XCTFail("expected notSyncable, got \(outcome)")
+        }
+        XCTAssertTrue(reason.contains("已删除"), reason)
+        let saveCount = await remote.saveCount
+        let remoteNow = await remote.current
+        let tombstone = await remote.tombstoneAt
+        XCTAssertEqual(saveCount, 0, "旧进度不能被写回服务器")
+        XCTAssertNil(remoteNow, "墓碑不能被覆盖")
+        XCTAssertNotNil(tombstone, "墓碑本身要保留")
+        XCTAssertEqual(meta.pendings["key"]?.record.page, 4, "本机 pending 不能丢")
+        XCTAssertNil(meta.bases["key"], "压制时不能推进 baseline")
+    }
+
+    /// 墓碑 + 内容时间明显晚于墓碑（删除后重新阅读）：允许覆盖墓碑重建记录。
+    func testTombstoneAllowsNewerPendingToRebuild() async {
+        let remote = FakeRemote(current: nil)
+        await remote.setTombstone(at: Self.tombstoneTime)
+        let meta = MemMeta()
+        let fresh = record(
+            progress: 0.8, page: 8, locator: "page:8",
+            updatedAt: Self.tombstoneTime.addingTimeInterval(10)
+        )
+        meta.pendings["key"] = PendingEdit(record: fresh, reason: "offline", stagedAt: fresh.updatedAt)
+        let syncer = makeSyncer(remote, meta)
+
+        let outcome = await syncer.retryPending(bookKey: "key")
+
+        guard case let .synchronized(result, wroteRemote) = outcome, wroteRemote else {
+            return XCTFail("expected push, got \(outcome)")
+        }
+        XCTAssertEqual(result.page, 8)
+        let saved = await remote.current
+        let tombstone = await remote.tombstoneAt
+        let saveCount = await remote.saveCount
+        XCTAssertEqual(saved?.page, 8, "删除后重读的新进度要能重建记录")
+        XCTAssertNil(tombstone, "覆盖墓碑后不再有墓碑")
+        XCTAssertEqual(saveCount, 1)
+        XCTAssertNil(meta.pendings["key"], "推送成功后清 pending")
+        XCTAssertEqual(meta.bases["key"]?.page, 8, "重建后推进 baseline")
+    }
+
+    /// ±2s 窗口：本机时间只比墓碑 mtime 晚 1.5s（NTP 抖动 / 同秒写入）仍按旧副本压制。
+    func testTombstoneGracePeriodSuppressesClockSkewedContent() async {
+        let remote = FakeRemote(current: nil)
+        await remote.setTombstone(at: Self.tombstoneTime)
+        let meta = MemMeta()
+        let syncer = makeSyncer(remote, meta)
+        let skewed = record(
+            progress: 0.5, page: 5, locator: "page:5",
+            updatedAt: Self.tombstoneTime.addingTimeInterval(1.5)
+        )
+
+        let outcome = await syncer.sync(bookKey: "key", local: skewed)
+
+        guard case .notSyncable = outcome else {
+            return XCTFail("expected notSyncable within grace period, got \(outcome)")
+        }
+        let saveCount = await remote.saveCount
+        XCTAssertEqual(saveCount, 0)
+    }
+
+    /// ±2s 边界：恰好 mtime + 2s 仍算旧副本（判据是严格大于窗口）。
+    func testTombstoneWindowBoundaryIsStillSuppressed() async {
+        let remote = FakeRemote(current: nil)
+        await remote.setTombstone(at: Self.tombstoneTime)
+        let meta = MemMeta()
+        let syncer = makeSyncer(remote, meta)
+        let boundary = record(
+            progress: 0.5, page: 5, locator: "page:5",
+            updatedAt: Self.tombstoneTime.addingTimeInterval(2)
+        )
+
+        let outcome = await syncer.sync(bookKey: "key", local: boundary)
+
+        guard case .notSyncable = outcome else {
+            return XCTFail("expected notSyncable at boundary, got \(outcome)")
+        }
+        let saveCount = await remote.saveCount
+        XCTAssertEqual(saveCount, 0)
+    }
+
+    /// 远端文件缺失（不是墓碑）：首推照常允许，不能被误当成墓碑压制。
+    func testMissingRecordFileIsNotTreatedAsTombstone() async {
+        let remote = FakeRemote(current: nil)
+        let meta = MemMeta()
+        let syncer = makeSyncer(remote, meta)
+        let local = record(
+            progress: 0.2, page: 2, locator: "page:2",
+            updatedAt: Date(timeIntervalSince1970: 1_000)
+        )
+
+        let outcome = await syncer.sync(bookKey: "key", local: local)
+
+        guard case let .synchronized(_, wroteRemote) = outcome, wroteRemote else {
+            return XCTFail("expected first push, got \(outcome)")
+        }
+        let saveCount = await remote.saveCount
+        let saved = await remote.current
+        let tombstone = await remote.tombstoneAt
+        XCTAssertEqual(saveCount, 1, "文件缺失不是墓碑，必须能首推")
+        XCTAssertEqual(saved?.page, 2)
+        XCTAssertNil(tombstone)
+        XCTAssertEqual(meta.bases["key"]?.page, 2)
+    }
+
+    /// 墓碑探测失败（网络 / 权限）：拿不到证据必须保守压制，不能当「没有墓碑」放行。
+    func testTombstoneProbeFailureIsSuppressed() async {
+        let remote = FakeRemote(current: nil)
+        await remote.setTombstone(at: Self.tombstoneTime)
+        await remote.setFailOnTombstoneProbe(URLError(.networkConnectionLost))
+        let meta = MemMeta()
+        let old = record(
+            progress: 0.4, page: 4, locator: "page:4",
+            updatedAt: Self.tombstoneTime.addingTimeInterval(-60)
+        )
+        meta.pendings["key"] = PendingEdit(record: old, reason: "offline", stagedAt: old.updatedAt)
+        let syncer = makeSyncer(remote, meta)
+
+        let outcome = await syncer.retryPending(bookKey: "key")
+
+        guard case .notSyncable = outcome else {
+            return XCTFail("expected conservative notSyncable, got \(outcome)")
+        }
+        let saveCount = await remote.saveCount
+        let remoteNow = await remote.current
+        XCTAssertEqual(saveCount, 0, "探测失败不能放行旧副本")
+        XCTAssertNil(remoteNow)
+        XCTAssertEqual(meta.pendings["key"]?.record.page, 4, "pending 原样保留")
+    }
+
+    /// 打开书：墓碑且本机副本早于墓碑 → 不返回旧进度（否则阅读器恢复旧页，
+    /// 下一次保存 / 标注重放会把删除记录推回去复活）。
+    func testOpenTombstonedBookDoesNotReturnOldPending() {
+        let old = record(
+            progress: 0.6, page: 6, locator: "page:6",
+            updatedAt: Self.tombstoneTime.addingTimeInterval(-30)
+        )
+
+        XCTAssertNil(
+            ReaderSyncCoordinator.openRecordWhenRemoteMissing(
+                pending: old,
+                tombstone: .tombstone(modifiedAt: Self.tombstoneTime)
+            ),
+            "墓碑前产生的旧进度不能交给阅读器"
+        )
+    }
+
+    /// 打开书：只有本机内容晚于墓碑 mtime + 2s 才允许拿到 pending（删除后重新阅读）。
+    func testOpenTombstonedBookAllowsRebuildOnlyAfterWindow() {
+        let boundary = record(
+            progress: 0.7, page: 7, locator: "page:7",
+            updatedAt: Self.tombstoneTime.addingTimeInterval(2)
+        )
+        let fresh = record(
+            progress: 0.8, page: 8, locator: "page:8",
+            updatedAt: Self.tombstoneTime.addingTimeInterval(2.5)
+        )
+
+        XCTAssertNil(
+            ReaderSyncCoordinator.openRecordWhenRemoteMissing(
+                pending: boundary,
+                tombstone: .tombstone(modifiedAt: Self.tombstoneTime)
+            ),
+            "窗口内仍按旧副本压制"
+        )
+        XCTAssertEqual(
+            ReaderSyncCoordinator.openRecordWhenRemoteMissing(
+                pending: fresh,
+                tombstone: .tombstone(modifiedAt: Self.tombstoneTime)
+            )?.page,
+            8,
+            "删除后重新读出的新进度可以重建"
+        )
+    }
+
+    /// 打开书：文件缺失 / 非墓碑损坏照旧交回本机副本；探测失败按墓碑保守处理；
+    /// 墓碑缺 mtime（拿不到删除时间）也不放行。
+    func testOpenRecordWhenRemoteStateIsNotAConfirmedTombstone() {
+        let old = record(progress: 0.5, page: 5, locator: "page:5")
+
+        XCTAssertEqual(
+            ReaderSyncCoordinator.openRecordWhenRemoteMissing(pending: old, tombstone: .absent)?.page,
+            5
+        )
+        XCTAssertEqual(
+            ReaderSyncCoordinator.openRecordWhenRemoteMissing(pending: old, tombstone: .alive)?.page,
+            5
+        )
+        XCTAssertNil(
+            ReaderSyncCoordinator.openRecordWhenRemoteMissing(pending: old, tombstone: nil),
+            "探测失败没有证据，保守不恢复"
+        )
+        XCTAssertNil(
+            ReaderSyncCoordinator.openRecordWhenRemoteMissing(
+                pending: old,
+                tombstone: .tombstone(modifiedAt: nil)
+            ),
+            "mtime 不可用同样保守压制"
+        )
+    }
+
+    /// deleteRecord：墓碑写成功后才清本机 pending / baseline。
+    func testDeleteRecordWritesTombstoneAndClearsLocalCopies() async {
+        let existing = record(
+            progress: 0.7, page: 7, locator: "page:7",
+            updatedAt: Date(timeIntervalSince1970: 2_000)
+        )
+        let remote = FakeRemote(current: existing)
+        let meta = MemMeta()
+        meta.bases["key"] = existing
+        meta.pendings["key"] = PendingEdit(record: existing, reason: "offline", stagedAt: existing.updatedAt)
+
+        let deleted = await RecordDeletionCore.delete(
+            bookKey: "key", remote: remote, meta: meta
+        )
+
+        XCTAssertTrue(deleted)
+        let deleteCount = await remote.deleteCount
+        let remoteNow = await remote.current
+        let tombstone = await remote.tombstoneAt
+        XCTAssertEqual(deleteCount, 1, "必须写一次墓碑")
+        XCTAssertNil(remoteNow, "删除后远端不再返回记录")
+        XCTAssertNotNil(tombstone)
+        XCTAssertNil(meta.bases["key"], "baseline 必须清")
+        XCTAssertNil(meta.pendings["key"], "pending 必须清")
+    }
+
+    /// deleteRecord：墓碑写失败时本机副本原样保留（否则既没墓碑、也丢唯一一份进度）。
+    func testDeleteRecordFailureKeepsLocalCopies() async {
+        let existing = record(
+            progress: 0.7, page: 7, locator: "page:7",
+            updatedAt: Date(timeIntervalSince1970: 2_000)
+        )
+        let remote = FakeRemote(current: existing)
+        await remote.setFailOnDelete(true)
+        let meta = MemMeta()
+        meta.bases["key"] = existing
+        meta.pendings["key"] = PendingEdit(record: existing, reason: "offline", stagedAt: existing.updatedAt)
+
+        let deleted = await RecordDeletionCore.delete(
+            bookKey: "key", remote: remote, meta: meta
+        )
+
+        XCTAssertFalse(deleted)
+        let reduceCount = await remote.deleteCount
+        XCTAssertEqual(reduceCount, 0, "失败时不应假装写过墓碑")
+        XCTAssertEqual(meta.bases["key"]?.page, 7, "本机 baseline 必须保留")
+        XCTAssertEqual(meta.pendings["key"]?.record.page, 7, "本机 pending 必须保留")
+    }
+
+    /// 拉取侧：零字节指纹 = 墓碑（清 baseline），缺失 / 正常记录不是。
+    func testPullGateOnlyTreatsZeroByteStampAsTombstone() {
+        XCTAssertTrue(
+            RecordPullGate.isTombstone(RemoteFileStamp(modifiedAt: 1_900_000, byteCount: 0))
+        )
+        XCTAssertFalse(
+            RecordPullGate.isTombstone(RemoteFileStamp(modifiedAt: 1_900_000, byteCount: 42))
+        )
+        XCTAssertFalse(RecordPullGate.isTombstone(nil), "目录列表失败不能当墓碑")
     }
 
     func testOnlyLocalChangedFastForwards() async {
