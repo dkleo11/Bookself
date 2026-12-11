@@ -403,6 +403,55 @@ final class ReaderPageLogicTests: XCTestCase {
         XCTAssertEqual(ReaderPageLogic.scrubTargetIndex(fraction: 1.8, pageCount: 200), 199)
     }
 
+    /// 轨道最左 = 0、最右 = 1；落点是页面坐标，必须先减去轨道左边缘再除以轨道宽。
+    /// 旧实现 `location.x / trackWidth` 在 0 偏移的轨道上碰巧正确，所以这条基线
+    /// 一直没暴露问题；真正的回归在下面的居中轨道用例。
+    func testScrubFractionMapsTrackEndsToZeroAndOne() {
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 0, trackMinX: 0, trackWidth: 200), 0)
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 100, trackMinX: 0, trackWidth: 200), 0.5)
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 200, trackMinX: 0, trackWidth: 200), 1)
+    }
+
+    /// iPhone 竖屏（页宽 390）：轨道 210 居中、左边缘 90。
+    /// 修复前轨道中点 195 已是 195/210 = 0.93，再往右 15pt 就 ≥1 → 松手跳最后一页。
+    func testScrubFractionSubtractsCenteredTrackOriginOnPhone() {
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 90, trackMinX: 90, trackWidth: 210), 0,
+                       "轨道最左 = 0")
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 195, trackMinX: 90, trackWidth: 210), 0.5,
+                       "页面中点必须落在轨道中点")
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 300, trackMinX: 90, trackWidth: 210), 1,
+                       "轨道最右 = 1")
+
+        // 从轨道中点起手向右拖 12pt：比例只到 0.557，落在中间页，绝不是最后一页。
+        let fraction = ReaderPageLogic.scrubFraction(locationX: 207, trackMinX: 90, trackWidth: 210)
+        XCTAssertEqual(ReaderPageLogic.scrubTargetIndex(fraction: fraction, pageCount: 200), 111)
+        // 轨道最右落点仍然能直接到最后一页（点条定位语义保留）。
+        XCTAssertEqual(
+            ReaderPageLogic.scrubTargetIndex(
+                fraction: ReaderPageLogic.scrubFraction(locationX: 300, trackMinX: 90, trackWidth: 210),
+                pageCount: 200
+            ),
+            199
+        )
+    }
+
+    /// iPad 横屏双页：整页 1024pt，轨道仍 210 居中、左边缘 407。
+    /// 修复前 407/210 = 1.94，命中区里任何落点都夹成 1 → 每次拖动都跳全书结尾。
+    func testScrubFractionSubtractsSpreadTrackOrigin() {
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 407, trackMinX: 407, trackWidth: 210), 0)
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 512, trackMinX: 407, trackWidth: 210), 0.5)
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 617, trackMinX: 407, trackWidth: 210), 1)
+    }
+
+    /// 手指滑出轨道两侧时夹到 0 / 1；退化宽度与非法坐标不能产生 NaN 或翻到结尾。
+    func testScrubFractionClampsOutsideTrackAndDegenerateWidth() {
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: -40, trackMinX: 90, trackWidth: 210), 0)
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 400, trackMinX: 90, trackWidth: 210), 1)
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 195, trackMinX: 90, trackWidth: 0), 0)
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: .nan, trackMinX: 90, trackWidth: 210), 0)
+        XCTAssertEqual(ReaderPageLogic.scrubFraction(locationX: 195, trackMinX: .infinity, trackWidth: 210), 0)
+    }
+
     // MARK: - 双页页脚页码（iPad 横屏）
 
     /// 正常跨页：取左页 147，两页可见时显示范围 147–148 / 340。

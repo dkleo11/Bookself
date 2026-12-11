@@ -302,6 +302,10 @@ enum ReaderPageLogic {
 
     // MARK: 进度条拖动
 
+    /// 页脚命中层与进度条轨道共用的命名坐标空间（原点 = 整页左上角）。
+    /// `Box.trackRect` 也是同一套页面坐标，二者必须成对使用。
+    static let scrubCoordinateSpaceName = "readerFooter"
+
     /// 是否进入进度「预览」：水平方向要过阈值，且横向位移明显大于纵向。
     /// 空点（位移几乎为 0）与竖滑都不进入预览。
     static func shouldBeginScrub(dx: CGFloat, dy: CGFloat, threshold: CGFloat = 12) -> Bool {
@@ -312,6 +316,22 @@ enum ReaderPageLogic {
     /// 拖动途中若纵向占优（用户在竖滑），应取消本次拖动、不提交跳页。
     static func shouldCancelScrub(dx: CGFloat, dy: CGFloat) -> Bool {
         abs(dy) > max(abs(dx) * 1.2, 14)
+    }
+
+    /// 拖动落点横坐标（页面 / 页脚坐标）→ 轨道比例 0...1。
+    ///
+    /// 轨道最左 = 0、最右 = 1：先把落点减去轨道左边缘，再除以轨道宽。
+    /// 旧实现直接用 `location.x / trackWidth`（见 `handleScrubChanged`），而命中层经
+    /// `.position(...)` 后手势拿到的 `location` 是**整页**坐标，分母却只有 210pt 的
+    /// 轨道宽：iPhone 竖屏轨道左边缘在 x≈90，落点一过 x=210 比例就 ≥1 被夹成 1；
+    /// iPad 横屏（整页 1024、轨道左边缘≈407）更是任何落点都 ≥1 —— 于是一向右拖
+    /// 就提交到最后一页。落点在轨道外时夹到 0 / 1。
+    static func scrubFraction(locationX: CGFloat, trackMinX: CGFloat, trackWidth: CGFloat) -> Double {
+        guard locationX.isFinite, trackMinX.isFinite, trackWidth.isFinite, trackWidth > 0 else {
+            return 0
+        }
+        let fraction = (locationX - trackMinX) / trackWidth
+        return Double(min(max(fraction, 0), 1))
     }
 
     static func progressFillWidth(trackWidth: CGFloat, fraction: Double) -> CGFloat {

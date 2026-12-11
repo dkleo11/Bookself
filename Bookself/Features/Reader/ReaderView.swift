@@ -2315,7 +2315,7 @@ struct ReaderView: View {
                     .frame(width: box.scrubHitRect.width, height: box.scrubHitRect.height)
                     .contentShape(Rectangle())
                     .position(x: box.scrubHitRect.midX, y: box.scrubHitRect.midY)
-                    .gesture(scrubGesture(trackWidth: box.trackRect.width))
+                    .gesture(scrubGesture(trackRect: box.trackRect))
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("阅读进度")
                     .accessibilityValue(footerPageLabelText(spread: spread))
@@ -2359,6 +2359,10 @@ struct ReaderView: View {
                 .position(x: box.footerBand.midX, y: box.footerBand.midY)
         }
         .frame(width: box.pageSize.width, height: box.pageSize.height, alignment: .topLeading)
+        // 轨道的 `Box` 矩形、进度条视觉与命中层都按整页坐标 `.position(...)`。
+        // 给页脚命名坐标空间后，拖动落点与 `trackRect` 处在同一套坐标里，
+        // `scrubFraction` 减去轨道左边缘就能得到「轨道最左 = 0 / 最右 = 1」。
+        .coordinateSpace(name: ReaderPageLogic.scrubCoordinateSpaceName)
     }
 
     private var footerButtons: some View {
@@ -2462,10 +2466,16 @@ struct ReaderView: View {
     }
 
     /// 进度条拖动手势（命中层由调用方给足触摸高度）。
-    private func scrubGesture(trackWidth: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 8, coordinateSpace: .local)
-            .onChanged { handleScrubChanged($0, trackWidth: trackWidth) }
-            .onEnded { handleScrubEnded($0, trackWidth: trackWidth) }
+    ///
+    /// 坐标空间必须是页脚命名空间：命中层经 `.position(...)` 后 `.local` 是整页
+    /// （`.position` 包装视图铺满父容器），而 `trackRect` 只有 210pt 宽；旧代码
+    /// 拿整页横坐标除以轨道宽，向右一拖就夹到 1（最后一页）。`scrubFraction`
+    /// 在命名空间里再减去 `trackRect.minX`，落点严格对应可见轨道。
+    private func scrubGesture(trackRect: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 8,
+                    coordinateSpace: .named(ReaderPageLogic.scrubCoordinateSpaceName))
+            .onChanged { handleScrubChanged($0, trackRect: trackRect) }
+            .onEnded { handleScrubEnded($0) }
     }
 
     private var progressFraction: Double {
@@ -2563,7 +2573,7 @@ struct ReaderView: View {
         )
     }
 
-    private func handleScrubChanged(_ value: DragGesture.Value, trackWidth: CGFloat) {
+    private func handleScrubChanged(_ value: DragGesture.Value, trackRect: CGRect) {
         guard !isTurning, !isSettling, !textInteractionActive, !scrubCanceled else { return }
         let dx = value.translation.width
         let dy = value.translation.height
@@ -2580,11 +2590,15 @@ struct ReaderView: View {
             scrubFraction = nil
             return
         }
-        let width = max(trackWidth, 1)
-        scrubFraction = min(max(Double(value.location.x / width), 0), 1)
+        // 落点是页脚坐标：减去轨道左边缘再除以轨道宽，轨道最左 = 0、最右 = 1。
+        scrubFraction = ReaderPageLogic.scrubFraction(
+            locationX: value.location.x,
+            trackMinX: trackRect.minX,
+            trackWidth: trackRect.width
+        )
     }
 
-    private func handleScrubEnded(_ value: DragGesture.Value, trackWidth: CGFloat) {
+    private func handleScrubEnded(_ value: DragGesture.Value) {
         let fraction = scrubFraction
         let pre = scrubPrePage
         let canceled = scrubCanceled
