@@ -877,3 +877,51 @@ final class FileSyncMetaStore: SyncMetaStore, @unchecked Sendable {
         return safe.isEmpty ? SidecarStore.bookKey(forRelativePath: trimmed) : String(safe)
     }
 }
+
+// MARK: - 同步状态快照（书库图标冷启动用）
+
+/// `bookKey → SyncState` 的轻量持久化，放在该服务器身份的元数据目录下
+/// （`SyncMeta/<server>/sync-states.json`）。
+///
+/// 为什么需要它：`ReaderSyncCoordinator.states` 只在内存里，冷启动是空字典，
+/// 274 本书会全部回落到默认 `.notSynced` —— 用户上次明明「全量同步完成」，
+/// 图标却一夜回到「未同步」。把拉取后的判定落盘，启动时先 hydrate，
+/// 下一次拉取再按实际内容修正。
+///
+/// 只落**稳定**状态：`.pending` 由 `pending/` 目录重建、`.conflict` 需要用户处理，
+/// `.inProgress` 是瞬时状态，都不持久化，避免杀掉 App 后留下假的「待重试 / 冲突」。
+struct SyncStateLedger {
+    private let fileURL: URL
+
+    init(directory: URL) {
+        fileURL = directory.appendingPathComponent("sync-states.json", isDirectory: false)
+    }
+
+    func load() -> [String: SyncState] {
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty,
+              let stored = try? JSONDecoder().decode([String: SyncState].self, from: data) else {
+            return [:]
+        }
+        return stored.filter { _, state in Self.isPersistable(state) }
+    }
+
+    func save(_ states: [String: SyncState]) {
+        let store = states.filter { _, state in Self.isPersistable(state) }
+        guard let data = try? JSONEncoder().encode(store) else { return }
+        do {
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            NSLog("Bookself: 同步状态快照写入失败：\(error.localizedDescription)")
+        }
+    }
+
+    private static func isPersistable(_ state: SyncState) -> Bool {
+        switch state {
+        case .inProgress, .pending, .conflict: return false
+        case .notSyncable, .notSynced, .upToDate, .failed: return true
+        }
+    }
+}

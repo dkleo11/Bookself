@@ -2673,3 +2673,114 @@ final class LondonTitleColorRegressionTests: XCTestCase {
         return "rgba(\(String(format: "%.3f", r)),\(String(format: "%.3f", g)),\(String(format: "%.3f", b)),\(String(format: "%.2f", a)))"
     }
 }
+
+// MARK: - 拉取后同步状态判定（「全量同步完成仍显示未同步」回归）
+
+/// 覆盖 `RecordSyncStateResolver` 的四条产品要求：
+/// 指纹未变但一致 → `.upToDate`；本机新于服务器 → `.pending`（pendingPush）；
+/// 读取失败 → `.failed`；无记录书 → 不显示图标。
+final class RecordSyncStateResolverTests: XCTestCase {
+
+    private func record(
+        progress: Double,
+        page: Int?,
+        updatedAt: TimeInterval,
+        key: String = "abc"
+    ) -> BookRecord {
+        BookRecord(
+            bookKey: key,
+            relativePath: "书.epub",
+            title: "书",
+            progress: progress,
+            page: page,
+            updatedAt: Date(timeIntervalSince1970: updatedAt),
+            deviceName: "test-device"
+        )
+    }
+
+    /// 指纹未变（增量跳过、没有逐本读）时，状态必须按「内容一致」写成已同步。
+    func testUnchangedFingerprintConsistentRecordIsUpToDate() {
+        let stamp = RemoteFileStamp(modifiedAt: 1_700_000_000, byteCount: 512)
+        XCTAssertFalse(
+            RecordPullGate.needsPull(server: stamp, baseline: stamp),
+            "测试前提：同一指纹应被增量跳过"
+        )
+        let remote = record(progress: 0.42, page: 88, updatedAt: 1_700_000_000)
+        XCTAssertEqual(
+            RecordSyncStateResolver.state(local: remote, remote: remote),
+            .upToDate
+        )
+        XCTAssertFalse(SyncState.upToDate.showsRecordSyncIcon, "已同步不显示图标")
+    }
+
+    /// 本机记录比服务器新（有未推送改动）→ `.pending`，不能被服务器的旧值判成已同步。
+    func testLocalNewerThanServerIsPendingPush() {
+        let local = record(progress: 0.60, page: 120, updatedAt: 1_700_000_200)
+        let remote = record(progress: 0.40, page: 80, updatedAt: 1_700_000_100)
+        XCTAssertEqual(
+            RecordSyncStateResolver.state(local: local, remote: remote),
+            .pending
+        )
+        XCTAssertTrue(SyncState.pending.showsRecordSyncIcon, "待推送需要图标提示")
+    }
+
+    /// 读取失败必须是 `.failed`（UI 的同步失败图标），而不是回落到「未同步」。
+    func testReadFailureIsErrorState() {
+        let local = record(progress: 0.5, page: 100, updatedAt: 1_700_000_000)
+        XCTAssertEqual(
+            RecordSyncStateResolver.state(local: local, remote: nil, readFailed: true),
+            .failed
+        )
+        XCTAssertTrue(SyncState.failed.showsRecordSyncIcon)
+    }
+
+    /// 两边都没有记录的书：无事可同步，判定为已对齐 → 卡片不显示任何同步图标。
+    func testNoRecordBookHidesIcon() {
+        XCTAssertEqual(
+            RecordSyncStateResolver.state(local: nil, remote: nil),
+            .upToDate
+        )
+        XCTAssertFalse(SyncState.upToDate.showsRecordSyncIcon, "无记录书不占位")
+    }
+
+    /// 本机无记录、服务器有：拉取后已对齐，不显示「未同步」。
+    func testRemoteOnlyRecordIsUpToDate() {
+        let remote = record(progress: 0.3, page: 60, updatedAt: 1_700_000_000)
+        XCTAssertEqual(
+            RecordSyncStateResolver.state(local: nil, remote: remote),
+            .upToDate
+        )
+    }
+
+    /// 服务器更新（本机旧）：拉取把服务器值写回后同样已对齐。
+    func testServerNewerRecordIsUpToDate() {
+        let local = record(progress: 0.2, page: 40, updatedAt: 1_700_000_000)
+        let remote = record(progress: 0.7, page: 210, updatedAt: 1_700_000_500)
+        XCTAssertEqual(
+            RecordSyncStateResolver.state(local: local, remote: remote),
+            .upToDate
+        )
+    }
+
+    /// 状态快照只持久化稳定状态：pending / conflict / inProgress 靠磁盘 pending 重建，
+    /// 不能落盘后留下假的「待重试」或「冲突」。
+    func testSyncStateLedgerPersistsOnlyStableStates() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BookselfSyncStateLedger-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ledger = SyncStateLedger(directory: directory)
+        ledger.save([
+            "a": .upToDate,
+            "b": .pending,
+            "c": .failed,
+            "d": .conflict,
+            "e": .inProgress,
+        ])
+        let loaded = ledger.load()
+        XCTAssertEqual(loaded["a"], .upToDate)
+        XCTAssertEqual(loaded["c"], .failed)
+        XCTAssertNil(loaded["b"])
+        XCTAssertNil(loaded["d"])
+        XCTAssertNil(loaded["e"])
+    }
+}
