@@ -109,10 +109,14 @@ struct HomeShelfSections: Equatable {
             }
             if let entry {
                 let progress = entry.progress.isFinite ? min(max(entry.progress, 0), 1) : 0
+                // 旧 home.json（没有 isFinished 键）或旧记录可能在末页只写了
+                // progress=1.0。本 App 读到 100% 会自动完成、取消已读完也一定
+                // 恢复到 <100%，所以 100% 条目按「已读完」分区，不能再显示成
+                // 「继续阅读 · 100%」。
                 return Classified(
                     book: book,
                     progress: progress,
-                    isFinished: entry.isFinished,
+                    isFinished: entry.isFinished || progress >= 1,
                     openedAt: HomeTimestampParser.date(from: entry.lastOpened),
                     stateAt: HomeTimestampParser.date(from: entry.updatedAt)
                 )
@@ -125,7 +129,7 @@ struct HomeShelfSections: Equatable {
                 return Classified(
                     book: book,
                     progress: progress,
-                    isFinished: book.isFinished,
+                    isFinished: book.isFinished || progress >= 1,
                     openedAt: book.lastOpened,
                     stateAt: stateAt
                 )
@@ -576,6 +580,7 @@ final class LibraryStore: ObservableObject {
         guard let idx = books.firstIndex(where: { $0.id == bookID }),
               progress.isFinite else { return false }
         let clamped = min(max(progress, 0), 1)
+        let previousProgress = books[idx].progress
         var changed = false
         if abs(books[idx].progress - clamped) > 0.0001 {
             books[idx].progress = clamped
@@ -583,6 +588,18 @@ final class LibraryStore: ObservableObject {
         }
         if let page, page > 0, books[idx].currentPage != page {
             books[idx].currentPage = page
+            changed = true
+        }
+        // 记录说读到 100%：按 App 的不变量（读到末页即完成）补上已读完。
+        // 拉取/合并记录是卡片进度最常见的来源；旧数据里记录的 progress=1.0
+        // 没有对应的 home isFinished，卡片就会停在「100%」而不是「已读完」。
+        if clamped >= 1, !books[idx].isFinished {
+            if previousProgress.isFinite, previousProgress > 0, previousProgress < 1 {
+                books[idx].progressBeforeFinish = previousProgress
+            }
+            books[idx].isFinished = true
+            books[idx].progress = 1
+            setFinishedStateDate(bookID, Date())
             changed = true
         }
         if touchLastOpened {
@@ -619,15 +636,21 @@ final class LibraryStore: ObservableObject {
         guard let idx = books.firstIndex(where: { $0.id == book.id }) else { return }
         if books[idx].isFinished {
             books[idx].isFinished = false
-            // 恢复标记已读完之前的进度；老数据没有快照时退回 99%（维持旧观感）。
-            if let saved = books[idx].progressBeforeFinish, saved.isFinite {
-                books[idx].progress = min(max(saved, 0), 1)
-            } else {
-                books[idx].progress = 0.99
-            }
+            // 恢复标记已读完之前的进度。1.0 不是有效的可恢复位置
+            // （在末页自动完成时快照就是 1.0，旧数据没有快照时也常见 1.0），
+            // 恢复它等于取消后仍显示 100%；按既有口径退回真实进度或 99%。
+            books[idx].progress = Self.restoredProgress(
+                snapshot: books[idx].progressBeforeFinish,
+                fallback: books[idx].progress
+            )
             books[idx].progressBeforeFinish = nil
         } else {
-            books[idx].progressBeforeFinish = books[idx].progress
+            // 1.0 不存快照：末页自动完成时 progress 已经是 1.0，存下来既不能
+            // 作为重读落点（resumeProgressAfterFinish 视 1.0 为无效），
+            // 又会在取消已读完时把卡片恢复成 100%。
+            books[idx].progressBeforeFinish =
+                books[idx].progress.isFinite && books[idx].progress < 1
+                    ? books[idx].progress : nil
             books[idx].isFinished = true
             books[idx].progress = 1
         }
@@ -654,7 +677,9 @@ final class LibraryStore: ObservableObject {
     func markFinished(_ book: Book) {
         guard let idx = books.firstIndex(where: { $0.id == book.id }) else { return }
         guard !books[idx].isFinished else { return }
-        books[idx].progressBeforeFinish = books[idx].progress
+        books[idx].progressBeforeFinish =
+            books[idx].progress.isFinite && books[idx].progress < 1
+                ? books[idx].progress : nil
         books[idx].isFinished = true
         books[idx].progress = 1
         // 与 toggleFinished 相同：普通翻页不碰完成状态时间戳，只有这里写。
@@ -976,14 +1001,33 @@ final class LibraryStore: ObservableObject {
                 title: book.title,
                 lastOpened: stamp,
                 progress: book.progress.isFinite ? min(max(book.progress, 0), 1) : 0,
-                // 完成状态的修改时间优先；从未改过状态的旧书退回 lastOpened，
-                // 和旧记录格式一致。
-                updatedAt: stateDate.map(Self.homeStamp) ?? stamp,
+                // 完成状态的修改时间优先；从未改过状态的旧书退回 lastOpened，和旧记录格式一致。
+                // 未读完且没有状态时间的书写空串：lastOpened 只代表「打开过」，不能
+                // 伪装成一次更晚的完成状态变更——否则另一台设备先标记的已读完会被
+                // 普通翻页/打开（只有 lastOpened 变化）合并成未读完。
+                updatedAt: stateDate.map(Self.homeStamp)
+                    ?? (book.isFinished ? stamp : ""),
                 deviceName: SidecarStore.deviceName,
                 isFinished: book.isFinished
             )
         }
         return HomeIndex(version: 1, books: entries, updatedAt: Self.homeStamp(Date()))
+    }
+
+    /// 取消已读完时恢复的阅读进度。
+    ///
+    /// 完成前快照只接受 `0..<1` 的有效值：1.0 是「在末页标记完成」留下的无效快照
+    /// （旧版本会把 `progressBeforeFinish` 写成 1.0），恢复它等于取消后卡片仍显示
+    /// 100%。快照无效时退回取消前的本机进度（同样必须 <1）；再不行回到旧版本
+    /// 约定的 99%，保证「取消已读完」永远不会残留 100%。
+    nonisolated static func restoredProgress(snapshot: Double?, fallback: Double) -> Double {
+        if let snapshot, snapshot.isFinite, snapshot >= 0, snapshot < 1 {
+            return snapshot
+        }
+        if fallback.isFinite, fallback >= 0, fallback < 1 {
+            return fallback
+        }
+        return 0.99
     }
 
     /// 本机是否正在「重新阅读」这本书，而远端条目还停在更早的「已读完」。
@@ -1048,30 +1092,51 @@ final class LibraryStore: ObservableObject {
             }
 
             // 2) 已读完状态：独立按 updatedAt 决胜，与本机已知状态修改时间比较。
-            let stateStamp = HomeTimestampParser.date(from: entry.updatedAt) ?? .distantPast
+            //
+            // `updatedAt` 缺失 / 为空（旧客户端、或本机对「从未改过状态」的书不再
+            // 把 lastOpened 当状态时间写）时不能按 .distantPast 直接比较：那会让
+            // 本机也没有 finishedState 的书永远不采纳。已读完条目退回 lastOpened
+            // 解析（旧格式写出的状态时间就是它）；未读完条目没有显式状态时间时
+            // 一律不采纳——没有状态变更证据就不能取消本机的已读完。
+            //
+            // 100% 且未读完是自相矛盾的旧状态：本 App 读到 100% 会自动完成，取消
+            // 已读完也一定恢复到 <100%。所以 100% 条目按「已读完」决胜；否则旧
+            // home.json / 旧记录会让卡片停在 100%，而不是「已读完」。
+            let entryFinished = entry.isFinished
+                || (entry.progress.isFinite && entry.progress >= 1)
+            let explicitState = HomeTimestampParser.date(from: entry.updatedAt)
+            let stateStamp = explicitState
+                ?? (entryFinished ? HomeTimestampParser.date(from: entry.lastOpened) : nil)
             // 旧的本地数据没有单独的 finished 时间戳：已读完的旧书按最后一次打开
             // 时间算，未读完的旧书算「无穷早」，任何真实记录都比它新。
             let knownState = finishedStateDate(book.id)
                 ?? (book.isFinished ? book.lastOpened : nil)
                 ?? .distantPast
-            if stateStamp > knownState {
-                if Self.keepsLocalResumeState(local: book, entry: entry) {
+
+            if let stateStamp, stateStamp > knownState {
+                var effectiveEntry = entry
+                effectiveEntry.isFinished = entryFinished
+                if Self.keepsLocalResumeState(local: book, entry: effectiveEntry) {
                     // 本机正在重新阅读（未读完、读到一半，且打开时间不早于这条记录）：
                     // 服务器上更早写下的「已读完」不能把本机打回 100% / 已读完。
                     // 把本机状态时间抬到这条记录之后，后续合并以本机新进度为准；
                     // 真正更晚的远端完成状态（用户后来确实读完了）仍然能覆盖。
                     setFinishedStateDate(book.id, stateStamp.addingTimeInterval(1))
                 } else {
-                    if updated.isFinished != entry.isFinished {
-                        if entry.isFinished {
+                    if updated.isFinished != entryFinished {
+                        if entryFinished {
                             updated.isFinished = true
                             if updated.progress.isFinite, updated.progress < 1 {
                                 updated.progressBeforeFinish = updated.progress
                             }
                         } else {
-                            let restored = updated.progressBeforeFinish ?? updated.progress
+                            // 取消已读完：恢复有效的完成前快照；1.0/缺失时退回
+                            // 取消前进度或 99%，绝不把卡片留在 100%。
                             updated.isFinished = false
-                            updated.progress = restored.isFinite ? min(max(restored, 0), 1) : 0.99
+                            updated.progress = Self.restoredProgress(
+                                snapshot: updated.progressBeforeFinish,
+                                fallback: updated.progress
+                            )
                             updated.progressBeforeFinish = nil
                         }
                     }
