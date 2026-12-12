@@ -111,12 +111,16 @@ struct HomeShelfSections: Equatable {
                 let progress = entry.progress.isFinite ? min(max(entry.progress, 0), 1) : 0
                 // 旧 home.json（没有 isFinished 键）或旧记录可能在末页只写了
                 // progress=1.0。本 App 读到 100% 会自动完成、取消已读完也一定
-                // 恢复到 <100%，所以 100% 条目按「已读完」分区，不能再显示成
-                // 「继续阅读 · 100%」。
+                // 恢复到 <100%，所以 100% 条目可以按「已读完」分区；但只有总页数
+                // 已知（pageCount > 0）时才可信：0 页 / 占位页（pages 退化成 [""]）
+                // 也会算出 1.0，pageCount=0 的书无法证明真的读到末页，仍按
+                // isFinished 判定，绝不把伪 100% 归一成已读完。审查实测这类书
+                // 共 186 本（132 EPUB + 54 PDF），升级后保持「继续阅读 · 100%」，
+                // 直到有真实页数证据。
                 return Classified(
                     book: book,
                     progress: progress,
-                    isFinished: entry.isFinished || progress >= 1,
+                    isFinished: entry.isFinished || (book.pageCount > 0 && progress >= 1),
                     openedAt: HomeTimestampParser.date(from: entry.lastOpened),
                     stateAt: HomeTimestampParser.date(from: entry.updatedAt)
                 )
@@ -129,7 +133,7 @@ struct HomeShelfSections: Equatable {
                 return Classified(
                     book: book,
                     progress: progress,
-                    isFinished: book.isFinished || progress >= 1,
+                    isFinished: book.isFinished || (book.pageCount > 0 && progress >= 1),
                     openedAt: book.lastOpened,
                     stateAt: stateAt
                 )
@@ -285,8 +289,8 @@ final class LibraryStore: ObservableObject {
 
     private var batchUpdateDepth = 0
     private var batchSavePending = false
-    private let fileURL: URL
-    private let defaults = UserDefaults.standard
+    let fileURL: URL
+    private let defaults: UserDefaults
     /// 上次成功列出的服务器文件夹路径，用来判断「0 本书」到底是新文件夹配错还是真的清空了。
     private let lastFolderPathKey = "bookself.lastRemoteFolderPath"
     private let lastEndpointKey = "bookself.lastRemoteEndpoint"
@@ -294,6 +298,9 @@ final class LibraryStore: ObservableObject {
     /// folder/endpoint 比对；有它才能在一次刷新换成别的服务器后，仍把
     /// 无身份的 legacy 书正确归还给原来那台。
     private let lastIdentityKey = "bookself.lastRemoteIdentity"
+    /// 取消已读完时把 <1 的新进度写回阅读记录。`nil` = 走真实记录后端；
+    /// 单测注入假实现，避免写宿主 App 的 `Documents/Records`。
+    var cancelRecordWriter: ((Book, Double, Int?) -> Void)?
 
     private func remoteEndpoint(_ settings: ServerSettings) -> String {
         settings.serverURLText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -363,6 +370,7 @@ final class LibraryStore: ObservableObject {
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         fileURL = docs.appendingPathComponent("library.json")
+        defaults = .standard
         load()
         let settings = ServerSettingsStore.shared.settings
         if settings.isConfigured, defaults.string(forKey: lastEndpointKey) == nil,
@@ -373,6 +381,15 @@ final class LibraryStore: ObservableObject {
         migrateLegacyServerAuthors()
         applyOfflineHomeIndex()
         ensureCovers()
+    }
+
+    /// 测试专用隔离初始化：书库落到独立临时文件、完成状态时间戳落到独立
+    /// UserDefaults suite，并跳过启动期的服务器 / 封面副作用。测试绝不能再用
+    /// `init()` 读写宿主 App 的 `Documents/library.json`（会整库覆盖成夹具）。
+    init(isolatedFileURL: URL, defaults: UserDefaults) {
+        self.fileURL = isolatedFileURL
+        self.defaults = defaults
+        load()
     }
 
     /// 升级到多服务器前写入的书没有 `remoteShelfIdentity`。归属只在「它确实是
@@ -569,19 +586,52 @@ final class LibraryStore: ObservableObject {
     /// 打开书时只按（尚未就绪的）章节级 locator 落到章首，没把服务器标量回写。
     /// 打开书（`touchLastOpened = true`）与拉取记录（`false`）都走这里。
     /// 空记录（progress <= 0 且没有页码）不是权威：调用方不要拿 0 覆盖本机进度。
+    ///
+    /// `recordUpdatedAt` 是记录自己的 `updatedAt`。取消已读完会把 <1 的新进度写回
+    /// 记录，并让 `finishedStateDate` 记下真实取消时间；一条写在取消之前的 100%
+    /// 记录（本机待重试旧副本 / 另一台设备还没拉到取消）晚到时不能把状态翻回
+    /// 已读完，否则用户取消 → 重开 → 又变已读完。完成状态时间也取记录的
+    /// `updatedAt`，不能用同步时刻 `Date()` 伪造，否则旧记录会盖掉另一台设备
+    /// 更晚的取消。
+    ///
     /// 返回是否真的发生改动（无改动时不落盘、不触发首页同步）。
     @discardableResult
     func applyReadingRecord(
         bookID: UUID,
         progress: Double,
         page: Int?,
-        touchLastOpened: Bool = false
+        touchLastOpened: Bool = false,
+        recordUpdatedAt: Date? = nil
     ) -> Bool {
         guard let idx = books.firstIndex(where: { $0.id == bookID }),
               progress.isFinite else { return false }
         let clamped = min(max(progress, 0), 1)
         let previousProgress = books[idx].progress
         var changed = false
+
+        // 旧 100% 记录晚到：只要本机已经有一次取消/完成状态修改（甚至可能正是
+        // 刚刚的取消），而这条记录不比它更晚，就不采纳它的进度与完成状态。
+        var staleHundredRecord = false
+        if clamped >= 1, !books[idx].isFinished {
+            if let knownState = finishedStateDate(bookID) {
+                staleHundredRecord = recordUpdatedAt.map { $0 <= knownState } ?? true
+            }
+        }
+        if staleHundredRecord {
+            // 打开书仍然要刷新「最近打开」，但旧 100% 的进度 / 页码一律不写。
+            if touchLastOpened {
+                books[idx].lastOpened = Date()
+                changed = true
+            }
+            guard changed else { return false }
+            save()
+            if books[idx].originResolved == .server {
+                Task { [weak self] in await self?.publishLocalHomeIndexChange() }
+                scheduleHomeSync()
+            }
+            return true
+        }
+
         if abs(books[idx].progress - clamped) > 0.0001 {
             books[idx].progress = clamped
             changed = true
@@ -593,13 +643,18 @@ final class LibraryStore: ObservableObject {
         // 记录说读到 100%：按 App 的不变量（读到末页即完成）补上已读完。
         // 拉取/合并记录是卡片进度最常见的来源；旧数据里记录的 progress=1.0
         // 没有对应的 home isFinished，卡片就会停在「100%」而不是「已读完」。
-        if clamped >= 1, !books[idx].isFinished {
+        // 但总页数未知（pageCount=0）时 100% 可能只是 0 页 / 占位页算出来的
+        // 伪值，不做归一化（仍由 home.json 的 isFinished 判定）；没有记录自己的
+        // updatedAt 也无法证明这条 100% 比本机状态更新，同样不补。
+        if clamped >= 1, !books[idx].isFinished, books[idx].pageCount > 0,
+           let recordUpdatedAt {
             if previousProgress.isFinite, previousProgress > 0, previousProgress < 1 {
                 books[idx].progressBeforeFinish = previousProgress
             }
             books[idx].isFinished = true
             books[idx].progress = 1
-            setFinishedStateDate(bookID, Date())
+            // 完成状态时间用记录自己的 updatedAt，绝不用同步时刻 Date() 伪造。
+            setFinishedStateDate(bookID, recordUpdatedAt)
             changed = true
         }
         if touchLastOpened {
@@ -634,16 +689,19 @@ final class LibraryStore: ObservableObject {
 
     func toggleFinished(_ book: Book) {
         guard let idx = books.firstIndex(where: { $0.id == book.id }) else { return }
+        var cancelledProgress: Double?
         if books[idx].isFinished {
             books[idx].isFinished = false
             // 恢复标记已读完之前的进度。1.0 不是有效的可恢复位置
             // （在末页自动完成时快照就是 1.0，旧数据没有快照时也常见 1.0），
-            // 恢复它等于取消后仍显示 100%；按既有口径退回真实进度或 99%。
+            // 恢复它等于取消后仍显示 100%；按既有口径退回真实进度或从头开始。
             books[idx].progress = Self.restoredProgress(
                 snapshot: books[idx].progressBeforeFinish,
                 fallback: books[idx].progress
             )
             books[idx].progressBeforeFinish = nil
+            cancelledProgress = books[idx].progress
+            books[idx].currentPage = Self.recordPage(for: books[idx]) ?? 0
         } else {
             // 1.0 不存快照：末页自动完成时 progress 已经是 1.0，存下来既不能
             // 作为重读落点（resumeProgressAfterFinish 视 1.0 为无效），
@@ -660,6 +718,12 @@ final class LibraryStore: ObservableObject {
         setFinishedStateDate(books[idx].id, Date())
         let isServer = books[idx].originResolved == .server
         save()
+        // 取消必须成为记录的持久事实：只改 library.json 的话，记录里残留的
+        // progress=1.0 会在打开书 / 记录同步时被 applyReadingRecord 重新应用成
+        // 已读完（P0-1）。写入排在本机状态落盘之后。
+        if let cancelledProgress {
+            persistCanceledProgressToRecord(books[idx], progress: cancelledProgress)
+        }
         // 服务器书：用户按下按钮后立刻写 home.json（不走 3 秒翻页防抖），
         // 让另一台设备尽快看到完成状态；本机书状态仍只留本机。
         if isServer {
@@ -674,12 +738,16 @@ final class LibraryStore: ObservableObject {
     /// 已经读完时直接返回，既不会把上一次的 `progressBeforeFinish` 改成 1.0，
     /// 也不会重复写盘 / 触发首页同步。未读完时与 `toggleFinished` 的完成分支
     /// 完全一致：先记下完成前进度，再把进度记为 100% 并打完成时间戳。
-    func markFinished(_ book: Book) {
+    ///
+    /// - Parameter previousProgress: 末页自动完成前「上一页」的真实进度。
+    ///   `persistPageProgress` 会先写 1.0 再调用本方法，若不显式传入，快照会
+    ///   因为当前进度已是 1.0 而丢失，取消已读完只能回到 0（重开落回第一页）。
+    func markFinished(_ book: Book, previousProgress: Double? = nil) {
         guard let idx = books.firstIndex(where: { $0.id == book.id }) else { return }
         guard !books[idx].isFinished else { return }
+        let snapshot = previousProgress ?? books[idx].progress
         books[idx].progressBeforeFinish =
-            books[idx].progress.isFinite && books[idx].progress < 1
-                ? books[idx].progress : nil
+            snapshot.isFinite && snapshot >= 0 && snapshot < 1 ? snapshot : nil
         books[idx].isFinished = true
         books[idx].progress = 1
         // 与 toggleFinished 相同：普通翻页不碰完成状态时间戳，只有这里写。
@@ -690,6 +758,62 @@ final class LibraryStore: ObservableObject {
             Task { [weak self] in await self?.publishLocalHomeIndexChange() }
             scheduleHomeSync(delay: 0)
         }
+    }
+
+    /// 取消已读完时把新进度写回阅读记录（P0-1）。
+    ///
+    /// 记录里残留的 `progress=1.0` 是「取消被反杀」的根源：打开书
+    /// （`ReaderView.applyRecordProgressToLibrary`）与记录同步（`RecordSyncUI.apply`）
+    /// 都会把记录写回书架，一条旧 100% 记录会把刚取消的书重新变成已读完。
+    /// 服务器书走 `ReaderSyncCoordinator` 的既有保存队列（pending + 同步 + 重试）；
+    /// 本机书 / 其它 profile 走 `RecordRouter` 的后端原子写。页码按已知总页数
+    /// 从新进度换算；locator 指向读完时的末页，必须清掉，否则重开会按它落末页。
+    private func persistCanceledProgressToRecord(_ book: Book, progress: Double) {
+        let page = Self.recordPage(for: book)
+        if let cancelRecordWriter {
+            cancelRecordWriter(book, progress, page)
+            return
+        }
+        let route = RecordRouter.route(for: book)
+        guard !route.isBlocked else { return }
+        if route.origin == .server, !route.usedLocalFallback, route.usesCurrentServer {
+            ReaderSyncCoordinator.shared.enqueueReaderSave(book: book) { record in
+                record.progress = progress
+                record.page = page
+                record.locator = nil
+            }
+            return
+        }
+        Task { @MainActor in
+            var record = (try? await route.backend.load(key: route.key))
+                ?? BookRecord(
+                    bookKey: route.key,
+                    relativePath: route.relativePath,
+                    title: book.title
+                )
+            record.bookKey = route.key
+            if record.relativePath.isEmpty { record.relativePath = route.relativePath }
+            if record.title.isEmpty { record.title = book.title }
+            record.progress = progress
+            record.page = page
+            record.locator = nil
+            record.updatedAt = Date()
+            record.deviceName = SidecarStore.deviceName
+            do {
+                try await route.backend.save(record)
+            } catch {
+                NSLog("Bookself: 取消已读完写回阅读记录失败（《\(book.title)》）：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 取消已读完时的记录页码：只有总页数已知才能从新进度换算；否则页码与
+    /// locator 都是读完时的末页口径，必须一并清空（记录只留 progress）。
+    nonisolated static func recordPage(for book: Book) -> Int? {
+        guard book.pageCount > 0,
+              book.progress.isFinite, book.progress > 0 else { return nil }
+        let page = Int((book.progress * Double(book.pageCount)).rounded(.up))
+        return min(max(page, 1), book.pageCount)
     }
 
     /// 删除一本书的阅读记录后，把书架上的阅读状态一并清空。
@@ -1018,16 +1142,29 @@ final class LibraryStore: ObservableObject {
     ///
     /// 完成前快照只接受 `0..<1` 的有效值：1.0 是「在末页标记完成」留下的无效快照
     /// （旧版本会把 `progressBeforeFinish` 写成 1.0），恢复它等于取消后卡片仍显示
-    /// 100%。快照无效时退回取消前的本机进度（同样必须 <1）；再不行回到旧版本
-    /// 约定的 99%，保证「取消已读完」永远不会残留 100%。
-    nonisolated static func restoredProgress(snapshot: Double?, fallback: Double) -> Double {
+    /// 100%。
+    ///
+    /// 优先采用远端取消条目自己的真实进度：另一台设备取消时已经把恢复出来的
+    /// `<1` 位置写进 home.json，本机没有快照（或快照是上一次完成的 1.0）时，
+    /// 它才是取消后的真实位置。快照无效时退回取消前的本机进度；都没有时回到
+    /// 0（第一页）。旧版本「99%」兜底已废弃：点「标记为未读」反而比直接打开
+    /// 更接近书末，再打开还会按旧 100% 记录落末页，与「重新阅读从第一页」
+    /// 的产品语义相反。
+    nonisolated static func restoredProgress(
+        snapshot: Double?,
+        fallback: Double,
+        remoteProgress: Double? = nil
+    ) -> Double {
+        if let remoteProgress, remoteProgress.isFinite, remoteProgress >= 0, remoteProgress < 1 {
+            return remoteProgress
+        }
         if let snapshot, snapshot.isFinite, snapshot >= 0, snapshot < 1 {
             return snapshot
         }
         if fallback.isFinite, fallback >= 0, fallback < 1 {
             return fallback
         }
-        return 0.99
+        return 0
     }
 
     /// 本机是否正在「重新阅读」这本书，而远端条目还停在更早的「已读完」。
@@ -1072,6 +1209,29 @@ final class LibraryStore: ObservableObject {
             let book = books[bookIndex]
             var updated = book
 
+            // 已读完状态先算：位置合并也要区分「远端 100% 记录」与「远端取消 /
+            // 低进度」。100% 且未读完是自相矛盾的旧状态：本 App 读到 100% 会自动
+            // 完成，取消已读完也一定恢复到 <100%。所以 100% 条目按「已读完」
+            // 决胜；但只有总页数已知时才能归一化——0 页 / 占位页也会写出 1.0，
+            // pageCount=0 的书仍按 isFinished 判定（审查实测这类书 186 本：
+            // 132 EPUB + 54 PDF）。
+            let entryFinished = entry.isFinished
+                || (book.pageCount > 0 && entry.progress.isFinite && entry.progress >= 1)
+            // `updatedAt` 缺失 / 为空（旧客户端、或本机对「从未改过状态」的书不再
+            // 把 lastOpened 当状态时间写）时不能按 .distantPast 直接比较：那会让
+            // 本机也没有 finishedState 的书永远不采纳。已读完条目退回 lastOpened
+            // 解析（旧格式写出的状态时间就是它）；未读完条目没有显式状态时间时
+            // 一律不采纳——没有状态变更证据就不能取消本机的已读完。
+            let explicitState = HomeTimestampParser.date(from: entry.updatedAt)
+            let stateStamp = explicitState
+                ?? (entryFinished ? HomeTimestampParser.date(from: entry.lastOpened) : nil)
+            // 旧的本地数据没有单独的 finished 时间戳：已读完的旧书按最后一次打开
+            // 时间算，未读完的旧书算「无穷早」，任何真实记录都比它新。
+            let knownState = finishedStateDate(book.id)
+                ?? (book.isFinished ? book.lastOpened : nil)
+                ?? .distantPast
+            let entryHasNewerState = stateStamp.map { $0 > knownState } ?? false
+
             // 1) 阅读位置：只接受比本机更晚打开的时间。
             if let opened = HomeTimestampParser.date(from: entry.lastOpened) {
                 let current = book.lastOpened ?? .distantPast
@@ -1083,7 +1243,16 @@ final class LibraryStore: ObservableObject {
                         // 上报的合并结果，可能带着旧进度。阅读记录已确定进度时，
                         // home 条目只能把「本机未读（0）」填上，不能倒退——否则
                         // 另一台设备刚读到的 66% 会被旧的 2% 打回，形成翻转。
+                        //
+                        // 例外：本机是已读完、这条是「更晚的远端取消」且带着真实
+                        // <1 进度——此时必须让取消的进度落下来，否则只退回兜底值
+                        // （旧实现的 99%），取消与重新阅读的语义相反。
+                        let cancelsLocalFinish = updated.isFinished
+                            && !entryFinished
+                            && entryHasNewerState
+                            && incoming < 1
                         let hasAuthority = book.progress.isFinite && book.progress > 0
+                            && !cancelsLocalFinish
                         if !hasAuthority || incoming >= book.progress - 1e-9 {
                             updated.progress = incoming
                         }
@@ -1092,27 +1261,6 @@ final class LibraryStore: ObservableObject {
             }
 
             // 2) 已读完状态：独立按 updatedAt 决胜，与本机已知状态修改时间比较。
-            //
-            // `updatedAt` 缺失 / 为空（旧客户端、或本机对「从未改过状态」的书不再
-            // 把 lastOpened 当状态时间写）时不能按 .distantPast 直接比较：那会让
-            // 本机也没有 finishedState 的书永远不采纳。已读完条目退回 lastOpened
-            // 解析（旧格式写出的状态时间就是它）；未读完条目没有显式状态时间时
-            // 一律不采纳——没有状态变更证据就不能取消本机的已读完。
-            //
-            // 100% 且未读完是自相矛盾的旧状态：本 App 读到 100% 会自动完成，取消
-            // 已读完也一定恢复到 <100%。所以 100% 条目按「已读完」决胜；否则旧
-            // home.json / 旧记录会让卡片停在 100%，而不是「已读完」。
-            let entryFinished = entry.isFinished
-                || (entry.progress.isFinite && entry.progress >= 1)
-            let explicitState = HomeTimestampParser.date(from: entry.updatedAt)
-            let stateStamp = explicitState
-                ?? (entryFinished ? HomeTimestampParser.date(from: entry.lastOpened) : nil)
-            // 旧的本地数据没有单独的 finished 时间戳：已读完的旧书按最后一次打开
-            // 时间算，未读完的旧书算「无穷早」，任何真实记录都比它新。
-            let knownState = finishedStateDate(book.id)
-                ?? (book.isFinished ? book.lastOpened : nil)
-                ?? .distantPast
-
             if let stateStamp, stateStamp > knownState {
                 var effectiveEntry = entry
                 effectiveEntry.isFinished = entryFinished
@@ -1130,12 +1278,14 @@ final class LibraryStore: ObservableObject {
                                 updated.progressBeforeFinish = updated.progress
                             }
                         } else {
-                            // 取消已读完：恢复有效的完成前快照；1.0/缺失时退回
-                            // 取消前进度或 99%，绝不把卡片留在 100%。
+                            // 取消已读完：远端取消带来的真实 <1 进度优先；其次
+                            // 有效完成前快照；再退回本机进度；都没有时从头开始
+                            // （旧「99%」兜底已废弃）。
                             updated.isFinished = false
                             updated.progress = Self.restoredProgress(
                                 snapshot: updated.progressBeforeFinish,
-                                fallback: updated.progress
+                                fallback: updated.progress,
+                                remoteProgress: entry.progress.isFinite ? entry.progress : nil
                             )
                             updated.progressBeforeFinish = nil
                         }

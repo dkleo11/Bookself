@@ -1375,7 +1375,17 @@ final class CriticalFixRegressionTests: XCTestCase {
 
     @MainActor
     func testLegacyServerBooksBelongOnlyToRememberedListing() {
-        let defaults = UserDefaults.standard
+        // 隔离：这个用例以前用 `LibraryStore()` 默认实例（读真实 library.json），
+        // 全量跑测试时属于潜在的宿主数据污染源。改用独立 suite + 临时文件。
+        let suiteName = "BookselfTests.RecordSyncLegacy.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RecordSyncLegacy-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDirectory)
+        }
         let folderKey = "bookself.lastRemoteFolderPath"
         let endpointKey = "bookself.lastRemoteEndpoint"
         let oldFolder = defaults.string(forKey: folderKey)
@@ -1395,7 +1405,10 @@ final class CriticalFixRegressionTests: XCTestCase {
         defaults.set(SMBClient.normalizedPath(settings.folderPath), forKey: folderKey)
         defaults.set(settings.serverURLText.trimmingCharacters(in: .whitespacesAndNewlines), forKey: endpointKey)
 
-        let store = LibraryStore()
+        let store = LibraryStore(
+            isolatedFileURL: tempDirectory.appendingPathComponent("library.json"),
+            defaults: defaults
+        )
         let identity = ReaderSyncCoordinator.identity(for: settings)
 
         var legacyBook = Book(title: "旧书", author: "")

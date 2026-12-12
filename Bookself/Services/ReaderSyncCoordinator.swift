@@ -1899,7 +1899,8 @@ enum RecordSyncUI {
         library.applyReadingRecord(
             bookID: bookID,
             progress: record.progress,
-            page: record.page
+            page: record.page,
+            recordUpdatedAt: record.updatedAt
         )
         return true
     }

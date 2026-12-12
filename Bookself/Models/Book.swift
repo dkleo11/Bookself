@@ -101,7 +101,11 @@ struct Book: Identifiable, Codable, Hashable {
         // 直接 Int(NaN) 会崩，这里先夹到合法区间。
         let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
         if clamped <= 0 { return "未读" }
-        return "\(Int((clamped * 100).rounded()))%"
+        // 向下取整而不是四舍五入：0.995–0.999 还没进「已读完」区，显示 100%
+        // 会让用户看到「100% 却不算读完」的矛盾。加极小 epsilon 抵消浮点误差
+        // （0.57 * 100 在二进制下可能是 56.99999999999999）。
+        let percent = Int((clamped * 100 + 1e-7).rounded(.down))
+        return "\(percent)%"
     }
 }
 

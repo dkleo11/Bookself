@@ -1444,7 +1444,8 @@ struct ReaderView: View {
             bookID: book.id,
             progress: progress,
             page: record.page,
-            touchLastOpened: true
+            touchLastOpened: true,
+            recordUpdatedAt: record.updatedAt
         )
     }
 
@@ -1812,6 +1813,9 @@ struct ReaderView: View {
     private func persistPageProgress(_ index: Int) {
         guard !awaitingPageRestore, canPersistProgress else { return }
         UserDefaults.standard.set(index, forKey: pageProgressKey)
+        // 末页自动完成会把进度写成 1.0；先读上一页的真实进度传给 markFinished，
+        // 否则「完成前进度」快照是 1.0（无效），取消已读完只能回到第一页。
+        let previousProgress = library.books.first(where: { $0.id == book.id })?.progress
         let progress = Double(index + 1) / Double(max(pages.count, 1))
         library.markOpened(book, progress: progress)
         // 只有真实用户翻页会走到这里（恢复落页 / 重排 / 拖动预览都被
@@ -1820,7 +1824,7 @@ struct ReaderView: View {
         let isFinished = library.books.first(where: { $0.id == book.id })?.isFinished
             ?? book.isFinished
         if ReaderCompletionLogic.shouldAutoFinish(progress: progress, isFinished: isFinished) {
-            library.markFinished(book)
+            library.markFinished(book, previousProgress: previousProgress)
         }
         // 本机记录随翻页即时落盘（纯本地文件，断网也不丢）；服务器记录只在退出 /
         // 进后台时写，避免每翻一页一次 SMB 往返。

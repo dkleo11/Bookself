@@ -9,6 +9,36 @@ import XCTest
 @MainActor
 final class FinishedRereadTests: XCTestCase {
 
+    private var tempDirectory: URL!
+    private var suiteName: String!
+    private var defaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        // 与 FinishedBadgeTests 同样的隔离：独立临时目录 + 独立 UserDefaults
+        // suite，绝不再读写宿主 App 的 Documents/library.json。
+        suiteName = "BookselfTests.FinishedReread.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)
+        tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinishedRereadTests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        defaults?.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: tempDirectory)
+        super.tearDown()
+    }
+
+    private func makeStore() -> LibraryStore {
+        let store = LibraryStore(
+            isolatedFileURL: tempDirectory.appendingPathComponent("library.json"),
+            defaults: defaults
+        )
+        store.cancelRecordWriter = { _, _, _ in }
+        return store
+    }
+
     private func stamp(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
@@ -20,7 +50,7 @@ final class FinishedRereadTests: XCTestCase {
     /// markFinished → 重新打开后翻页：isFinished=false、progress 已写入、
     /// progressBeforeFinish 清空，书库 / 详情页直接显示新百分比。
     func testPageTurnAfterReopenClearsFinishedAndPersistsProgress() throws {
-        let store = LibraryStore()
+        let store = makeStore()
         var book = Book(title: "重新阅读", author: "作者", progress: 0.42)
         book.id = UUID()
         store.books = [book]
@@ -40,9 +70,8 @@ final class FinishedRereadTests: XCTestCase {
         XCTAssertNil(rereading.progressBeforeFinish, "已用新进度接续阅读，完成前快照必须清空")
         XCTAssertEqual(rereading.progressText, "50%", "书库 / 详情页应显示新百分比，而不是「已读完」")
 
-        // 落盘内容与内存一致（重启后不能又变回已读完）。
-        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("library.json")
+        // 落盘内容与内存一致（重启后不能又变回已读完）。读隔离 store 的临时文件。
+        let url = store.fileURL
         let data = try Data(contentsOf: url)
         let persisted = try XCTUnwrap(
             try JSONDecoder().decode([Book].self, from: data).first { $0.id == book.id }
@@ -53,7 +82,7 @@ final class FinishedRereadTests: XCTestCase {
 
     /// 只是打开书（不翻页）不能取消已读完：`progress` 为 nil 时只刷新最近打开。
     func testOpeningWithoutPageTurnKeepsFinishedState() throws {
-        let store = LibraryStore()
+        let store = makeStore()
         var book = Book(title: "只打开", author: "", progress: 0.3)
         book.id = UUID()
         store.books = [book]
@@ -70,7 +99,7 @@ final class FinishedRereadTests: XCTestCase {
 
     /// 程序化落页（恢复位置 / 重排）即使带 progress 也不能取消已读完。
     func testProgrammaticRestoreDoesNotCancelFinished() throws {
-        let store = LibraryStore()
+        let store = makeStore()
         var book = Book(title: "恢复落页", author: "", progress: 0.25)
         book.id = UUID()
         store.books = [book]
@@ -130,7 +159,7 @@ final class FinishedRereadTests: XCTestCase {
     /// 服务器 home.json 里更早的 isFinished=true：本机正在重新阅读（未读完、
     /// 读到一半、最近打开不早于那条记录）时不能把本机打回已读完 / 100%。
     func testServerFinishedEntryDoesNotOverrideLocalRereading() throws {
-        let store = LibraryStore()
+        let store = makeStore()
         let identity = "smb://nas.local:445/books/Books"
         var book = Book(title: "服务器重读", author: "", progress: 0.4)
         book.id = UUID()
@@ -163,7 +192,7 @@ final class FinishedRereadTests: XCTestCase {
     /// 本机还没开始重读（progress=0）时，服务器的新完成状态仍然要采纳，
     /// 保证 `keepsLocalResumeState` 只拦「本机正在读」的真实冲突。
     func testServerFinishedEntryAppliesWhenLocalHasNotStartedRereading() throws {
-        let store = LibraryStore()
+        let store = makeStore()
         let identity = "smb://nas.local:445/books/Books"
         var book = Book(title: "服务器已读完", author: "", progress: 0)
         book.id = UUID()
