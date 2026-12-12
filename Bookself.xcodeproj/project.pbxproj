@@ -98,6 +98,7 @@
 		F8D0768FA39CAED4D8F179C0 /* UpdateLogic.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3463296D6160E5BF738CD5F /* UpdateLogic.swift */; };
 		FABAFC0E4A72B4F554B6EC13 /* ReaderFontCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 151287A9BDC9B9822408C868 /* ReaderFontCatalog.swift */; };
 		FFC300DF0AA3D150A7C9824D /* UpdateCheckerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FE3BC0A9AB8D80FC8B989C7 /* UpdateCheckerTests.swift */; };
+		9ED129F18913D68E02752D82 /* SMBClientConcurrencyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F86A80DC4411530BF2AC88D4 /* SMBClientConcurrencyTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -138,6 +139,7 @@
 		07B4FF84D41ABEE34AED1126 /* FolderRouteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderRouteTests.swift; sourceTree = "<group>"; };
 		0ADE862AE0D8CC31C6FAB619 /* ImportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportService.swift; sourceTree = "<group>"; };
 		0FE3BC0A9AB8D80FC8B989C7 /* UpdateCheckerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateCheckerTests.swift; sourceTree = "<group>"; };
+		F86A80DC4411530BF2AC88D4 /* SMBClientConcurrencyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMBClientConcurrencyTests.swift; sourceTree = "<group>"; };
 		151287A9BDC9B9822408C868 /* ReaderFontCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderFontCatalog.swift; sourceTree = "<group>"; };
 		18497145E0FCF8E7EB59A675 /* BookselfTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = BookselfTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		1AFDE88F81E63DEA443FF054 /* NotoSerifCJKsc-Regular.otf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "NotoSerifCJKsc-Regular.otf"; sourceTree = "<group>"; };
@@ -442,6 +444,7 @@
 				77493DDDD181DE3266545C52 /* ServerImportShelfTests.swift */,
 				2E8448332A74BD8513F96C3D /* ShelfCollectionTests.swift */,
 				0FE3BC0A9AB8D80FC8B989C7 /* UpdateCheckerTests.swift */,
+				F86A80DC4411530BF2AC88D4 /* SMBClientConcurrencyTests.swift */,
 			);
 			path = BookselfTests;
 			sourceTree = "<group>";
@@ -658,6 +661,7 @@
 				F0B98D1C9DAF2A753E23201C /* ServerImportShelfTests.swift in Sources */,
 				A43B6D4ED21FD053FCF44EC0 /* ShelfCollectionTests.swift in Sources */,
 				FFC300DF0AA3D150A7C9824D /* UpdateCheckerTests.swift in Sources */,
+				9ED129F18913D68E02752D82 /* SMBClientConcurrencyTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

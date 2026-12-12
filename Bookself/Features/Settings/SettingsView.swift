@@ -524,9 +524,16 @@ struct SettingsView: View {
     private func testConnection() {
         isTesting = true
         statusText = nil
+        // 用独立 client 做探测：不能借用 `SMBClient.shared` 的串行闸门，
+        // 否则书库长传输 / 大文件下载会把「测试连接」卡在闸门后面几十秒，
+        // 看起来像网络坏了。独立连接的 manager 也不会碰当前活跃连接。
+        let probe = SMBClient(settings: store.settings, password: store.password)
         Task {
             do {
-                try await SMBClient.shared.connect(store.settings, password: store.password)
+                try await probe.connect(store.settings, password: store.password)
+                // 探测成功就主动断开；disconnectShare 失败会按退役策略保活，
+                // 不会把可能中毒的 manager 交给 deinit。
+                await probe.disconnect()
                 await MainActor.run {
                     isTesting = false
                     statusText = "已连接 \(store.settings.serverURLText)"

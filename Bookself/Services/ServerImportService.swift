@@ -164,10 +164,16 @@ enum ServerImportService {
                 settings: settings,
                 password: password
             )
-            await client.disconnect()
+            let drop = await client.disconnect()
+            if drop == .retiredNow {
+                NSLog("Bookself: 服务器导入完成后断开失败，连接已退役保活（不重试）")
+            }
             return result
         } catch {
-            await client.disconnect()
+            let drop = await client.disconnect()
+            if drop == .retiredNow {
+                NSLog("Bookself: 服务器导入失败后断开也失败，连接已退役保活")
+            }
             throw error
         }
     }
