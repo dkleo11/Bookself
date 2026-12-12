@@ -163,12 +163,16 @@ final class SMBConnectionRetirePolicyTests: XCTestCase {
     }
 
     /// 建连失败才区分：传输层错误退役；服务器已回应的配置类错误可安全释放。
+    /// `listShares` 的临时 manager 不能再按「错误类型」猜：AMSMB2 的
+    /// `connect(shareName:)` 会把 `SMB2Manager.client` 设为非 nil（AMSMB2.swift:1436），
+    /// 只有 manager 实测已断开（fd 已关闭）时才允许释放。
     func testFailedConnectOnlyRetiresTransportErrors() {
         XCTAssertEqual(ConnectionDisposal.afterFailedConnect(POSIXError(.ETIMEDOUT)), .retire)
         XCTAssertEqual(ConnectionDisposal.afterFailedConnect(POSIXError(.ECONNREFUSED)), .retire)
         XCTAssertEqual(ConnectionDisposal.afterFailedConnect(POSIXError(.ENOENT)), .release)
         XCTAssertEqual(ConnectionDisposal.afterFailedConnect(SMBClientError.authenticationFailed("bad")), .release)
-        XCTAssertEqual(ConnectionDisposal.forStatelessManager(), .release)
+        XCTAssertEqual(ConnectionDisposal.afterStatelessUse(isConnected: false), .release)
+        XCTAssertEqual(ConnectionDisposal.afterStatelessUse(isConnected: true), .retire)
     }
 
     func testRetiredConnectionBinHasExplicitLimit() {
@@ -192,6 +196,23 @@ final class SMBConnectionRetirePolicyTests: XCTestCase {
             "退役计数必须可观测（日志 + 诊断字符串）"
         )
     }
+
+    /// P1-1：上限提高 + 触顶后仍有有界的自动恢复预算，不存在「只能重启」。
+    func testBinPolicyRaisesLimitAndBoundsRecovery() {
+        XCTAssertGreaterThanOrEqual(RetiredConnectionBinPolicy.limit, 32, "上限至少提到 32")
+        XCTAssertGreaterThan(RetiredConnectionBinPolicy.autoRecoveryBudget, 0)
+        XCTAssertEqual(RetiredConnectionBinPolicy.autoRecoveryDelay(afterAttempt: 1), 30)
+        XCTAssertEqual(RetiredConnectionBinPolicy.autoRecoveryDelay(afterAttempt: 2), 60)
+        XCTAssertEqual(RetiredConnectionBinPolicy.autoRecoveryDelay(afterAttempt: 99), 300)
+    }
+
+    /// P1-3：一次回滚最多强制重连 1 次，后续回到普通退避。
+    func testAtomicRestoreForceReconnectBudget() {
+        XCTAssertEqual(AtomicRestorePolicy.forceReconnectBudget, 1)
+        XCTAssertTrue(AtomicRestorePolicy.shouldForceReconnect(attempt: 0))
+        XCTAssertFalse(AtomicRestorePolicy.shouldForceReconnect(attempt: 1))
+        XCTAssertFalse(AtomicRestorePolicy.shouldForceReconnect(attempt: 2))
+    }
 }
 
 // MARK: - 连接生命周期（P0-1 / P1-1 / P1-3）
@@ -210,7 +231,7 @@ final class SMBConnectionLifecycleTests: XCTestCase {
         try await client.connect(makeSettings(), password: "secret")
         XCTAssertEqual(recorder.connectCount, 1)
 
-        await client.dropConnection()
+        _ = await client.dropConnection()
 
         XCTAssertEqual(recorder.disconnectCount, 1, "dropConnection 必须尝试 graceful disconnect")
         XCTAssertEqual(recorder.disconnectGracefulValues, [true])
@@ -226,7 +247,7 @@ final class SMBConnectionLifecycleTests: XCTestCase {
         let before = SMBClient.retiredConnectionCount
 
         try await client.connect(makeSettings(), password: "secret")
-        await client.dropConnection()
+        _ = await client.dropConnection()
 
         XCTAssertEqual(recorder.disconnectCount, 1)
         XCTAssertEqual(SMBClient.retiredConnectionCount, before, "成功断开后释放是安全的")
@@ -283,6 +304,156 @@ final class SMBConnectionLifecycleTests: XCTestCase {
         XCTAssertEqual(recorder.connectCount, 3, "disconnect 后立即重试必须真的新建连接，而不是被退避直接打回")
     }
 
+    /// P1-2（第二轮）：disconnectShare 失败不能清零退避。失败意味着 manager
+    /// 已被退役（+1），此时若把退避当成「新周期」，SidecarStore 的立即重试
+    /// 会马上再建一条连接，把一次断网放大成会话风暴。
+    func testFailedDisconnectKeepsBackoffAndCountsRetirement() async throws {
+        let recorder = HookRecorder()
+        recorder.setDisconnectError(POSIXError(.ETIMEDOUT))
+        let client = makeClient(recorder)
+        let before = SMBClient.retiredConnectionCount
+
+        try await client.connect(makeSettings(), password: "secret")
+        XCTAssertEqual(recorder.connectCount, 1)
+
+        await client.disconnect()
+
+        XCTAssertEqual(
+            SMBClient.retiredConnectionCount, before + 1,
+            "失败的 disconnect 必须退役并计入退役箱"
+        )
+
+        // 退避仍在生效：紧接着的 withManager 必须被 2 秒窗口挡住，且不新建连接。
+        do {
+            _ = try await client.withManager { _ in "must-not-run" }
+            XCTFail("disconnect 失败后立即重连必须被退避挡住")
+        } catch {
+            XCTAssertTrue(
+                error.localizedDescription.contains("请稍后重试"),
+                "应返回退避错误，实际：\(error.localizedDescription)"
+            )
+        }
+        XCTAssertEqual(recorder.connectCount, 1, "退避窗口内不得新建连接")
+    }
+
+    /// P1-1（第二轮）：退役箱满载后不再「请重启 App」永久锁死：
+    /// 1) TCP 不可达 → 快速失败、不构造 SMB manager、不增加退役；
+    /// 2) TCP 可达 → 允许一次恢复建连（NAS 恢复后自动恢复）。
+    func testSaturatedBinDegradesInsteadOfPermanentLock() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        defer { SMBClient.resetRetiredConnectionBinForTesting() }
+        SMBClient.fillRetiredConnectionBinForTesting(count: SMBClient.retiredConnectionLimit)
+        XCTAssertEqual(SMBClient.retiredConnectionCount, SMBClient.retiredConnectionLimit)
+
+        let recorder = HookRecorder()
+        recorder.setProbeResult(false)
+        let client = makeClient(recorder)
+
+        do {
+            try await client.connect(makeSettings(), password: "secret")
+            XCTFail("饱和且服务器 TCP 不可达时必须拒绝新建连接")
+        } catch {
+            let message = error.localizedDescription
+            XCTAssertTrue(message.contains("上限 \(SMBClient.retiredConnectionLimit)"), message)
+            XCTAssertTrue(message.contains("无需重启 App"), message)
+            XCTAssertFalse(message.contains("请重启 App"), message)
+        }
+        XCTAssertEqual(recorder.connectCount, 0, "TCP 探测失败时不得构造 SMB manager")
+        XCTAssertEqual(recorder.probeCount, 1, "饱和时必须先做一次纯 TCP 探测")
+        XCTAssertEqual(
+            SMBClient.retiredConnectionCount, SMBClient.retiredConnectionLimit,
+            "探测失败不得新增退役会话"
+        )
+
+        // NAS 恢复：TCP 可达后立即允许一次建连。
+        recorder.setProbeResult(true)
+        try await client.connect(makeSettings(), password: "secret")
+        XCTAssertEqual(recorder.connectCount, 1, "TCP 可达后必须允许恢复建连")
+    }
+
+    /// P1-1（第二轮）：自动路径在饱和后限速；预算与节流不会让用户被锁死。
+    func testSaturatedAutomaticPathIsThrottledAfterFailedRecovery() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        defer { SMBClient.resetRetiredConnectionBinForTesting() }
+        SMBClient.fillRetiredConnectionBinForTesting(count: SMBClient.retiredConnectionLimit)
+
+        let recorder = HookRecorder()
+        recorder.setProbeResult(true)
+        recorder.setConnectError(POSIXError(.ETIMEDOUT))
+        let client = makeClient(recorder)
+
+        do {
+            _ = try await client.withManager { _ in "unreachable" }
+            XCTFail("恢复尝试传输失败时必须抛出")
+        } catch {}
+
+        XCTAssertEqual(recorder.connectCount, 1, "第一次自动恢复尝试建了一条连接")
+        XCTAssertEqual(recorder.probeCount, 1)
+
+        // 同一次失败后的自动窗口内：直接返回「稍后重试」，连 TCP 探测都不做。
+        do {
+            _ = try await client.withManager { _ in "still-unreachable" }
+            XCTFail("自动恢复窗口内必须拒绝新建")
+        } catch {
+            XCTAssertTrue(
+                error.localizedDescription.contains("下一次自动重试将在稍后进行"),
+                "应返回节流错误，实际：\(error.localizedDescription)"
+            )
+        }
+        XCTAssertEqual(recorder.connectCount, 1, "节流窗口内不得新建连接")
+        XCTAssertEqual(recorder.probeCount, 1, "节流窗口内不得重复 TCP 探测")
+        XCTAssertGreaterThan(
+            SMBClient.retiredConnectionCount, SMBClient.retiredConnectionLimit,
+            "失败的恢复尝试本身仍须退役保活"
+        )
+    }
+
+    /// P0（第二轮）：listShares 的临时 manager 实测连接状态后才允许释放。
+    /// `SMB2Manager` 的 customMirror 暴露 isConnected（AMSMB2.swift:62-78），
+    /// 取不到状态时必须按「仍连接」处理（宁可退役，绝不误放）。
+    func testConnectionStateReflectionIsFailSafe() {
+        XCTAssertFalse(
+            SMBClient.reflectionIsConnected(FakeConnectionState(isConnected: false)),
+            "镜像报告未连接时必须识别为可安全释放"
+        )
+        XCTAssertTrue(
+            SMBClient.reflectionIsConnected(FakeConnectionState(isConnected: true)),
+            "镜像报告仍连接时必须按退役处理"
+        )
+        XCTAssertTrue(
+            SMBClient.reflectionIsConnected(NSObject()),
+            "读不到 isConnected 时必须按仍连接处理（宁可退役也不误放）"
+        )
+        XCTAssertEqual(ConnectionDisposal.afterStatelessUse(isConnected: false), .release)
+        XCTAssertEqual(ConnectionDisposal.afterStatelessUse(isConnected: true), .retire)
+    }
+
+    /// P1-1（第二轮）：饱和时 listShares 同样走恢复闸，先探测再决定。
+    func testSaturatedListSharesFailsFastWithoutRestartHint() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        defer { SMBClient.resetRetiredConnectionBinForTesting() }
+        SMBClient.fillRetiredConnectionBinForTesting(count: SMBClient.retiredConnectionLimit)
+
+        let recorder = HookRecorder()
+        recorder.setProbeResult(false)
+        let client = makeClient(recorder)
+
+        do {
+            _ = try await client.listShares()
+            XCTFail("饱和且 TCP 不可达时 listShares 必须失败")
+        } catch {
+            let message = error.localizedDescription
+            XCTAssertTrue(message.contains("上限 \(SMBClient.retiredConnectionLimit)"), message)
+            XCTAssertTrue(message.contains("无需重启 App"), message)
+            XCTAssertFalse(message.contains("请重启 App"), message)
+        }
+        XCTAssertEqual(recorder.probeCount, 1, "listShares 饱和路径必须先做 TCP 探测")
+        XCTAssertEqual(
+            SMBClient.retiredConnectionCount, SMBClient.retiredConnectionLimit,
+            "探测失败不得新增退役会话"
+        )
+    }
+
     private func makeSettings() -> ServerSettings {
         var settings = ServerSettings()
         settings.host = "127.0.0.1"
@@ -308,14 +479,30 @@ private enum TaskSleepQuantum {
     static let nanoseconds: UInt64 = 1_000_000
 }
 
-/// 线程安全的 hook 记录器：connect/disconnect 的调用次数、参数与注入错误。
+/// 模拟 `SMB2Manager.customMirror` 里 `isConnected` 子项的假对象：
+/// 单测不直接依赖 AMSMB2 动态库（测试 bundle 未链接它）。
+private final class FakeConnectionState: CustomReflectable {
+    let isConnected: Bool
+
+    init(isConnected: Bool) {
+        self.isConnected = isConnected
+    }
+
+    var customMirror: Mirror {
+        Mirror(self, children: ["isConnected": isConnected], displayStyle: .class)
+    }
+}
+
+/// 线程安全的 hook 记录器：connect/disconnect/probe 的调用次数、参数与注入错误。
 private final class HookRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var storedConnectCount = 0
     private var storedDisconnectCount = 0
+    private var storedProbeCount = 0
     private var storedGracefulValues: [Bool] = []
     private var storedConnectError: (any Error)?
     private var storedDisconnectError: (any Error)?
+    private var storedProbeResult = false
 
     var connectCount: Int {
         lock.lock()
@@ -327,6 +514,12 @@ private final class HookRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return storedDisconnectCount
+    }
+
+    var probeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedProbeCount
     }
 
     var disconnectGracefulValues: [Bool] {
@@ -347,6 +540,12 @@ private final class HookRecorder: @unchecked Sendable {
         lock.unlock()
     }
 
+    func setProbeResult(_ value: Bool) {
+        lock.lock()
+        storedProbeResult = value
+        lock.unlock()
+    }
+
     var hooks: SMBConnectionHooks {
         SMBConnectionHooks(
             connectShare: { [self] _, _ in
@@ -354,7 +553,8 @@ private final class HookRecorder: @unchecked Sendable {
             },
             disconnectShare: { [self] _, gracefully in
                 try recordDisconnect(gracefully: gracefully)
-            }
+            },
+            probeReachable: { [self] _, _, _ in recordProbe() }
         )
     }
 
@@ -373,6 +573,14 @@ private final class HookRecorder: @unchecked Sendable {
         let error = storedDisconnectError
         lock.unlock()
         if let error { throw error }
+    }
+
+    private func recordProbe() -> Bool {
+        lock.lock()
+        storedProbeCount += 1
+        let result = storedProbeResult
+        lock.unlock()
+        return result
     }
 }
 
