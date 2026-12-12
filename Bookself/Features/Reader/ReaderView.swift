@@ -178,19 +178,24 @@ enum ReaderOpenRestore {
     ) -> Plan {
         let recordProgress = record.progress.isFinite
             ? min(max(record.progress, 0), 1) : 0
-        // 事件时间优先：`updatedAt` 是队列写入 / 推送时刻，不能代表完成 / 取消时刻（P1-2）。
-        let eventAt = record.finishedChangedAt ?? record.updatedAt
+        // 1.0 的陈旧判定只认明确的完成**事件**时间（`finishedChangedAt`）。
+        // `updatedAt` 是队列写入 / 推送时刻：延迟推送的旧 100% 会带着晚于取消的
+        // 写入时间，退回它就是允许旧完成反杀新取消（复审 §2.3）。没有事件时间的
+        // 1.0 在本机有取消状态时一律视为陈旧；旧客户端更晚的真实完成要写事件时间
+        // 才能生效（与 `LibraryStore.applyReadingRecord` 同一口径）。
+        let explicitEventAt = record.finishedChangedAt
         let staleHundred = isStaleHundred(
             progress: recordProgress,
-            eventAt: eventAt,
+            eventAt: explicitEventAt,
             knownStateAt: cancellationStateAt,
             localIsFinished: localBook.isFinished
         )
         // 这条记录的事件时间不晚于本机取消：无论它是不是旧 100%，恢复落页都是
         // 程序化定位，不能回写书架进度（否则取消后的 42% 会被下一页比例写回，
         // 极端情况落到末页就是 100%，下一次翻页又自动完成）。
+        // <1 的普通阅读记录没有事件时间时，仍可退回写入时间比较「记录早于取消」。
         let recordOlderThanCancel = !localBook.isFinished
-            && cancellationStateAt.map { eventAt <= $0 } ?? false
+            && cancellationStateAt.map { (explicitEventAt ?? record.updatedAt) <= $0 } ?? false
         let suppress = staleHundred || recordOlderThanCancel
         var plan = Plan(
             progress: staleHundred
@@ -2041,6 +2046,9 @@ struct ReaderView: View {
             record.page = page
             record.progress = progress
             record.locator = pageLocator
+            // 用户已经产生新的阅读位置：取消事实不再代表当前状态，清掉标记
+            // （`finishedChangedAt` 保留取消事件时间，继续挡住取消前的旧 1.0）。
+            record.cancelled = nil
             if let finishedEventAt {
                 record.finishedChangedAt = finishedEventAt
             }

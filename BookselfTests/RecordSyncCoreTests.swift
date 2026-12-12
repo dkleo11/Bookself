@@ -956,6 +956,91 @@ final class RecordSyncCoreTests: XCTestCase {
         XCTAssertEqual(opened.page, 100)
     }
 
+    /// 复审阻断 A：真实 186 本取消后 progress=0。取消 pending 带 `cancelled` 标记
+    /// 与事件时间，即使 0 进度也必须是「取消事实」，压过服务器旧 1.0。
+    func testOpeningRecordForPendingPrefersZeroProgressCancelFact() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_100)
+        var local = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        local.cancelled = true
+        local.finishedChangedAt = cancelAt
+        let pending = PendingEdit(
+            record: local,
+            reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        // 服务器旧 1.0：延迟推送，updatedAt 还晚于取消，但没有完成事件时间。
+        var remote = record(progress: 1.0, page: 100, locator: "ep:last")
+        remote.updatedAt = cancelAt.addingTimeInterval(600)
+
+        XCTAssertTrue(
+            SidecarStore.preferCanceledPending(pending, remote: remote, localCancelledAt: nil),
+            "取消事实不依赖 UserDefaults 的取消时间也能成立"
+        )
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: remote, localCancelledAt: nil
+        )
+        XCTAssertEqual(opened.progress, 0, accuracy: 1e-9,
+                       "0 进度的取消 pending 不能被服务器旧 1.0 覆盖")
+        XCTAssertNil(opened.page, "旧末页页码必须丢弃")
+        XCTAssertNil(opened.locator, "旧末页 locator 必须丢弃")
+        XCTAssertTrue(opened.isCancelFact, "取消事实必须随标量保留")
+        XCTAssertEqual(opened.finishedChangedAt, cancelAt)
+    }
+
+    /// 复审阻断 A：取消事实不是「空毒记录」。retryPending 不能 clearPending 丢弃，
+    /// 必须把它推成服务器记录（progress 0 也照推）。
+    func testRetryPendingKeepsZeroProgressCancelFact() async {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_200)
+        var cancel = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        cancel.cancelled = true
+        cancel.finishedChangedAt = cancelAt
+        XCTAssertFalse(BookRecordSyncer.isScalarless(cancel),
+                       "0 进度 + 取消标记不是空记录")
+
+        let remote = FakeRemote(
+            current: record(progress: 1.0, page: 100, locator: "ep:last",
+                            updatedAt: cancelAt.addingTimeInterval(-600))
+        )
+        let meta = MemMeta()
+        meta.pendings["key"] = PendingEdit(
+            record: cancel, reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        let syncer = makeSyncer(remote, meta)
+
+        let outcome = await syncer.retryPending(bookKey: "key")
+        guard case let .synchronized(result, wroteRemote) = outcome else {
+            return XCTFail("取消事实 pending 必须推送成功，实际：\(outcome)")
+        }
+        XCTAssertTrue(wroteRemote)
+        XCTAssertEqual(result.progress, 0, accuracy: 1e-9)
+        XCTAssertTrue(result.isCancelFact)
+        XCTAssertEqual(result.finishedChangedAt, cancelAt)
+
+        let saved = await remote.current
+        XCTAssertEqual(saved?.progress ?? -1, 0, accuracy: 1e-9,
+                       "服务器记录必须落成取消事实，而不是被旧 1.0 回填")
+        XCTAssertTrue(saved?.isCancelFact ?? false)
+        XCTAssertEqual(saved?.finishedChangedAt, cancelAt)
+        XCTAssertNil(meta.pendings["key"], "推送成功后清 pending（事实已在服务器）")
+        XCTAssertEqual(meta.bases["key"]?.isCancelFact ?? false, true, "baseline 也必须是取消事实")
+    }
+
+    /// 复审阻断 A（直写路径）：服务器时钟领先时，LWW 不能把取消事实换回旧 1.0。
+    func testDirectSaveLWWKeepsCancelFactAgainstOlderHundred() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_300)
+        var local = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        local.cancelled = true
+        local.finishedChangedAt = cancelAt
+        var remote = record(progress: 1.0, page: 100, locator: "ep:last",
+                            updatedAt: cancelAt.addingTimeInterval(600))
+        let saved = SidecarStore.recordForSave(local: local, remote: remote)
+        XCTAssertEqual(saved.progress, 0, accuracy: 1e-9,
+                       "取消事实不能被写入时间更晚的旧 1.0 换回")
+        XCTAssertTrue(saved.isCancelFact)
+        XCTAssertEqual(saved.finishedChangedAt, cancelAt)
+    }
+
     /// P1-2：performReaderSave 必须保留调用方给的取消 reason 与完成事件时间，
     /// 远端延迟写入的 updatedAt 不能替换掉本机取消事件时间。
     @MainActor

@@ -109,21 +109,35 @@ struct HomeShelfSections: Equatable {
             }
             if let entry {
                 let progress = entry.progress.isFinite ? min(max(entry.progress, 0), 1) : 0
+                let entryOpenedAt = HomeTimestampParser.date(from: entry.lastOpened)
                 // 100% 即已读完（用户口径）：真实书库 280 本里有 186 本
                 // progress=1.0 / isFinished=false，186/186 的 pageCount 都是 0，
                 // 且生产代码没有任何回写 pageCount 的路径——pageCount 不能当门槛。
                 // 唯一排除的是「0 页且从未打开」：连 lastOpened 都没有的 100% 没有任何
                 // 打开证据，仍按 isFinished 判定，绝不把占位数据归一成已读完。
+                let entryFinished = Self.normalizedFinished(
+                    isFinished: entry.isFinished,
+                    progress: progress,
+                    pageCount: book.pageCount,
+                    lastOpened: entryOpenedAt
+                )
+                // 与 `applyHomeIndex` 的 `keepsLocalResumeState` 完全同一口径：本机
+                // 正在重新阅读（未读完、0 < progress < 1，且最后一次打开不早于条目）
+                // 时，远端更早的 100% 条目不能把首页分区打回「已读完」。真实数据
+                // `社会的麦当劳化…pdf` 本机 20%、条目 100%，旧实现首页显示已读完
+                // 而书库卡片仍是 20%，两处矛盾（复审 §5.3）。
+                var effectiveEntry = entry
+                effectiveEntry.isFinished = entryFinished
+                let keepsLocal = LibraryStore.keepsLocalResumeState(local: book, entry: effectiveEntry)
                 return Classified(
                     book: book,
-                    progress: progress,
-                    isFinished: Self.normalizedFinished(
-                        isFinished: entry.isFinished,
-                        progress: progress,
-                        pageCount: book.pageCount,
-                        lastOpened: HomeTimestampParser.date(from: entry.lastOpened)
-                    ),
-                    openedAt: HomeTimestampParser.date(from: entry.lastOpened),
+                    progress: keepsLocal
+                        ? (book.progress.isFinite ? min(max(book.progress, 0), 1) : progress)
+                        : progress,
+                    isFinished: entryFinished && !keepsLocal,
+                    // 条目 lastOpened 为空（旧记录）时退回本机打开时间：与
+                    // `applyHomeIndex` 的回退口径一致，否则首页排序会丢这本书。
+                    openedAt: entryOpenedAt ?? book.lastOpened,
                     stateAt: HomeTimestampParser.date(from: entry.updatedAt)
                 )
             }
@@ -643,16 +657,25 @@ final class LibraryStore: ObservableObject {
         var changed = false
 
         // 完成状态的事件时间：记录自己的 `finishedChangedAt`（用户真正到达末页 / 取消的
-        // 时刻）优先；旧记录没有该字段才退回写入时间 `updatedAt`（P1-2：延迟推送的
-        // 1.0 记录 updatedAt 会晚于取消，不能拿它把取消反杀）。
-        let stateEventAt = recordFinishedAt ?? recordUpdatedAt
+        // 时刻）优先。旧记录没有该字段时**不能**把写入时间 `updatedAt` 当成完成事件：
+        // `updatedAt` 是队列写入 / 推送时刻，延迟推送的旧 1.0 会拿到晚于取消的写入时间，
+        // 用它等于允许「旧完成反杀新取消」（复审 P1-2 / §2.3）。缺事件时间的 1.0
+        // 在本机有取消状态时一律按陈旧丢弃；旧客户端更晚的真实完成要等一条带
+        // `finishedChangedAt` 的新记录才生效（已知且有意接受的取舍）。
+        let knownStateAt = finishedStateDate(bookID)
 
         // 旧 100% 记录晚到：只要本机已经有一次取消/完成状态修改（甚至可能正是
-        // 刚刚的取消），而这条记录的事件时间不比它更晚，就不采纳它的进度与完成状态。
+        // 刚刚的取消），而这条记录不能证明完成事件更晚，就不采纳它的进度与完成状态。
         var staleHundredRecord = false
-        if clamped >= 1, !books[idx].isFinished {
-            if let knownState = finishedStateDate(bookID) {
-                staleHundredRecord = stateEventAt.map { $0 <= knownState } ?? true
+        if clamped >= 1, !books[idx].isFinished, let knownStateAt {
+            if let recordFinishedAt {
+                staleHundredRecord = recordFinishedAt <= knownStateAt
+            } else {
+                // 老侧车 / PDF 记录没有完成事件时间：兼容兜底是比较「取消时刻」与
+                // 记录写入时间——取消晚于记录写入（记录写在取消前）必定陈旧。
+                // 但写入时间晚于取消也不能算新完成：同步队列 / 延迟推送会把它改写成
+                // 取消之后的时刻，旧 100% 仍然会反杀（复审 §2.3）。所以一律 stale。
+                staleHundredRecord = true
             }
         }
         if staleHundredRecord {
@@ -686,7 +709,8 @@ final class LibraryStore: ObservableObject {
         // 不能拿 pageCount 当门槛）。与 home 条目不同，这条**记录本身**就是打开 /
         // 阅读的证据（不存在「从未打开却有书」的侧车记录），无需再要求 lastOpened。
         // 只要求一条记录事件时间：完成状态需要时间戳，也必须能和取消时间比较。
-        if clamped >= 1, !books[idx].isFinished, let stateEventAt {
+        let finishStateAt = recordFinishedAt ?? recordUpdatedAt
+        if clamped >= 1, !books[idx].isFinished, let finishStateAt {
             if previousProgress.isFinite, previousProgress > 0, previousProgress < 1 {
                 books[idx].progressBeforeFinish = previousProgress
             }
@@ -694,7 +718,7 @@ final class LibraryStore: ObservableObject {
             books[idx].progress = 1
             // 完成状态时间用记录自己的**事件**时间，绝不用同步时刻 Date() 伪造，
             // 也不用队列写入时间；否则另一台设备更晚的取消会被旧记录盖掉。
-            setFinishedStateDate(bookID, stateEventAt)
+            setFinishedStateDate(bookID, finishStateAt)
             changed = true
         }
         if touchLastOpened {
@@ -834,6 +858,9 @@ final class LibraryStore: ObservableObject {
                 record.page = page
                 record.locator = nil
                 record.finishedChangedAt = canceledAt
+                // 取消事实独立于进度标量：186 本取消后 progress=0，没有它
+                // 这条 pending 会被 isScalarless / retry 当空记录清掉（复审阻断 A）。
+                record.cancelled = true
             }
             if enqueued { return }
             // 排队入口拒绝（bookKey / 当前服务器目标缺失）：不能把「没排队」当成
@@ -881,6 +908,7 @@ final class LibraryStore: ObservableObject {
         record.page = page
         record.locator = nil
         record.finishedChangedAt = canceledAt
+        record.cancelled = true
         // `updatedAt` 是内容写入时间，不是完成事件时间（事件时间在 finishedChangedAt）。
         // 必须晚于服务器旧记录，直写才会被 LWW 采纳为本次取消，而不是把旧 1.0 换回来。
         record.updatedAt = Date()

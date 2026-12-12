@@ -893,6 +893,24 @@ final class PDFReaderController: NSObject, ObservableObject {
 
     // MARK: - Persistence
 
+    /// PDF 记录写入时补「完成事件时间」（与 EPUB 的 `finishedChangedAt` 同一口径）。
+    ///
+    /// PDF 没有自动 `markFinished`：翻到末页只写 progress=1.0。若记录没有事件时间，
+    /// 本机取消过之后（`localCancelledAt` 非空）同步层会把这条 1.0 当「取消前的旧
+    /// 记录」丢弃，另一台设备就永远看不到这次真实完成（复审 P1-2 / §2.3）。事件时间
+    /// 取到达 100% 后的写入时刻；取消记录自带的取消时刻（<= `localCancelledAt`）
+    /// 会被这次新的完成时刻覆盖。
+    private func stampPDFFinishEvent(on record: inout BookRecord, progress: Double) {
+        guard progress.isFinite, progress >= 1 else { return }
+        guard let existing = record.finishedChangedAt else {
+            record.finishedChangedAt = Date()
+            return
+        }
+        if let cancelledAt = localCancelledAt, existing <= cancelledAt {
+            record.finishedChangedAt = Date()
+        }
+    }
+
     /// 翻页后本机记录立刻落盘（服务器书只在退出 / 进后台 / 标注变更时写，
     /// 避免每翻一页一次 SMB 往返，与 EPUB 阅读器一致）。
     private func scheduleProgressSave() {
@@ -934,6 +952,8 @@ final class PDFReaderController: NSObject, ObservableObject {
             record.page = page
             record.progress = progress
             record.locator = "pdf:\(page)"
+            record.cancelled = nil
+            self.stampPDFFinishEvent(on: &record, progress: progress)
             if let marksSnapshot {
                 record.pdfMarks = marksSnapshot
                 record.pdfMarkDeletions = markDeletions
@@ -966,6 +986,8 @@ final class PDFReaderController: NSObject, ObservableObject {
             record.page = page
             record.progress = progress
             record.locator = "pdf:\(page)"
+            record.cancelled = nil
+            self?.stampPDFFinishEvent(on: &record, progress: progress)
             if let marksSnapshot {
                 record.pdfMarks = marksSnapshot
                 record.pdfMarkDeletions = markDeletions

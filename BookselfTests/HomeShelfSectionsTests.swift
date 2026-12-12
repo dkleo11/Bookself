@@ -148,10 +148,14 @@ final class HomeShelfSectionsTests: XCTestCase {
     }
 
     func testHomeRecordFinishedStateWinsOverBookField() {
+        // 本机最后一次打开是 t0，远端完成状态写于 t0+120（之后本机没有再打开）：
+        // 本机书架快照的 isFinished=false 是旧值，首页 / 书库以记录为准。
+        // （本机仍在重读 0<progress<1 且最后打开不早于条目的冲突见 FinishedBadgeTests 的
+        // `testHomeShelfSectionsKeepLocalRereadingAgainstHundredEntry`。）
         let book = serverBook("本机未标完成", path: "/书.epub", identity: "id",
                               progress: 0.5, lastOpened: t0)
         let record = HomeIndex(books: [
-            entry(path: "/书.epub", progress: 1, lastOpened: t0,
+            entry(path: "/书.epub", progress: 1, lastOpened: t0.addingTimeInterval(120),
                   updatedAt: t0.addingTimeInterval(120), isFinished: true)
         ])
 

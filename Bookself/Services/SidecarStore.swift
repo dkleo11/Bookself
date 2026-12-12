@@ -33,7 +33,23 @@ struct BookRecord: Codable, Equatable {
     /// 1.0 记录会拿到一个晚于另一台设备取消的 `updatedAt`，从而把取消反杀（复审 P1-2）。
     /// 本字段只记事件本身，合并时随标量一起挑；旧客户端不认识这个键会忽略，旧侧车没有
     /// 这个键 → nil，比较时退回 `updatedAt`（向后兼容）。
+    ///
+    /// 取消已读完时这里就是**取消时刻**（与 `cancelled` 标记配套）。
     var finishedChangedAt: Date? = nil
+
+    /// 「取消已读完」的持久事实标记（与 `finishedChangedAt` 的取消时刻配套）。
+    ///
+    /// 真实书库 186 本取消后进度就是 0，但 `progress/page/locator` 的空记录判定
+    /// （`BookRecordSyncer.isScalarless`）会把这条取消当成「没有任何阅读位置」的
+    /// 毒记录清掉——取消就只留在 `library.json` / home.json，没有成为阅读记录的
+    /// 持久事实（复审 P0-2/阻断 A）。本字段独立于进度标量存在：true 表示这条记录
+    /// 代表一次取消事件，即使 progress 为 0 也不能按空记录丢弃。
+    ///
+    /// Optional 保持向后兼容：旧侧车没有该键 → nil（未知字段在旧客户端被忽略）。
+    var cancelled: Bool? = nil
+
+    /// 这条记录是否代表一次「取消已读完」事件（不依赖 progress 标量）。
+    var isCancelFact: Bool { cancelled == true }
 
     /// 删除墓碑（书签 / 笔记 / 标注）。旧客户端不认识这个字段会忽略它；
     /// 新客户端合并时按 id + 时间抵消被删条目，避免「并集合并把删除复活」。
@@ -1122,6 +1138,15 @@ actor SidecarStore: SidecarRemote {
     static func recordForSave(local: BookRecord, remote: BookRecord) -> BookRecord {
         guard remote != local else { return local }
         let union = merged(local: local, remote: remote)
+        // 「取消已读完」事实不能按写入时间被旧 100% 换回：真实 186 本取消后 progress=0，
+        // 直写路径的 LWW 在另一台设备时钟领先时会把服务器旧 1.0 换回来，取消静默丢失
+        // （复审阻断 A 的直写版本）。只有服务器记录带**更晚**的完成事件时间
+        // （取消后又确实读完了）才走正常 LWW 裁决。
+        if local.isCancelFact, let localCancelAt = local.finishedChangedAt,
+           !remote.isCancelFact,
+           remote.finishedChangedAt.map({ $0 <= localCancelAt }) ?? true {
+            return BookRecordSyncPlanner.withScalars(union, scalarFrom: local)
+        }
         if local.updatedAt >= remote.updatedAt {
             return BookRecordSyncPlanner.withScalars(union, scalarFrom: local)
         }
@@ -1164,21 +1189,35 @@ actor SidecarStore: SidecarRemote {
 
     /// 打开书时这条本机 pending 是否应该压过服务器的旧 100% 标量（P0-2）。
     ///
-    /// 只覆盖一种真实冲突：本机 pending 是 <1 的阅读进度，服务器还停在旧的 progress=1.0，
-    /// 且本机 `LibraryStore` 在记录之外保存的「已读完状态时间」显示这本书刚被取消过。
-    /// 普通翻页 pending 仍由服务器优先（见 `openingRecord`）；服务器记录若带着比本机取消
-    /// **更晚**的真实完成事件时间（另一台设备取消后又确实读完了），也让服务器赢。
+    /// 只覆盖一种真实冲突：本机 pending 是一次「取消已读完」（带 `cancelled`
+    /// 取消事实，或本机明确记录过取消状态且进度是 0<progress<1），服务器还停在
+    /// 旧的 progress=1.0。普通翻页 pending 仍由服务器优先（见 `openingRecord`）；
+    /// 服务器记录若带着比本机取消**更晚**的真实完成事件时间（另一台设备取消后
+    /// 又确实读完了），也让服务器赢。
     /// 旧客户端写出的记录没有事件时间：不能用写入时刻 `updatedAt` 推翻本机取消（P1-2）。
+    ///
+    /// 真实 186 本取消后 pending 的 progress 就是 0：不能再用 `progress > 0` 当
+    /// 门槛（复审阻断 A），`cancelled` 标记本身就是取消事实。
     static func preferCanceledPending(
         _ pending: PendingEdit?,
         remote: BookRecord,
         localCancelledAt: Date?
     ) -> Bool {
-        guard let pending, let localCancelledAt else { return false }
+        guard let pending else { return false }
         let local = pending.record
-        guard local.progress.isFinite, local.progress > 0, local.progress < 1,
-              remote.progress.isFinite, remote.progress >= 1 else { return false }
-        if let remoteFinish = remote.finishedChangedAt, remoteFinish > localCancelledAt {
+        guard local.progress.isFinite, remote.progress.isFinite, remote.progress >= 1 else {
+            return false
+        }
+        // 取消事实优先；普通 pending 仍要求本机明确记录过取消状态（P0-2 的原来范围）。
+        if !local.isCancelFact {
+            guard let localCancelledAt, local.progress > 0, local.progress < 1 else {
+                return false
+            }
+        }
+        // 取消事件时间：pending 自己带的取消时刻优先（跨启动不依赖 UserDefaults），
+        // 其次才是本机已读完状态时间。服务器更晚的真实完成事件才让它赢。
+        let cancelAt = local.finishedChangedAt ?? localCancelledAt
+        if let remoteFinish = remote.finishedChangedAt, let cancelAt, remoteFinish > cancelAt {
             return false
         }
         return true
@@ -2318,6 +2357,9 @@ enum BookRecordSyncPlanner {
         // 完成状态事件时间属于标量：标量取谁，它就跟谁走；否则一次合并会把
         // 「用户真正读完 / 取消的时刻」换成另一端的写入时刻（P1-2）。
         record.finishedChangedAt = scalars.finishedChangedAt
+        // 「取消已读完」事实同样属于标量：合并 / 打开书重写 pending 时不能丢，
+        // 否则 0 进度的取消记录又会退化成空记录（复审阻断 A）。
+        record.cancelled = scalars.cancelled
         if !scalars.deviceName.isEmpty { record.deviceName = scalars.deviceName }
         return record
     }
@@ -2326,7 +2368,8 @@ enum BookRecordSyncPlanner {
         abs(a.progress - b.progress) > 1e-9 ||
             a.page != b.page ||
             (a.locator ?? "") != (b.locator ?? "") ||
-            a.finishedChangedAt != b.finishedChangedAt
+            a.finishedChangedAt != b.finishedChangedAt ||
+            a.cancelled != b.cancelled
     }
 
     static func collectionsEqual(_ a: BookRecord, _ b: BookRecord) -> Bool {
@@ -2661,8 +2704,13 @@ actor BookRecordSyncer {
     ///
     /// 用来挡住「离线时伪造的空记录」：它被 pending 重放时会把服务器上真实的
     /// 进度覆盖成第 1 页；空标量应回退到服务器 / 基线，而不是当作本机权威值。
+    ///
+    /// **例外：取消已读完事实**。真实 186 本取消后进度就是 0、page/locator 都是 nil，
+    /// 但它带着 `cancelled` 标记与取消事件时间，是一条有语义的持久记录：把它判成
+    /// 空记录会被 syncer / retry 直接清掉，取消就丢了（复审阻断 A）。
     static func isScalarless(_ record: BookRecord) -> Bool {
-        record.progress == 0 && record.page == nil && record.locator == nil
+        guard !record.isCancelFact else { return false }
+        return record.progress == 0 && record.page == nil && record.locator == nil
     }
 
     /// 完全没有集合内容（书签 / 笔记 / 标注 / PDF 划线 / 墓碑）。与 `isScalarless`
