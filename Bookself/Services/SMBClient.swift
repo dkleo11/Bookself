@@ -217,29 +217,113 @@ final class SMBOperationGate: @unchecked Sendable {
     }
 }
 
+/// 连接建立/断开的可替换实现：生产路径直接走 AMSMB2；单测注入假实现来验证
+/// 「disconnect 失败必须退役」「退役后换新连接」等生命周期行为。
+/// 只覆盖建连/断开，文件操作仍直接走 `SMB2Manager`，不改变生产语义。
+struct SMBConnectionHooks: @unchecked Sendable {
+    var connectShare: @Sendable (SMB2Manager, String) async throws -> Void
+    var disconnectShare: @Sendable (SMB2Manager, Bool) async throws -> Void
+
+    static let live = SMBConnectionHooks(
+        connectShare: { manager, share in
+            try await manager.connectShare(name: share)
+        },
+        disconnectShare: { manager, gracefully in
+            try await manager.disconnectShare(gracefully: gracefully)
+        }
+    )
+}
+
+/// 放弃一条 manager 前的唯一安全判定。所有「释放/断开」路径都必须经过这里。
+///
+/// AMSMB2 4.0.3 在 `disconnectShare` 失败时不会清空 `SMB2Manager.client`；
+/// `SMB2Client.deinit` 看到仍连接就会再 `disconnect()`，重新 service 残留 PDU，
+/// 正是崩溃日志里的 use-after-free。因此「断开失败」一律退役，不管错误类型。
+/// 「建连失败」只有传输层错误才退役：认证/共享不存在等错误已经收到服务器响应，
+/// PDU 已完成，可以安全释放。
+enum ConnectionDisposal: Equatable {
+    case retire
+    case release
+
+    static func afterFailedDisconnect(_ error: any Error) -> ConnectionDisposal {
+        .retire
+    }
+
+    static func afterFailedConnect(_ error: any Error) -> ConnectionDisposal {
+        SMBClient.shouldRetireConnection(after: error) ? .retire : .release
+    }
+
+    /// `listShares` 用 AMSMB2 `with(shareName:)` 内部的局部 `SMB2Client`，
+    /// `SMB2Manager.client` 始终为 nil（成功/失败都在 `defer` 里 disconnect），
+    /// 释放这个临时 manager 不会触发 `SMB2Client.deinit` 的二次 disconnect。
+    static func forStatelessManager() -> ConnectionDisposal {
+        .release
+    }
+}
+
+/// 退役箱的纯策略：Bin 与 SMBClient 共用同一个上限，单测可直接断言触顶阈值。
+enum RetiredConnectionBinPolicy {
+    static let limit = 16
+    static func isSaturated(count: Int) -> Bool { count >= limit }
+}
+
 /// AMSMB2 4.0.3 的「超时即放弃」会在 libsmb2 里留下指向 Swift 栈上 `CBData`
 /// 的未完成 PDU。连接一旦发生过传输层错误，就再也不能被 service（包括
 /// `disconnectShare` 的 `wait_for_reply`）。这里用进程级强引用把这条 manager
 /// 保活：既不复用、也不断开，连 `SMB2Manager`/`SMB2Client` 的 deinit 都不会
-/// 触发 `disconnect()`。代价是极少数超时事件会留下一个 SMB 会话直到进程结束。
+/// 触发 `disconnect()`。
+///
+/// 增长上界（泄漏论证）：
+/// - `SMBClient.startConnection` 在 `isSaturated`（count ≥ limit）时拒绝任何
+///   新建连接，触顶后不再产生新的 manager；
+/// - 触顶瞬间已经建立的连接如果随后失败，仍必须被保活，所以计数上界是
+///   `limit + 触顶时仍存活的 SMBClient 连接数`。应用内连接的客户数是固定的
+///   少量（共享 client + 每个 store/同步目标一条），不随失败次数增长；
+/// - 因此反复刷新/重试只会得到明确的「请重启」错误，不会像无上限 Bin 那样
+///   随 NAS 抖动无限累积 fd / SMB 会话。
 private final class RetiredConnectionBin: @unchecked Sendable {
     static let shared = RetiredConnectionBin()
+    /// 显式上限：达到后停止新建连接，宁可报错也不继续堆积半死会话。
+    static let limit = RetiredConnectionBinPolicy.limit
 
     private let lock = NSLock()
-    private var managers: [SMB2Manager] = []
+    private var connections: [AnyObject] = []
 
     var count: Int {
         lock.lock()
         defer { lock.unlock() }
-        return managers.count
+        return connections.count
     }
 
-    func hold(_ manager: SMB2Manager, reason: String) {
+    var isSaturated: Bool {
         lock.lock()
-        managers.append(manager)
-        let total = managers.count
+        defer { lock.unlock() }
+        return RetiredConnectionBinPolicy.isSaturated(count: connections.count)
+    }
+
+    /// 记录一条已损坏的连接。**永远不能释放它**：`SMB2Client.deinit` 会再次
+    /// `disconnect()` 中毒 context。即使触顶也只能「保活 + 停止新建」，不能 evict。
+    func hold(_ connection: AnyObject, reason: String) {
+        lock.lock()
+        connections.append(connection)
+        let total = connections.count
         lock.unlock()
-        NSLog("Bookself: 隔离一条连接状态已损坏的 SMB 会话（累计 %d，原因：%@）", total, reason)
+        if total == Self.limit {
+            NSLog(
+                "Bookself: 隔离的 SMB 会话达到上限（%d/%d），已停止新建连接，请重启 App。原因：%@",
+                total, Self.limit, reason
+            )
+        } else if total > Self.limit {
+            NSLog(
+                "Bookself: 隔离的 SMB 会话超过上限（%d/%d）：仅可能来自触顶前已建立的连接，不再新建。原因：%@",
+                total, Self.limit, reason
+            )
+        } else {
+            NSLog(
+                "Bookself: 隔离一条连接状态已损坏的 SMB 会话（累计 %d/%d，原因：%@）",
+                total, Self.limit, reason
+            )
+        }
     }
 }
 
@@ -249,10 +333,17 @@ actor SMBClient {
     static let shared = SMBClient()
     private let fixedSettings: ServerSettings?
     private let fixedPassword: String
+    /// 建连/断开的实际实现；生产为 `.live`，单测可注入假实现。
+    private let connectionHooks: SMBConnectionHooks
 
-    init(settings: ServerSettings? = nil, password: String = "") {
+    init(
+        settings: ServerSettings? = nil,
+        password: String = "",
+        connectionHooks: SMBConnectionHooks = .live
+    ) {
         fixedSettings = settings
         fixedPassword = password
+        self.connectionHooks = connectionHooks
     }
 
     private struct ConnectionKey: Equatable {
@@ -265,13 +356,20 @@ actor SMBClient {
 
     private var manager: SMB2Manager?
     private var activeKey: ConnectionKey?
+    /// 最近一次尝试过的 key（即使随后退役/断开也保留），用于判断用户是否换了
+    /// 服务器/共享：换了就是新周期，应绕过旧退避。
+    private var lastAttemptKey: ConnectionKey?
     private var pendingConnect: (id: UUID, key: ConnectionKey, task: Task<Void, Error>)?
 
     /// 所有 AMSMB2 manager 访问的串行闸门（含连接建立与断开）。
     private let gate = SMBOperationGate()
 
-    /// 诊断/测试用：被隔离保活的 AMSMB2 连接数。
+    /// 诊断/测试用：被隔离保活的 AMSMB2 连接数 / 显式上限。
     static var retiredConnectionCount: Int { RetiredConnectionBin.shared.count }
+    static var retiredConnectionLimit: Int { RetiredConnectionBin.limit }
+    static var retiredConnectionDiagnostics: String {
+        "SMB 隔离连接 \(RetiredConnectionBin.shared.count)/\(RetiredConnectionBin.limit)"
+    }
 
     /// Short timeout while opening the connection so a wrong address fails fast.
     private let connectTimeout: TimeInterval = 20
@@ -309,13 +407,23 @@ actor SMBClient {
     func connect(_ settings: ServerSettings, password: String) async throws {
         await gate.acquire()
         defer { gate.release() }
-        try await ensureConnection(settings, password: password)
-        // 能连上就清掉退避：随后即使操作失败，也按一次新的传输失败重新计数。
-        noteConnectionReachable()
+        do {
+            // 显式「测试/开始使用连接」是用户动作：不受上一次失败的退避限制。
+            try await ensureConnection(settings, password: password, forceReconnect: true)
+            // 能连上就清掉退避：随后即使操作失败，也按一次新的传输失败重新计数。
+            noteConnectionReachable()
+        } catch {
+            if Self.isBackoffWorthy(error) { noteTransportFailure() }
+            throw error
+        }
     }
 
     /// 实际的「复用或替换」连接逻辑。**必须持有 `gate`**：这里会断开旧连接。
-    private func ensureConnection(_ settings: ServerSettings, password: String) async throws {
+    private func ensureConnection(
+        _ settings: ServerSettings,
+        password: String,
+        forceReconnect: Bool = false
+    ) async throws {
         let host = settings.host.trimmingCharacters(in: .whitespacesAndNewlines)
         let share = settings.share.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -343,14 +451,18 @@ actor SMBClient {
             return
         }
 
+        // 用户改了服务器/共享/账号：旧退避属于另一台服务器，不应拦住新连接。
+        let previousKey = activeKey ?? lastAttemptKey
+        let keyChanged = previousKey != nil && previousKey != key
+
         await dropConnection()
-        try await startConnection(key: key)
+        try await startConnection(key: key, forceReconnect: forceReconnect || keyChanged)
     }
 
     /// 串行化连接建立：并发调用同一个服务器时共用一个进行中的连接任务。
     /// 直接并行 `openConnection` 会各自建一个 SMB2Manager，输的那一路连接
     /// 泄漏，并且会把 `manager` 覆盖成另一条 socket。
-    private func startConnection(key: ConnectionKey) async throws {
+    private func startConnection(key: ConnectionKey, forceReconnect: Bool = false) async throws {
         if activeKey == key, manager != nil { return }
         if let pending = pendingConnect {
             if pending.key == key {
@@ -361,6 +473,18 @@ actor SMBClient {
             _ = try? await pending.task.value
         }
 
+        // 触顶后不再新建任何连接：继续建只会增加无法释放的半死会话。
+        if RetiredConnectionBin.shared.isSaturated {
+            throw Self.saturationError()
+        }
+        // 退避只作用于「建连」：已有连接上的操作不受影响（withManager 入口不再检查）。
+        // 显式重试（withManager 的换新连接重试、SidecarStore 的 disconnect 后重试）
+        // 通过 forceReconnect 豁免。
+        if !forceReconnect, let retryNotBefore, Date() < retryNotBefore {
+            throw SMBClientError.timeout("与服务器的连接刚刚中断，请稍后重试")
+        }
+
+        lastAttemptKey = key
         let id = UUID()
         let task = Task { try await self.openConnection(key: key) }
         pendingConnect = (id, key, task)
@@ -390,7 +514,7 @@ actor SMBClient {
             }
             newManager.timeout = connectTimeout
             do {
-                try await newManager.connectShare(name: key.share)
+                try await connectionHooks.connectShare(newManager, key.share)
                 newManager.timeout = transferTimeout
                 manager = newManager
                 activeKey = key
@@ -398,9 +522,10 @@ actor SMBClient {
             } catch {
                 // 超时/断线会在 libsmb2 留下悬空回调；这种半死连接不能
                 // `disconnectShare`，直接隔离保活。认证/配置错误已收到响应，可正常释放。
-                if Self.shouldRetireConnection(after: error) {
-                    Self.retire(newManager, error: error)
-                }
+                Self.apply(
+                    ConnectionDisposal.afterFailedConnect(error),
+                    to: newManager, error: error, context: "connectShare"
+                )
                 failure = Self.mapConnection(error, share: key.share)
             }
         }
@@ -420,6 +545,10 @@ actor SMBClient {
         await gate.acquire()
         defer { gate.release() }
         await dropConnection()
+        // 显式断开视为新的连接周期：清空退避，`SidecarStore` 的
+        // 「失败 → disconnect() → 立即重试」才能真的重新建连，而不是被
+        // 2 秒退避窗口直接打回。
+        noteConnectionReachable()
     }
 
     // MARK: Shares
@@ -454,6 +583,9 @@ actor SMBClient {
         guard (1...65535).contains(port) else {
             throw SMBClientError.connectionFailed("端口 \(target.port) 无效，应在 1–65535 之间")
         }
+        if RetiredConnectionBin.shared.isSaturated {
+            throw Self.saturationError()
+        }
         let candidates = Self.candidateURLs(host: host, port: port)
         guard !candidates.isEmpty else {
             throw SMBClientError.connectionFailed("服务器地址格式不对，请填 IP 或主机名（如 192.168.1.20）")
@@ -484,11 +616,14 @@ actor SMBClient {
                         return result == .orderedAscending
                     }
             } catch {
-                // 连接/枚举失败（尤其是超时）会留下未完成的 PDU 与悬空回调，
-                // 这条临时连接不能再被 deinit 或 disconnect 去 service。
-                if Self.shouldRetireConnection(after: error) {
-                    Self.retire(manager, error: error)
-                }
+                // `listShares` 的临时 manager 不持有 `SMB2Manager.client`（AMSMB2
+                // 在 `with(shareName:)` 内用局部 SMB2Client 并 defer disconnect），
+                // 任何失败下释放它都不会走到 `SMB2Client.deinit` 的 disconnect。
+                Self.apply(
+                    ConnectionDisposal.forStatelessManager(),
+                    to: manager, error: error, context: "listShares"
+                )
+                if Self.shouldRetireConnection(after: error) { noteTransportFailure() }
                 failure = Self.mapConnection(error, share: "")
             }
         }
@@ -506,18 +641,30 @@ actor SMBClient {
 
     /// 断开当前连接。**只能在持有 `gate` 时调用**：`disconnectShare` 与在飞
     /// 读请求并发会触发 AMSMB2 的回调上下文 use-after-free（后台→前台闪退）。
-    /// 能走到这里的 manager 必然没有发生过传输层错误：有错误的 manager 已被
-    /// `withManager` 隔离，不会执行本函数。
-    private func dropConnection() async {
-        if let manager {
-            try? await manager.disconnectShare(gracefully: true)
+    ///
+    /// 关键：AMSMB2 4.0.3 的 `disconnectShare` 失败时**不会**清空
+    /// `SMB2Manager.client`，manager 释放后 `SMB2Client.deinit` 会再次
+    /// `disconnect()` 并 service 残留 PDU。因此只要 disconnect 失败（无论是
+    /// ETIMEDOUT、ENOTCONN 还是未知错误），一律退役保活，绝不置 nil 交给 deinit。
+    func dropConnection() async {
+        guard let manager else {
+            activeKey = nil
+            return
         }
-        manager = nil
+        self.manager = nil
         activeKey = nil
+        do {
+            try await connectionHooks.disconnectShare(manager, true)
+        } catch {
+            Self.apply(
+                ConnectionDisposal.afterFailedDisconnect(error),
+                to: manager, error: error, context: "disconnect"
+            )
+        }
     }
 
     /// Returns the live manager, connecting from saved settings on first use.
-    private func currentManager() async throws -> SMB2Manager {
+    private func currentManager(forceReconnect: Bool = false) async throws -> SMB2Manager {
         let settings: ServerSettings
         let password: String
         if let fixedSettings {
@@ -533,25 +680,26 @@ actor SMBClient {
         // 总是走 ensureConnection：设置里换了服务器/共享/账号时，旧连接会在这里
         // 被换掉。旧实现只要 `manager != nil` 就直接复用，用户在设置里改了服务器后
         // 仍会读到上一台服务器的内容。调用方（withManager）已持有 gate。
-        try await ensureConnection(settings, password: password)
+        try await ensureConnection(settings, password: password, forceReconnect: forceReconnect)
         guard let manager else { throw SMBClientError.notConfigured }
         return manager
     }
 
     /// Runs an operation under the serial gate; rebuilds on a fresh connection
     /// once if the socket died.
-    private func withManager<T>(_ operation: (SMB2Manager) async throws -> T) async throws -> T {
+    ///
+    /// 退避不在这里拦截：已有连接上的操作必须照常执行；只有 `startConnection`
+    /// 新建连接时才看 `retryNotBefore`，显式重试通过 `forceReconnect` 豁免。
+    func withManager<T>(
+        forceReconnect: Bool = false,
+        _ operation: (SMB2Manager) async throws -> T
+    ) async throws -> T {
         await gate.acquire()
         defer { gate.release() }
 
-        // 上一次传输失败后的退避窗口：直接失败，不再建一条注定要被隔离的新连接。
-        if let retryNotBefore, Date() < retryNotBefore {
-            throw SMBClientError.timeout("与服务器的连接刚刚中断，请稍后重试")
-        }
-
         let manager: SMB2Manager
         do {
-            manager = try await currentManager()
+            manager = try await currentManager(forceReconnect: forceReconnect)
         } catch let error as SMBClientError {
             switch error {
             case .timeout, .connectionFailed: noteTransportFailure()
@@ -585,17 +733,22 @@ actor SMBClient {
             //
             // 因此这条连接不能断开、也不能复用：把它隔离保活，换一条全新连接
             // 重试一次。新连接是新的 libsmb2 context，不会碰到旧 PDU。
-            Self.retire(manager, error: error)
+            //
+            // 顺序很重要：必须在清空 `activeKey` **之前**捕获重连 key，否则
+            // `guard let key = activeKey` 恒为 nil，「换新连接重试一次」变成死代码。
+            let staleKey = activeKey
+            Self.apply(.retire, to: manager, error: error, context: "operation")
             if self.manager === manager {
                 self.manager = nil
                 self.activeKey = nil
             }
-            guard let key = activeKey else {
+            guard let key = staleKey else {
                 noteTransportFailure()
                 throw error
             }
             do {
-                try await startConnection(key: key)
+                // 这是同一调用内的显式重试：不受退避窗口限制。
+                try await startConnection(key: key, forceReconnect: true)
             } catch {
                 noteTransportFailure()
                 throw error
@@ -614,7 +767,7 @@ actor SMBClient {
                     noteConnectionReachable()
                     throw error
                 }
-                Self.retire(fresh, error: error)
+                Self.apply(.retire, to: fresh, error: error, context: "retry")
                 if self.manager === fresh {
                     self.manager = nil
                     self.activeKey = nil
@@ -717,9 +870,15 @@ actor SMBClient {
     }
 
     func write(_ data: Data, to path: String) async throws {
+        try await write(data, to: path, forceReconnect: false)
+    }
+
+    /// `forceReconnect` 只用于数据恢复等「内部显式重试」路径：连接已因传输错误
+    /// 退役时，不能被上一次失败留下的退避窗口拦住，否则回滚写不进去。
+    private func write(_ data: Data, to path: String, forceReconnect: Bool) async throws {
         let target = Self.normalizedPath(path)
         do {
-            try await withManager { manager in
+            try await withManager(forceReconnect: forceReconnect) { manager in
                 // AMSMB2's append truncates first and requires an existing file.
                 do {
                     try await manager.write(data: data, toPath: target) { _ in true }
@@ -900,7 +1059,8 @@ actor SMBClient {
     private func restoreFile(_ previous: Data, to target: String) async {
         for attempt in 0..<3 {
             do {
-                try await write(previous, to: target)
+                // 数据恢复是内部显式重试：不能被传输失败后的退避窗口拦住。
+                try await write(previous, to: target, forceReconnect: true)
                 return
             } catch {
                 if attempt < 2 {
@@ -909,7 +1069,7 @@ actor SMBClient {
             }
         }
         if let backup = try? await data(at: target + ".bak"), !backup.isEmpty {
-            try? await write(backup, to: target)
+            try? await write(backup, to: target, forceReconnect: true)
         }
         NSLog("Bookself: 原子写回滚未能恢复 \(target)（旧内容仍在 \(target).bak）")
     }
@@ -1152,8 +1312,42 @@ actor SMBClient {
         looksDisconnected(error)
     }
 
-    private static func retire(_ manager: SMB2Manager, error: any Error) {
-        RetiredConnectionBin.shared.hold(manager, reason: error.localizedDescription)
+    /// 是否应该计入传输失败退避（用于显式的 `connect()` / `listShares()`）。
+    /// 认证 / 文件级错误不改变退避，避免「密码写错」也触发 60 秒冷却。
+    private static func isBackoffWorthy(_ error: any Error) -> Bool {
+        if shouldRetireConnection(after: error) { return true }
+        guard let error = error as? SMBClientError else { return false }
+        switch error {
+        case .timeout, .connectionFailed: return true
+        default: return false
+        }
+    }
+
+    /// 放弃一条 manager 的唯一出口。所有释放/断开路径都必须调用它，
+    /// 由 `ConnectionDisposal` 给出「退役保活 / 安全释放」的判定。
+    private static func apply(
+        _ disposal: ConnectionDisposal,
+        to manager: SMB2Manager,
+        error: any Error,
+        context: String
+    ) {
+        switch disposal {
+        case .retire:
+            RetiredConnectionBin.shared.hold(
+                manager, reason: "\(context): \(error.localizedDescription)"
+            )
+        case .release:
+            // 已确认这条 manager 没有可被 deinit service 的 client；引用离开
+            // 作用域即可安全释放。保留日志便于现场核对没有漏掉的退役。
+            NSLog("Bookself: 释放一条未退役的 SMB 连接（%@）：%@", context, error.localizedDescription)
+        }
+    }
+
+    private static func saturationError() -> SMBClientError {
+        .connectionFailed(
+            "已隔离 \(RetiredConnectionBin.shared.count) 条连接状态损坏的 SMB 会话"
+            + "（上限 \(RetiredConnectionBin.limit)），为避免闪退已暂停新建连接，请重启 App"
+        )
     }
 
     private static func looksDisconnected(_ error: any Error) -> Bool {
