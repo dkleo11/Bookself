@@ -887,6 +887,115 @@ final class RecordSyncCoreTests: XCTestCase {
         XCTAssertEqual(SidecarStore.openingRecord(local: nil, remote: remote), remote)
     }
 
+    /// P0-2：本机刚取消已读完后写出的 <1 pending，必须压过服务器还残留的旧 1.0
+    /// 标量；书签等集合仍按并集合并。普通翻页 pending 不受影响（见上一条用例）。
+    func testOpeningRecordForPendingPrefersCanceledProgress() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let localBookmark = bookmark(UUID(), page: 2)
+        var local = record(
+            progress: 0.42, page: nil, locator: nil,
+            bookmarks: [localBookmark],
+            updatedAt: cancelAt
+        )
+        local.finishedChangedAt = cancelAt
+        let pending = PendingEdit(
+            record: local,
+            reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        // 服务器旧 1.0：延迟推送时 updatedAt 可能更晚，但只有写入时间、没有事件时间。
+        var remote = record(progress: 1.0, page: 100, locator: "ep:last")
+        remote.updatedAt = cancelAt.addingTimeInterval(600)
+
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: remote, localCancelledAt: cancelAt
+        )
+        XCTAssertEqual(opened.progress, 0.42, accuracy: 1e-9,
+                       "取消 pending 的 <1 进度不能被服务器旧 1.0 覆盖")
+        XCTAssertNil(opened.page, "旧末页页码必须丢弃")
+        XCTAssertNil(opened.locator, "旧末页 locator 必须丢弃")
+        XCTAssertEqual(opened.bookmarks.map(\.id), [localBookmark.id], "本机书签不能丢")
+        XCTAssertEqual(opened.finishedChangedAt, cancelAt)
+    }
+
+    /// 没有本机取消状态（普通翻页 pending）：维持「服务器优先」，pending 只并集合。
+    func testOpeningRecordForPendingKeepsServerWithoutCancelState() {
+        let local = record(progress: 0.2, page: 2, locator: "ep:ch3:0",
+                           updatedAt: Date(timeIntervalSince1970: 900))
+        let remote = record(progress: 0.5, page: 25, locator: "ep:ch5:0",
+                            updatedAt: Date(timeIntervalSince1970: 100))
+        let pending = PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: local.updatedAt)
+
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: remote, localCancelledAt: nil
+        )
+        XCTAssertEqual(opened.progress, 0.5)
+        XCTAssertEqual(opened.page, 25)
+        XCTAssertEqual(opened.locator, "ep:ch5:0")
+    }
+
+    /// 服务器记录带着比本机取消更晚的真实完成事件时间：另一台设备取消后又确实
+    /// 读完了，服务器赢，不能拿本机旧取消把新的完成压回去（P1-2）。
+    func testOpeningRecordForPendingYieldsToNewerRemoteFinishEvent() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_000)
+        var local = record(progress: 0.4, page: nil, updatedAt: cancelAt)
+        local.finishedChangedAt = cancelAt
+        let pending = PendingEdit(
+            record: local,
+            reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        var remote = record(progress: 1.0, page: 100)
+        remote.finishedChangedAt = cancelAt.addingTimeInterval(60)
+        remote.updatedAt = cancelAt.addingTimeInterval(60)
+
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: remote, localCancelledAt: cancelAt
+        )
+        XCTAssertEqual(opened.progress, 1.0, "更晚的真实完成事件必须赢")
+        XCTAssertEqual(opened.page, 100)
+    }
+
+    /// P1-2：performReaderSave 必须保留调用方给的取消 reason 与完成事件时间，
+    /// 远端延迟写入的 updatedAt 不能替换掉本机取消事件时间。
+    @MainActor
+    func testReaderSavePreservesCancelPendingReasonAndFinishEventTime() async {
+        let meta = MemMeta()
+        let cancelAt = Date(timeIntervalSince1970: 1_900_000)
+        var remote = BookRecord(bookKey: "k", relativePath: "/书.epub", title: "书",
+                                progress: 1.0, page: 100)
+        remote.updatedAt = cancelAt.addingTimeInterval(600)
+        var synced: BookRecord?
+
+        _ = await ReaderSyncCoordinator.performReaderSave(
+            key: "k",
+            relativePath: "/书.epub",
+            title: "书",
+            meta: meta,
+            pendingReason: ReaderSyncCoordinator.cancelPendingReason,
+            mutate: { record in
+                record.progress = 0.42
+                record.page = nil
+                record.locator = nil
+                record.finishedChangedAt = cancelAt
+            },
+            loadRemote: { remote },
+            onPendingStaged: {},
+            sync: { record in
+                synced = record
+                return .pending(record: record, reason: "离线")
+            }
+        )
+
+        XCTAssertEqual(meta.readPending("k")?.reason, ReaderSyncCoordinator.cancelPendingReason,
+                       "取消 pending 的 reason 不能被二阶段合并冲掉")
+        XCTAssertEqual(meta.readPending("k")?.record.progress ?? -1, 0.42, accuracy: 1e-9)
+        XCTAssertEqual(meta.readPending("k")?.record.finishedChangedAt, cancelAt)
+        XCTAssertEqual(synced?.progress ?? -1, 0.42, accuracy: 1e-9)
+        XCTAssertEqual(synced?.finishedChangedAt, cancelAt,
+                       "远端集合合并后仍要保留取消事件时间，而不是延迟写入时间")
+    }
+
     /// 标注删除墓碑同样参与合并：服务器权威只作用于标量，集合仍按并集 + 墓碑。
     func testOpeningRecordKeepsDeletionTombstones() {
         let highlightID = UUID()

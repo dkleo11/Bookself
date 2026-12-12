@@ -26,6 +26,14 @@ struct BookRecord: Codable, Equatable {
     var pdfMarkDeletions: [String]? = nil
     var updatedAt: Date = Date()
     var deviceName: String = ""
+    /// 「已读完状态」最后一次变化（完成 / 取消）的**事件**时间。
+    ///
+    /// `updatedAt` 是队列写入 / 推送时刻（`performReaderSave` staging 与 syncer 写远端都会
+    /// 把它改成 now），不能代表用户真正到达末页、或按下取消的时刻：离线读完延迟上传的
+    /// 1.0 记录会拿到一个晚于另一台设备取消的 `updatedAt`，从而把取消反杀（复审 P1-2）。
+    /// 本字段只记事件本身，合并时随标量一起挑；旧客户端不认识这个键会忽略，旧侧车没有
+    /// 这个键 → nil，比较时退回 `updatedAt`（向后兼容）。
+    var finishedChangedAt: Date? = nil
 
     /// 删除墓碑（书签 / 笔记 / 标注）。旧客户端不认识这个字段会忽略它；
     /// 新客户端合并时按 id + 时间抵消被删条目，避免「并集合并把删除复活」。
@@ -1154,6 +1162,43 @@ actor SidecarStore: SidecarRemote {
         return BookRecordSyncPlanner.withScalars(union, scalarFrom: remote)
     }
 
+    /// 打开书时这条本机 pending 是否应该压过服务器的旧 100% 标量（P0-2）。
+    ///
+    /// 只覆盖一种真实冲突：本机 pending 是 <1 的阅读进度，服务器还停在旧的 progress=1.0，
+    /// 且本机 `LibraryStore` 在记录之外保存的「已读完状态时间」显示这本书刚被取消过。
+    /// 普通翻页 pending 仍由服务器优先（见 `openingRecord`）；服务器记录若带着比本机取消
+    /// **更晚**的真实完成事件时间（另一台设备取消后又确实读完了），也让服务器赢。
+    /// 旧客户端写出的记录没有事件时间：不能用写入时刻 `updatedAt` 推翻本机取消（P1-2）。
+    static func preferCanceledPending(
+        _ pending: PendingEdit?,
+        remote: BookRecord,
+        localCancelledAt: Date?
+    ) -> Bool {
+        guard let pending, let localCancelledAt else { return false }
+        let local = pending.record
+        guard local.progress.isFinite, local.progress > 0, local.progress < 1,
+              remote.progress.isFinite, remote.progress >= 1 else { return false }
+        if let remoteFinish = remote.finishedChangedAt, remoteFinish > localCancelledAt {
+            return false
+        }
+        return true
+    }
+
+    /// 打开书时用哪份标量：取消已读写的 <1 pending 优先于服务器旧 1.0；
+    /// 其余情况维持「服务器优先，pending 只并集合」。
+    static func openingRecordForPending(
+        _ pending: PendingEdit?,
+        remote: BookRecord,
+        localCancelledAt: Date?
+    ) -> BookRecord {
+        guard let pending else { return remote }
+        if preferCanceledPending(pending, remote: remote, localCancelledAt: localCancelledAt) {
+            let union = merged(local: pending.record, remote: remote)
+            return BookRecordSyncPlanner.withScalars(union, scalarFrom: pending.record)
+        }
+        return openingRecord(local: pending.record, remote: remote)
+    }
+
     /// 打开书时服务器记录存在但 `isScalarless`（没有可信阅读位置）、本机又没有 pending：
     /// 决定返回给界面的记录。返回 `nil` 表示两端都没有任何可显示内容。
     ///
@@ -2270,6 +2315,9 @@ enum BookRecordSyncPlanner {
         record.page = scalars.page
         record.locator = scalars.locator
         record.updatedAt = scalars.updatedAt
+        // 完成状态事件时间属于标量：标量取谁，它就跟谁走；否则一次合并会把
+        // 「用户真正读完 / 取消的时刻」换成另一端的写入时刻（P1-2）。
+        record.finishedChangedAt = scalars.finishedChangedAt
         if !scalars.deviceName.isEmpty { record.deviceName = scalars.deviceName }
         return record
     }
@@ -2277,7 +2325,8 @@ enum BookRecordSyncPlanner {
     static func scalarDiffers(_ a: BookRecord, _ b: BookRecord) -> Bool {
         abs(a.progress - b.progress) > 1e-9 ||
             a.page != b.page ||
-            (a.locator ?? "") != (b.locator ?? "")
+            (a.locator ?? "") != (b.locator ?? "") ||
+            a.finishedChangedAt != b.finishedChangedAt
     }
 
     static func collectionsEqual(_ a: BookRecord, _ b: BookRecord) -> Bool {

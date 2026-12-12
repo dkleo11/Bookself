@@ -497,12 +497,14 @@ final class FinishedBadgeTests: XCTestCase {
         XCTAssertEqual(final.progress, 1.0, accuracy: 1e-9)
     }
 
-    /// P1-3：总页数未知（pageCount=0）时 100% 可能只是 0 页 / 占位页算出来的
-    /// 伪值，不能归一化成已读完；首页分区与记录回写两条路径都仍按 isFinished
-    /// 判定。影响面：审查实测 186 本（132 EPUB + 54 PDF）升级后保持
-    /// 「继续阅读 · 100%」，直到有真实页数证据。
-    func testHundredPercentWithoutKnownPageCountIsNotNormalized() throws {
-        let book = serverBook("伪百分百", progress: 0.6) // pageCount = 0
+    /// P0-1：真实用户形态 —— 186 本 `progress=1.0 && isFinished=false` 全部
+    /// `pageCount=0`，但有 `lastOpened`（186/186 都有）。口径：100% 一律视为
+    /// 已读完；只有「0 页且从未打开」才排除。首页分区与记录回写两条路径都必须
+    /// 把这批书归进「已读完」，而不是继续「继续阅读 · 100%」。
+    func testHundredPercentWithoutPageCountButOpenedIsNormalized() throws {
+        // 与真实数据同形：pageCount=0、lastOpened 有值、isFinished=false。
+        let book = serverBook("真书百分百", progress: 1.0,
+                             lastOpened: Date().addingTimeInterval(-600))
         let store = store(with: [book])
 
         let legacy = entry(for: book, progress: 1.0,
@@ -512,26 +514,328 @@ final class FinishedBadgeTests: XCTestCase {
         store.applyHomeIndex(index, identity: identity)
 
         let after = try storedBook(store, id: book.id)
-        XCTAssertFalse(after.isFinished, "pageCount=0 的 100% 不能证明读到末页")
-        XCTAssertEqual(after.progressText, "100%")
+        XCTAssertTrue(after.isFinished, "pageCount=0 不是门槛：有 lastOpened 的 100% 就是已读完")
+        XCTAssertEqual(after.progressText, "已读完")
         let sections = self.sections(for: store, index: index)
-        XCTAssertTrue(sections.finished.isEmpty, "伪 100% 不能进已读完分区")
-        XCTAssertEqual(sections.continueReading.map(\.id), [book.id])
+        XCTAssertEqual(sections.finished.map(\.id), [book.id])
+        XCTAssertTrue(sections.continueReading.isEmpty)
 
-        // 记录回写路径同样不能归一化。
+        // 记录回写路径同样归一（186 本 records 也都是 100%）。
         store.applyReadingRecord(
             bookID: book.id, progress: 1.0, page: 100,
             recordUpdatedAt: Date()
         )
-        XCTAssertFalse(try storedBook(store, id: book.id).isFinished,
-                       "pageCount=0 时记录里的 100% 也不能补已读完")
+        XCTAssertTrue(try storedBook(store, id: book.id).isFinished,
+                      "pageCount=0 时记录里的 100% 也要补已读完")
     }
 
-    /// P2：0.995–0.999 还没进「已读完」区，显示 100% 会让用户看到
-    /// 「100% 却不算读完」的矛盾；百分比改为向下取整。
-    func testNearHundredProgressTextTruncatesTo99Percent() {
+    /// 真实书库形态的批量验证：132 EPUB + 54 PDF，全部 `pageCount=0`、
+    /// `progress=1.0`、`isFinished=false`、每本都有 `lastOpened` 与 home 条目。
+    /// 应用 home 记录后 186/186 必须进「已读完」，继续阅读分区清空。
+    func testRealShapeOfHundredEightySixHundredPercentBooksAllFinish() throws {
+        let now = Date()
+        var books: [Book] = []
+        var entries: [HomeIndexEntry] = []
+        for index in 0..<186 {
+            let format: BookFormat = index < 132 ? .epub : .pdf
+            var book = Book(title: "书 \(index)", author: "")
+            book.id = UUID()
+            book.origin = .server
+            book.remotePath = "/Books/书-\(index).\(format.rawValue)"
+            book.remoteShelfIdentity = identity
+            book.format = format
+            book.pageCount = 0
+            book.progress = 1.0
+            book.isFinished = false
+            book.lastOpened = now.addingTimeInterval(-Double(index + 60))
+            books.append(book)
+            entries.append(entry(
+                for: book, progress: 1.0,
+                lastOpened: now.addingTimeInterval(-Double(index + 60)),
+                updatedAt: now.addingTimeInterval(-Double(index + 60)),
+                isFinished: false
+            ))
+        }
+
+        let store = store(with: books)
+        let index = HomeIndex(books: entries)
+        store.applyHomeIndex(index, identity: identity)
+
+        XCTAssertEqual(store.books.filter(\.isFinished).count, 186,
+                       "186 本真实形态的书必须全部变成已读完")
+        XCTAssertEqual(store.books.filter { $0.progressText == "已读完" }.count, 186)
+        let sections = self.sections(for: store, index: index)
+        XCTAssertEqual(sections.finished.count, 186)
+        XCTAssertTrue(sections.continueReading.isEmpty,
+                      "100%/未读完的 186 本不能再留在「继续阅读」")
+    }
+
+    /// 唯一排除项：0 页且从未打开（`pageCount=0 && lastOpened=nil`）的占位 100%
+    /// 没有任何打开证据，仍按 isFinished 判定，绝不归一成已读完。
+    func testHundredPercentWithoutPageCountAndNeverOpenedStaysUnfinished() throws {
+        let book = serverBook("占位百分百", progress: 1.0) // pageCount=0, lastOpened=nil
+        let store = store(with: [book])
+
+        let placeholder = entry(for: book, progress: 1.0, lastOpened: nil,
+                                updatedAt: nil, isFinished: false)
+        let index = HomeIndex(books: [placeholder])
+        store.applyHomeIndex(index, identity: identity)
+
+        let after = try storedBook(store, id: book.id)
+        XCTAssertFalse(after.isFinished, "0 页且从未打开的 100% 是占位数据")
+        XCTAssertEqual(after.progressText, "99%", "接近 100% 但未读完：显示 99%，不显示 100%")
+        let sections = self.sections(for: store, index: index)
+        XCTAssertTrue(sections.finished.isEmpty)
+        XCTAssertEqual(sections.continueReading.map(\.id), [book.id])
+    }
+
+    // MARK: - 7. P0-2：真实打开链路（记录 → 恢复落页 → markOpened → 卡片）
+
+    /// 取消已读完后重开：服务器还残留旧 100% 记录，走**真实打开链路**
+    /// `loadReadingRecord` 的 pending 裁决 → `ReaderOpenRestore.plan` →
+    /// `ReaderOpenRestore.adoptRestoredPage`（生产 `adoptRestoredPage` 的同一实现）
+    /// → 下一次翻页。卡片不能回 100%，翻页也不能提前自动完成。
+    func testCancelThenReopenThroughRestoreChainKeepsCanceledProgress() throws {
+        let book = serverBook("取消后真实重开", progress: 0.42) // pageCount=0, 与 186 本同形
+        let store = store(with: [book])
+
+        store.markFinished(book)
+        let finished = try storedBook(store, id: book.id)
+        XCTAssertTrue(finished.isFinished)
+        store.toggleFinished(finished)
+
+        let cancelled = try storedBook(store, id: book.id)
+        XCTAssertFalse(cancelled.isFinished, "取消必须立即生效")
+        XCTAssertEqual(cancelled.progress, 0.42, accuracy: 1e-9)
+        let cancelTime = try XCTUnwrap(store.finishedStateChangeDate(for: book.id))
+
+        // 服务器旧记录：progress=1.0、末页 page、updatedAt 早于取消。
+        let stale = BookRecord(
+            bookKey: SidecarStore.bookKey(forRelativePath: book.remotePath!),
+            relativePath: book.remotePath!,
+            title: book.title,
+            progress: 1.0,
+            locator: "ep:last",
+            page: 100,
+            updatedAt: cancelTime.addingTimeInterval(-3600)
+        )
+        // 本机取消写出的 pending（真实坐标：<1 进度、事件时间=取消时刻）。
+        var pendingRecord = stale
+        pendingRecord.progress = 0.42
+        pendingRecord.page = nil
+        pendingRecord.locator = nil
+        pendingRecord.finishedChangedAt = cancelTime
+        pendingRecord.updatedAt = cancelTime
+        let pending = PendingEdit(
+            record: pendingRecord,
+            reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelTime
+        )
+
+        // 1) loadReadingRecord 的裁决：取消 pending 的标量优先于服务器旧 1.0。
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: stale, localCancelledAt: cancelTime
+        )
+        XCTAssertEqual(opened.progress, 0.42, accuracy: 1e-9,
+                       "刚取消的本机 pending 不能被服务器旧 1.0 覆盖 (P0-2)")
+        XCTAssertNil(opened.page, "旧末页页码必须丢弃")
+
+        // 2) ReaderView.applyRecord 的恢复计划：识别 stale 旧 100%，改用取消进度。
+        let plan = ReaderOpenRestore.plan(
+            record: opened, localBook: cancelled, cancellationStateAt: cancelTime
+        )
+        XCTAssertTrue(plan.suppressRestoreWrite)
+        XCTAssertEqual(plan.progress, 0.42, accuracy: 1e-9)
+        XCTAssertNil(plan.pageNumber)
+        XCTAssertNil(plan.locator)
+
+        // 3) 分页完成后落页：100 页排版按 42% 落到第 41 页（下标 41），不是末页。
+        let page = ReaderPageLogic.resolveRestoredPage(
+            pageNumber: plan.pageNumber,
+            progress: plan.progress,
+            pageCount: 100,
+            locatorPage: nil
+        )
+        XCTAssertEqual(page, 41)
+
+        // 4) 生产 adoptRestoredPage 实现：程序化落页不写书架进度。
+        ReaderOpenRestore.adoptRestoredPage(
+            library: store, book: cancelled,
+            index: page, pageCount: 100,
+            suppressRestoreWrite: plan.suppressRestoreWrite
+        )
+        let afterRestore = try storedBook(store, id: book.id)
+        XCTAssertFalse(afterRestore.isFinished, "重开落页绝不能把取消翻回已读完")
+        XCTAssertEqual(afterRestore.progress, 0.42, accuracy: 1e-9,
+                       "旧 100% 记录不能把卡片写回 100%")
+        XCTAssertEqual(afterRestore.progressText, "42%")
+
+        // 5) 重开后用户真的翻一页：保持未读完、按新页码写进度，不自动完成。
+        store.markOpened(afterRestore, progress: 43.0 / 100)
+        let afterTurn = try storedBook(store, id: book.id)
+        XCTAssertFalse(afterTurn.isFinished)
+        XCTAssertEqual(afterTurn.progress, 0.43, accuracy: 1e-9)
+        XCTAssertEqual(afterTurn.progressText, "43%")
+        XCTAssertFalse(
+            ReaderCompletionLogic.shouldAutoFinish(progress: afterTurn.progress,
+                                                   isFinished: afterTurn.isFinished),
+            "第 43 页不能触发自动完成（旧实现恢复落末页后下一次翻页就回已读完）"
+        )
+    }
+
+    /// P1-2：延迟推送的 1.0 记录，写入时间晚于取消（updatedAt = 取消后 10 分钟），
+    /// 但真实完成事件时间早于取消（finishedChangedAt = 取消前 1 分钟）：
+    /// 必须按事件时间判 stale，不能按写入时间重新补完成。
+    func testDelayedHundredRecordWithOlderFinishEventDoesNotRefinish() throws {
+        let book = serverBook("延迟推送", progress: 0.5)
+        let store = store(with: [book])
+        store.markFinished(book)
+        let finished = try storedBook(store, id: book.id)
+        store.toggleFinished(finished)
+        let cancelTime = try XCTUnwrap(store.finishedStateChangeDate(for: book.id))
+
+        store.applyReadingRecord(
+            bookID: book.id,
+            progress: 1.0,
+            page: 100,
+            recordUpdatedAt: cancelTime.addingTimeInterval(600), // 延迟写入时刻
+            recordFinishedAt: cancelTime.addingTimeInterval(-60)  // 真实完成早于取消
+        )
+        let after = try storedBook(store, id: book.id)
+        XCTAssertFalse(after.isFinished, "写入时间晚于取消不代表完成事件更晚 (P1-2)")
+        XCTAssertEqual(after.progress, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(after.progressText, "50%")
+
+        // 真实完成事件时间晚于取消：另一台设备取消后又确实读完，必须采纳。
+        store.applyReadingRecord(
+            bookID: book.id,
+            progress: 1.0,
+            page: 100,
+            recordUpdatedAt: Date(),
+            recordFinishedAt: cancelTime.addingTimeInterval(60)
+        )
+        XCTAssertTrue(try storedBook(store, id: book.id).isFinished)
+    }
+
+    // MARK: - 8. P1-1：取消记录的 pending 队列（非当前服务器 / 配置缺失路径）
+
+    /// 直写失败：取消记录必须先落 pending（带取消 reason 与事件时间），返回 false，
+    /// 下次启动 / 切回该服务器补写；直写成功则清掉 pending。
+    func testCanceledRecordDirectWriteStagesPendingUntilSuccess() async throws {
+        let temp = tempDirectory.appendingPathComponent("cancel-pending", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        var book = serverBook("外来服务器", progress: 0.4)
+        // 其它 profile 的服务器身份（不是当前激活的那台）。
+        book.remoteShelfIdentity = "smb://other-nas.example:445/books/Books"
+        let route = RecordRoute(
+            backend: FailingRecordBackend(),
+            key: SidecarStore.bookKey(forRelativePath: book.remotePath!),
+            origin: .server,
+            usedLocalFallback: false,
+            relativePath: book.remotePath!,
+            identity: book.remoteShelfIdentity
+        )
+        // 无小数秒：FileSyncMetaStore 的 JSON 用 ISO8601（与侧车同口径），
+        // 带小数的事件时间读回会被截断，比较时统一用整秒。
+        let cancelAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let wrote = await LibraryStore.persistCanceledRecordDirectly(
+            book: book, route: route, progress: 0.4, page: nil,
+            canceledAt: cancelAt, metaDirectory: temp
+        )
+        XCTAssertFalse(wrote, "直写失败必须如实返回 false")
+
+        let meta = FileSyncMetaStore(directory: temp)
+        let pending = meta.readPending(route.key)
+        XCTAssertNotNil(pending, "失败后必须留下 pending，不能只 NSLog")
+        XCTAssertEqual(pending?.reason, ReaderSyncCoordinator.cancelPendingReason)
+        XCTAssertEqual(pending?.record.progress ?? -1, 0.4, accuracy: 1e-9)
+        XCTAssertEqual(pending?.record.finishedChangedAt, cancelAt)
+
+        // 直写成功：pending 必须清掉（取消已是远端持久事实）。
+        let okRoute = RecordRoute(
+            backend: InMemoryRecordBackend(),
+            key: route.key, origin: .server, usedLocalFallback: false,
+            relativePath: route.relativePath, identity: route.identity
+        )
+        let wroteAgain = await LibraryStore.persistCanceledRecordDirectly(
+            book: book, route: okRoute, progress: 0.4, page: nil,
+            canceledAt: cancelAt, metaDirectory: temp
+        )
+        XCTAssertTrue(wroteAgain)
+        XCTAssertNil(meta.readPending(route.key), "成功直写后 pending 必须清掉")
+
+        try? FileManager.default.removeItem(at: temp)
+    }
+
+    /// 配置缺失（本机回退）的取消 pending：启动补写成功后才清 pending；
+    /// 补写失败的条目原样保留，下次启动再试。
+    func testReplayLocalFallbackCancelPendingsClearsOnlyOnSuccess() async throws {
+        let directory = tempDirectory.appendingPathComponent("replay-meta", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let meta = FileSyncMetaStore(directory: directory)
+        var record = BookRecord(bookKey: "fallback-key", relativePath: "", title: "本机回退")
+        record.progress = 0.3
+        record.finishedChangedAt = Date()
+        _ = meta.writePending("fallback-key", PendingEdit(
+            record: record,
+            reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: Date()
+        ))
+        var normal = BookRecord(bookKey: "normal-key", relativePath: "", title: "普通翻页")
+        normal.progress = 0.2
+        _ = meta.writePending("normal-key", PendingEdit(
+            record: normal, reason: "阅读器保存，等待同步", stagedAt: Date()
+        ))
+
+        let backend = InMemoryRecordBackend()
+        let replayed = await LibraryStore.replayLocalFallbackCancelPendings(
+            directory: directory, backend: backend
+        )
+        XCTAssertEqual(replayed, 1)
+        XCTAssertNil(meta.readPending("fallback-key"), "补写成功后清掉取消 pending")
+        XCTAssertNotNil(meta.readPending("normal-key"), "普通翻页 pending 不属本补写队列，不能动")
+        let saved = await backend.record(for: "fallback-key")
+        XCTAssertEqual(saved?.progress ?? -1, 0.3, accuracy: 1e-9)
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// P2：只对 >=0.995 特判「99%」，其余恢复四舍五入与 Android 一致。
+    func testProgressTextRoundsExceptNearHundred() {
         XCTAssertEqual(Book(title: "接近完成", author: "", progress: 0.99684).progressText, "99%")
         XCTAssertEqual(Book(title: "接近完成", author: "", progress: 0.999).progressText, "99%")
         XCTAssertEqual(Book(title: "正常", author: "", progress: 0.42).progressText, "42%")
+        // 复审真实数据：0.227758007 → Android 23%（旧全局 floor 是 22%）；
+        // 0.009594 旧 floor 显示「0%」，四舍五入后与 Android 一致显示 1%。
+        XCTAssertEqual(Book(title: "22.7%", author: "", progress: 0.227758007).progressText, "23%")
+        XCTAssertEqual(Book(title: "0.96%", author: "", progress: 0.009594).progressText, "1%")
+        XCTAssertEqual(Book(title: "78.7%", author: "", progress: 0.787037037).progressText, "79%")
     }
+}
+
+/// P1-1 用例的假记录后端：每次保存都失败（模拟外来服务器不可达）。
+private actor FailingRecordBackend: RecordBackend {
+    func load(key: String) async throws -> BookRecord? { nil }
+
+    func save(_ record: BookRecord) async throws {
+        throw NSError(
+            domain: "FailingRecordBackend", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "测试：服务器不可达"]
+        )
+    }
+
+    func delete(key: String) async throws {}
+}
+
+/// P1-1 / 启动补写用例的内存记录后端。
+private actor InMemoryRecordBackend: RecordBackend {
+    private var records: [String: BookRecord] = [:]
+
+    func load(key: String) async throws -> BookRecord? { records[key] }
+
+    func save(_ record: BookRecord) async throws { records[record.bookKey] = record }
+
+    func delete(key: String) async throws { records[key] = nil }
+
+    func record(for key: String) -> BookRecord? { records[key] }
 }

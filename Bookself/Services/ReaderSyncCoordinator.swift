@@ -474,12 +474,24 @@ final class ReaderSyncCoordinator: ObservableObject {
     }
 
     /// 元数据子目录名。用 SHA-256 前 16 个 hex 字符，避免路径里的字符问题。
-    static func directoryName(for identity: String) -> String {
+    nonisolated static func directoryName(for identity: String) -> String {
         let digest = SHA256.hash(data: Data(identity.utf8))
         return "server-" + digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static var metaRoot: URL {
+    /// 取消已读完写出的 pending 的 reason 标记。打开书时据此（结合 LibraryStore 的
+    /// 完成状态时间）识别「刚取消」的待重试记录，普通翻页 pending 不受影响。
+    nonisolated static let cancelPendingReason = "取消已读完，等待同步"
+
+    /// 指定服务器身份（nil / 空 = 本机回退记录）的同步元数据目录。
+    /// 与 `metaStore(for target)` 同一布局，供「非当前服务器 / 配置缺失」的直接写入路径
+    /// 把取消记录暂存到正确身份的 pending 队列（P1-1）。
+    nonisolated static func metaDirectory(for identity: String?) -> URL {
+        guard let identity, !identity.isEmpty else { return metaRoot }
+        return metaRoot.appendingPathComponent(directoryName(for: identity), isDirectory: true)
+    }
+
+    nonisolated private static var metaRoot: URL {
         CoverStore.documentsDirectory
             .appendingPathComponent("Records", isDirectory: true)
             .appendingPathComponent("SyncMeta", isDirectory: true)
@@ -714,12 +726,17 @@ final class ReaderSyncCoordinator: ObservableObject {
     ///
     /// `base` 只给「打开书时迁移旧标注坐标」用：那条写回不是用户翻页产生的，
     /// 必须以刚读到的服务器权威记录为底稿，不能拿本机旧基线里的页号去覆盖服务器。
+    ///
+    /// - Returns: 是否成功排进队列。`bookKey` / 当前服务器目标缺失时返回 false，
+    ///   调用方（取消已读完）必须自己兜底落 pending，不能把「没排队」当成已保存（P1-1）。
+    @discardableResult
     func enqueueReaderSave(
         book: Book,
         base: BookRecord? = nil,
+        pendingReason: String = "阅读器保存，等待同步",
         mutate: @escaping (inout BookRecord) -> Void
-    ) {
-        guard let key = bookKey(for: book), let target = makeTarget() else { return }
+    ) -> Bool {
+        guard let key = bookKey(for: book), let target = makeTarget() else { return false }
         let relativePath = book.remotePath ?? ""
         let title = book.title
         let bookID = book.id
@@ -738,6 +755,7 @@ final class ReaderSyncCoordinator: ObservableObject {
                 title: title,
                 meta: meta,
                 base: base,
+                pendingReason: pendingReason,
                 mutate: mutate,
                 loadRemote: { try await target.store.loadRecord(bookKey: key) },
                 onPendingStaged: {
@@ -758,6 +776,7 @@ final class ReaderSyncCoordinator: ObservableObject {
             }
             return outcome
         }
+        return true
     }
 
     /// 阅读器保存的两阶段落盘（纯逻辑，可单测顺序契约）。
@@ -777,6 +796,7 @@ final class ReaderSyncCoordinator: ObservableObject {
         title: String,
         meta: any SyncMetaStore,
         base: BookRecord? = nil,
+        pendingReason: String = "阅读器保存，等待同步",
         mutate: (inout BookRecord) -> Void,
         loadRemote: () async throws -> BookRecord?,
         onPendingStaged: () -> Void,
@@ -795,7 +815,7 @@ final class ReaderSyncCoordinator: ObservableObject {
         local.deviceName = SidecarStore.deviceName
         let staged = meta.writePending(
             key,
-            PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: Date())
+            PendingEdit(record: local, reason: pendingReason, stagedAt: Date())
         )
         if staged {
             onPendingStaged()
@@ -818,7 +838,7 @@ final class ReaderSyncCoordinator: ObservableObject {
             if local.updatedAt < scalars.updatedAt { local.updatedAt = scalars.updatedAt }
             let restaged = meta.writePending(
                 key,
-                PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: Date())
+                PendingEdit(record: local, reason: pendingReason, stagedAt: Date())
             )
             if restaged {
                 onPendingStaged()
@@ -835,7 +855,15 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     /// 打开书时读记录：服务器书读侧车，并把本机待重试的进度合并回来
     /// （否则断网期间读到的页号会退回上一次成功同步的位置）。
-    func loadReadingRecord(for book: Book) async throws -> BookRecord? {
+    ///
+    /// - Parameter localCancelledAt: 本机 `LibraryStore` 记录的「已读完状态」最后修改时间。
+    ///   非 nil 且 pending 是取消写出的 <1 进度时，打开书的标量用 pending，而不是服务器
+    ///   还残留的旧 1.0（P0-2：取消后重开会被服务器旧记录反杀）。普通翻页 pending 的
+    ///   「服务器优先」语义不变。
+    func loadReadingRecord(
+        for book: Book,
+        localCancelledAt: Date? = nil
+    ) async throws -> BookRecord? {
         guard let key = bookKey(for: book), let target = makeTarget() else {
             let route = RecordRouter.route(for: book)
             // 所属服务器已被删除：不读本机/当前服务器的同名路径，交给界面提示。
@@ -906,12 +934,19 @@ final class ReaderSyncCoordinator: ObservableObject {
             }
 
             if let pending = meta.readPending(key) {
-                // 服务器有这本书的记录：页号 / 进度一律采用服务器值，即使本机 pending
+                // 服务器有这本书的记录：页号 / 进度默认采用服务器值，即使本机 pending
                 // 的 updatedAt 更新。pending 可能只是上次没同步出去的旧位置（另一台设备
                 // 已经读到第五章，这台还停在三章），它的时间不能成为权威。
+                // 唯一例外：本机刚取消已读完、pending 是取消写出的 <1 进度，而服务器还
+                // 停在旧的 1.0 —— 此时取消是更新的事实，pending 的标量优先（P0-2）；
+                // 服务器的真实完成事件时间更晚时才让服务器赢（P1-2）。
                 // 集合仍按并集合并：本机新增的书签 / 笔记 / 标注一条都不丢。
-                // 服务器记录为空 / 毒记录时 `openingRecord` 回退本机标量（P1-2）。
-                let opened = SidecarStore.openingRecord(local: pending.record, remote: existing)
+                let preferredCancel = SidecarStore.preferCanceledPending(
+                    pending, remote: existing, localCancelledAt: localCancelledAt
+                )
+                let opened = SidecarStore.openingRecordForPending(
+                    pending, remote: existing, localCancelledAt: localCancelledAt
+                )
                 // 把 pending 的标量也改写成服务器值。否则用户只是「打开→退出」或加一条
                 // 标注时，performReaderSave 以 pending 当底稿，会把本机旧页号又推回服务器，
                 // 下一次打开就又看到旧进度。
@@ -919,7 +954,9 @@ final class ReaderSyncCoordinator: ObservableObject {
                     key,
                     PendingEdit(
                         record: opened,
-                        reason: "打开时以服务器进度为准，标注待合并",
+                        reason: preferredCancel
+                            ? Self.cancelPendingReason
+                            : "打开时以服务器进度为准，标注待合并",
                         stagedAt: pending.stagedAt
                     )
                 )
@@ -1900,7 +1937,8 @@ enum RecordSyncUI {
             bookID: bookID,
             progress: record.progress,
             page: record.page,
-            recordUpdatedAt: record.updatedAt
+            recordUpdatedAt: record.updatedAt,
+            recordFinishedAt: record.finishedChangedAt
         )
         return true
     }

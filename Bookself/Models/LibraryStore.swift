@@ -109,18 +109,20 @@ struct HomeShelfSections: Equatable {
             }
             if let entry {
                 let progress = entry.progress.isFinite ? min(max(entry.progress, 0), 1) : 0
-                // 旧 home.json（没有 isFinished 键）或旧记录可能在末页只写了
-                // progress=1.0。本 App 读到 100% 会自动完成、取消已读完也一定
-                // 恢复到 <100%，所以 100% 条目可以按「已读完」分区；但只有总页数
-                // 已知（pageCount > 0）时才可信：0 页 / 占位页（pages 退化成 [""]）
-                // 也会算出 1.0，pageCount=0 的书无法证明真的读到末页，仍按
-                // isFinished 判定，绝不把伪 100% 归一成已读完。审查实测这类书
-                // 共 186 本（132 EPUB + 54 PDF），升级后保持「继续阅读 · 100%」，
-                // 直到有真实页数证据。
+                // 100% 即已读完（用户口径）：真实书库 280 本里有 186 本
+                // progress=1.0 / isFinished=false，186/186 的 pageCount 都是 0，
+                // 且生产代码没有任何回写 pageCount 的路径——pageCount 不能当门槛。
+                // 唯一排除的是「0 页且从未打开」：连 lastOpened 都没有的 100% 没有任何
+                // 打开证据，仍按 isFinished 判定，绝不把占位数据归一成已读完。
                 return Classified(
                     book: book,
                     progress: progress,
-                    isFinished: entry.isFinished || (book.pageCount > 0 && progress >= 1),
+                    isFinished: Self.normalizedFinished(
+                        isFinished: entry.isFinished,
+                        progress: progress,
+                        pageCount: book.pageCount,
+                        lastOpened: HomeTimestampParser.date(from: entry.lastOpened)
+                    ),
                     openedAt: HomeTimestampParser.date(from: entry.lastOpened),
                     stateAt: HomeTimestampParser.date(from: entry.updatedAt)
                 )
@@ -133,7 +135,12 @@ struct HomeShelfSections: Equatable {
                 return Classified(
                     book: book,
                     progress: progress,
-                    isFinished: book.isFinished || (book.pageCount > 0 && progress >= 1),
+                    isFinished: Self.normalizedFinished(
+                        isFinished: book.isFinished,
+                        progress: progress,
+                        pageCount: book.pageCount,
+                        lastOpened: book.lastOpened
+                    ),
                     openedAt: book.lastOpened,
                     stateAt: stateAt
                 )
@@ -176,6 +183,23 @@ struct HomeShelfSections: Equatable {
             finished: finished.map(\.book),
             local: localBooks
         )
+    }
+
+    /// 「100% 是否按已读完归类」的唯一口径。
+    ///
+    /// 用户要的语义就是「读到 100% = 已读完」，而且阅读器到 100% 本来就会自动完成；
+    /// 真实书库 186 本 `progress=1.0 && isFinished=false` 全部 `pageCount=0`，把
+    /// pageCount 当门槛等于这 186 本一本都修不到。只排除「0 页且从未打开」
+    /// （`pageCount == 0 && lastOpened == nil`）的纯占位数据。
+    static func normalizedFinished(
+        isFinished: Bool,
+        progress: Double,
+        pageCount: Int,
+        lastOpened: Date?
+    ) -> Bool {
+        if isFinished { return true }
+        guard progress.isFinite, progress >= 1 else { return false }
+        return pageCount > 0 || lastOpened != nil
     }
 
     private struct Classified {
@@ -381,6 +405,11 @@ final class LibraryStore: ObservableObject {
         migrateLegacyServerAuthors()
         applyOfflineHomeIndex()
         ensureCovers()
+        // 上次「服务器配置缺失」路径取消已读完写出的记录可能还留在本机 pending：
+        // 启动先补写，取消才是持久事实（P1-1）。隔离 init 不触发，测试零副作用。
+        Task { @MainActor in
+            _ = await Self.replayLocalFallbackCancelPendings()
+        }
     }
 
     /// 测试专用隔离初始化：书库落到独立临时文件、完成状态时间戳落到独立
@@ -587,11 +616,14 @@ final class LibraryStore: ObservableObject {
     /// 打开书（`touchLastOpened = true`）与拉取记录（`false`）都走这里。
     /// 空记录（progress <= 0 且没有页码）不是权威：调用方不要拿 0 覆盖本机进度。
     ///
-    /// `recordUpdatedAt` 是记录自己的 `updatedAt`。取消已读完会把 <1 的新进度写回
-    /// 记录，并让 `finishedStateDate` 记下真实取消时间；一条写在取消之前的 100%
-    /// 记录（本机待重试旧副本 / 另一台设备还没拉到取消）晚到时不能把状态翻回
-    /// 已读完，否则用户取消 → 重开 → 又变已读完。完成状态时间也取记录的
-    /// `updatedAt`，不能用同步时刻 `Date()` 伪造，否则旧记录会盖掉另一台设备
+    /// `recordUpdatedAt` 是记录自己的写入时间，`recordFinishedAt` 是记录里的完成
+    /// 状态**事件**时间（`BookRecord.finishedChangedAt`）。取消已读完会把 <1 的
+    /// 新进度写回记录，并让 `finishedStateDate` 记下真实取消时间；一条写在取消之前
+    /// 的 100% 记录（本机待重试旧副本 / 另一台设备还没拉到取消）晚到时不能把状态
+    /// 翻回已读完，否则用户取消 → 重开 → 又变已读完。决胜用事件时间（缺失才退回
+    /// `recordUpdatedAt`）：`updatedAt` 是队列写入 / 推送时刻，延迟推送的 1.0 记录
+    /// 会拿到晚于取消的写入时间，用它就等于允许旧完成反杀新取消（P1-2）。
+    /// 完成状态时间也不能用同步时刻 `Date()` 伪造，否则旧记录会盖掉另一台设备
     /// 更晚的取消。
     ///
     /// 返回是否真的发生改动（无改动时不落盘、不触发首页同步）。
@@ -601,7 +633,8 @@ final class LibraryStore: ObservableObject {
         progress: Double,
         page: Int?,
         touchLastOpened: Bool = false,
-        recordUpdatedAt: Date? = nil
+        recordUpdatedAt: Date? = nil,
+        recordFinishedAt: Date? = nil
     ) -> Bool {
         guard let idx = books.firstIndex(where: { $0.id == bookID }),
               progress.isFinite else { return false }
@@ -609,12 +642,17 @@ final class LibraryStore: ObservableObject {
         let previousProgress = books[idx].progress
         var changed = false
 
+        // 完成状态的事件时间：记录自己的 `finishedChangedAt`（用户真正到达末页 / 取消的
+        // 时刻）优先；旧记录没有该字段才退回写入时间 `updatedAt`（P1-2：延迟推送的
+        // 1.0 记录 updatedAt 会晚于取消，不能拿它把取消反杀）。
+        let stateEventAt = recordFinishedAt ?? recordUpdatedAt
+
         // 旧 100% 记录晚到：只要本机已经有一次取消/完成状态修改（甚至可能正是
-        // 刚刚的取消），而这条记录不比它更晚，就不采纳它的进度与完成状态。
+        // 刚刚的取消），而这条记录的事件时间不比它更晚，就不采纳它的进度与完成状态。
         var staleHundredRecord = false
         if clamped >= 1, !books[idx].isFinished {
             if let knownState = finishedStateDate(bookID) {
-                staleHundredRecord = recordUpdatedAt.map { $0 <= knownState } ?? true
+                staleHundredRecord = stateEventAt.map { $0 <= knownState } ?? true
             }
         }
         if staleHundredRecord {
@@ -643,18 +681,20 @@ final class LibraryStore: ObservableObject {
         // 记录说读到 100%：按 App 的不变量（读到末页即完成）补上已读完。
         // 拉取/合并记录是卡片进度最常见的来源；旧数据里记录的 progress=1.0
         // 没有对应的 home isFinished，卡片就会停在「100%」而不是「已读完」。
-        // 但总页数未知（pageCount=0）时 100% 可能只是 0 页 / 占位页算出来的
-        // 伪值，不做归一化（仍由 home.json 的 isFinished 判定）；没有记录自己的
-        // updatedAt 也无法证明这条 100% 比本机状态更新，同样不补。
-        if clamped >= 1, !books[idx].isFinished, books[idx].pageCount > 0,
-           let recordUpdatedAt {
+        //
+        // 归一口径：progress >= 1 一律已读完（186 本真实用户书 pageCount 全是 0，
+        // 不能拿 pageCount 当门槛）。与 home 条目不同，这条**记录本身**就是打开 /
+        // 阅读的证据（不存在「从未打开却有书」的侧车记录），无需再要求 lastOpened。
+        // 只要求一条记录事件时间：完成状态需要时间戳，也必须能和取消时间比较。
+        if clamped >= 1, !books[idx].isFinished, let stateEventAt {
             if previousProgress.isFinite, previousProgress > 0, previousProgress < 1 {
                 books[idx].progressBeforeFinish = previousProgress
             }
             books[idx].isFinished = true
             books[idx].progress = 1
-            // 完成状态时间用记录自己的 updatedAt，绝不用同步时刻 Date() 伪造。
-            setFinishedStateDate(bookID, recordUpdatedAt)
+            // 完成状态时间用记录自己的**事件**时间，绝不用同步时刻 Date() 伪造，
+            // 也不用队列写入时间；否则另一台设备更晚的取消会被旧记录盖掉。
+            setFinishedStateDate(bookID, stateEventAt)
             changed = true
         }
         if touchLastOpened {
@@ -715,14 +755,17 @@ final class LibraryStore: ObservableObject {
         // 记录「已读完状态」的修改时间：home.json 的 updatedAt 用它，而不是
         // lastOpened。这样普通翻页不会把完成状态的时间戳顶新，另一台设备更晚
         // 的完成/取消状态不会被普通阅读冲掉。
-        setFinishedStateDate(books[idx].id, Date())
+        let stateChangeAt = Date()
+        setFinishedStateDate(books[idx].id, stateChangeAt)
         let isServer = books[idx].originResolved == .server
         save()
         // 取消必须成为记录的持久事实：只改 library.json 的话，记录里残留的
         // progress=1.0 会在打开书 / 记录同步时被 applyReadingRecord 重新应用成
         // 已读完（P0-1）。写入排在本机状态落盘之后。
         if let cancelledProgress {
-            persistCanceledProgressToRecord(books[idx], progress: cancelledProgress)
+            persistCanceledProgressToRecord(
+                books[idx], progress: cancelledProgress, canceledAt: stateChangeAt
+            )
         }
         // 服务器书：用户按下按钮后立刻写 home.json（不走 3 秒翻页防抖），
         // 让另一台设备尽快看到完成状态；本机书状态仍只留本机。
@@ -766,9 +809,15 @@ final class LibraryStore: ObservableObject {
     /// （`ReaderView.applyRecordProgressToLibrary`）与记录同步（`RecordSyncUI.apply`）
     /// 都会把记录写回书架，一条旧 100% 记录会把刚取消的书重新变成已读完。
     /// 服务器书走 `ReaderSyncCoordinator` 的既有保存队列（pending + 同步 + 重试）；
-    /// 本机书 / 其它 profile 走 `RecordRouter` 的后端原子写。页码按已知总页数
+    /// 本机书 / 其它 profile 走直接写入，**先落所属身份的 pending 再写**，失败后由
+    /// 下次启动 / 切回该服务器补写，绝不再只 NSLog（P1-1）。页码按已知总页数
     /// 从新进度换算；locator 指向读完时的末页，必须清掉，否则重开会按它落末页。
-    private func persistCanceledProgressToRecord(_ book: Book, progress: Double) {
+    ///
+    /// - Parameter canceledAt: 用户按下「取消已读完」的事件时刻，写进记录的
+    ///   `finishedChangedAt`（不是写入时间），供跨端按事件时间决胜（P1-2）。
+    private func persistCanceledProgressToRecord(
+        _ book: Book, progress: Double, canceledAt: Date
+    ) {
         let page = Self.recordPage(for: book)
         if let cancelRecordWriter {
             cancelRecordWriter(book, progress, page)
@@ -777,34 +826,114 @@ final class LibraryStore: ObservableObject {
         let route = RecordRouter.route(for: book)
         guard !route.isBlocked else { return }
         if route.origin == .server, !route.usedLocalFallback, route.usesCurrentServer {
-            ReaderSyncCoordinator.shared.enqueueReaderSave(book: book) { record in
+            let enqueued = ReaderSyncCoordinator.shared.enqueueReaderSave(
+                book: book,
+                pendingReason: ReaderSyncCoordinator.cancelPendingReason
+            ) { record in
                 record.progress = progress
                 record.page = page
                 record.locator = nil
+                record.finishedChangedAt = canceledAt
             }
-            return
+            if enqueued { return }
+            // 排队入口拒绝（bookKey / 当前服务器目标缺失）：不能把「没排队」当成
+            // 已保存，继续走直接写入 + pending 兜底（P1-1）。
         }
         Task { @MainActor in
-            var record = (try? await route.backend.load(key: route.key))
-                ?? BookRecord(
-                    bookKey: route.key,
-                    relativePath: route.relativePath,
-                    title: book.title
-                )
-            record.bookKey = route.key
-            if record.relativePath.isEmpty { record.relativePath = route.relativePath }
-            if record.title.isEmpty { record.title = book.title }
-            record.progress = progress
-            record.page = page
-            record.locator = nil
-            record.updatedAt = Date()
-            record.deviceName = SidecarStore.deviceName
+            await Self.persistCanceledRecordDirectly(
+                book: book, route: route, progress: progress,
+                page: page, canceledAt: canceledAt
+            )
+        }
+    }
+
+    /// 「非当前服务器 / 配置缺失」路径的取消写回：先把取消后的记录写进所属身份
+    /// （本机回退用本机目录）的 pending 队列，再尝试直写。
+    ///
+    /// - 直写成功：清掉 pending，取消已是持久事实；
+    /// - 直写失败：pending 保留。其它 profile 的 pending 在切回该服务器后由
+    ///   `retryPendingIfNeeded` 重放；本机回退的 pending 在下次启动由
+    ///   `replayLocalFallbackCancelPendings` 补写（P1-1）。
+    @discardableResult
+    nonisolated static func persistCanceledRecordDirectly(
+        book: Book,
+        route: RecordRoute,
+        progress: Double,
+        page: Int?,
+        canceledAt: Date,
+        metaDirectory: URL? = nil
+    ) async -> Bool {
+        let metaIdentity: String? =
+            (route.origin == .server && !route.usedLocalFallback) ? route.identity : nil
+        let meta = FileSyncMetaStore(
+            directory: metaDirectory ?? ReaderSyncCoordinator.metaDirectory(for: metaIdentity)
+        )
+        var record = (try? await route.backend.load(key: route.key))
+            ?? BookRecord(
+                bookKey: route.key,
+                relativePath: route.relativePath,
+                title: book.title
+            )
+        record.bookKey = route.key
+        if record.relativePath.isEmpty { record.relativePath = route.relativePath }
+        if record.title.isEmpty { record.title = book.title }
+        record.progress = progress
+        record.page = page
+        record.locator = nil
+        record.finishedChangedAt = canceledAt
+        // `updatedAt` 是内容写入时间，不是完成事件时间（事件时间在 finishedChangedAt）。
+        // 必须晚于服务器旧记录，直写才会被 LWW 采纳为本次取消，而不是把旧 1.0 换回来。
+        record.updatedAt = Date()
+        record.deviceName = SidecarStore.deviceName
+        if !meta.writePending(
+            route.key,
+            PendingEdit(
+                record: record,
+                reason: ReaderSyncCoordinator.cancelPendingReason,
+                stagedAt: Date()
+            )
+        ) {
+            NSLog("Bookself: 取消已读完暂存本机失败（磁盘不可写？）：《\(book.title)》")
+        }
+        do {
+            try await route.backend.save(record)
+            meta.clearPending(route.key)
+            return true
+        } catch {
+            NSLog("Bookself: 取消已读完写回失败，已暂存待补写（《\(book.title)》）：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// 启动补写：本机回退（服务器配置缺失）的取消记录 pending。
+    ///
+    /// 这些记录不属于任何服务器同步队列，只能在本机补写；读到 pending 就重放到
+    /// 本机记录后端，成功才清 pending。返回补写条数。
+    @discardableResult
+    nonisolated static func replayLocalFallbackCancelPendings(
+        directory: URL? = nil,
+        backend: (any RecordBackend)? = nil
+    ) async -> Int {
+        let store = FileSyncMetaStore(
+            directory: directory ?? FileSyncMetaStore.localDirectory
+        )
+        let pendingDirectory = (directory ?? FileSyncMetaStore.localDirectory)
+            .appendingPathComponent("pending", isDirectory: true)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path)) ?? []
+        var replayed = 0
+        for name in names where name.hasSuffix(".json") {
+            let key = String(name.dropLast(5))
+            guard let edit = store.readPending(key),
+                  edit.reason == ReaderSyncCoordinator.cancelPendingReason else { continue }
             do {
-                try await route.backend.save(record)
+                try await (backend ?? LocalRecordStore.shared).save(edit.record)
+                store.clearPending(key)
+                replayed += 1
             } catch {
-                NSLog("Bookself: 取消已读完写回阅读记录失败（《\(book.title)》）：\(error.localizedDescription)")
+                NSLog("Bookself: 启动补写取消记录失败（\(key)）：\(error.localizedDescription)")
             }
         }
+        return replayed
     }
 
     /// 取消已读完时的记录页码：只有总页数已知才能从新进度换算；否则页码与
@@ -869,6 +998,14 @@ final class LibraryStore: ObservableObject {
         finishedStateStore = map
         defaults.set(map, forKey: finishedStateKey)
         finishedRevision &+= 1
+    }
+
+    /// 这本书「已读完状态」最后一次修改的时间（完成 / 取消都算）。
+    ///
+    /// 阅读器打开书时用它识别「刚取消」：一条 progress=1.0、事件时间不晚于它的记录
+    /// 是取消前的旧副本，不能按它落末页 / markOpened(1.0)（P0-2）。
+    func finishedStateChangeDate(for bookID: UUID) -> Date? {
+        finishedStateDate(bookID)
     }
 
     /// 删除一本书的「已读完状态」时间戳（记录删除时调用）。
@@ -1212,11 +1349,15 @@ final class LibraryStore: ObservableObject {
             // 已读完状态先算：位置合并也要区分「远端 100% 记录」与「远端取消 /
             // 低进度」。100% 且未读完是自相矛盾的旧状态：本 App 读到 100% 会自动
             // 完成，取消已读完也一定恢复到 <100%。所以 100% 条目按「已读完」
-            // 决胜；但只有总页数已知时才能归一化——0 页 / 占位页也会写出 1.0，
-            // pageCount=0 的书仍按 isFinished 判定（审查实测这类书 186 本：
-            // 132 EPUB + 54 PDF）。
-            let entryFinished = entry.isFinished
-                || (book.pageCount > 0 && entry.progress.isFinite && entry.progress >= 1)
+            // 决胜；口径与首页分区一致（`HomeShelfSections.normalizedFinished`）：
+            // 186 本真实用户书 pageCount 全是 0，pageCount 不能当门槛，只有
+            // 「0 页且从未打开」的占位条目才不归一。
+            let entryFinished = HomeShelfSections.normalizedFinished(
+                isFinished: entry.isFinished,
+                progress: entry.progress,
+                pageCount: book.pageCount,
+                lastOpened: HomeTimestampParser.date(from: entry.lastOpened) ?? book.lastOpened
+            )
             // `updatedAt` 缺失 / 为空（旧客户端、或本机对「从未改过状态」的书不再
             // 把 lastOpened 当状态时间写）时不能按 .distantPast 直接比较：那会让
             // 本机也没有 finishedState 的书永远不采纳。已读完条目退回 lastOpened

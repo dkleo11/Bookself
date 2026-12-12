@@ -138,6 +138,93 @@ enum ReaderCompletionLogic {
     }
 }
 
+/// 打开书时「记录 → 恢复位置」的纯决策（P0-2）。
+///
+/// 背景：取消已读完会把 <1 的新进度写回记录，但服务器上还残留一条旧的
+/// `progress=1.0`。`ReaderView.applyRecord` / `adoptRestoredPage` 若照旧按它落末页
+/// 并以 1.0 调 `markOpened`，卡片会重新变成 100%，下一次翻页又自动「已读完」。
+/// 这里把「这条记录是不是取消前的旧 100%」抽成可单测的纯函数：
+/// 本机未读完 + 有完成状态修改时间 + 记录事件时间不晚于它 → 视为陈旧，
+/// 不用记录的 page / progress / locator，改用本机取消后的进度恢复。
+enum ReaderOpenRestore {
+    struct Plan: Equatable {
+        /// 用于恢复落页的进度（0…1）。
+        var progress: Double
+        /// 记录页号（1 基）；nil = 不按页号恢复（取消后的旧末页页码必须丢弃）。
+        var pageNumber: Int?
+        /// 跨排版定位串；nil = 不复用（旧 locator 指向读完时的末页）。
+        var locator: String?
+        /// true = 这次是程序化恢复（已读完重读 / 刚取消重开），不得回写书架进度。
+        var suppressRestoreWrite: Bool
+    }
+
+    /// 记录是否是「本机取消 / 状态变更之后仍残留的旧 100%」。
+    static func isStaleHundred(
+        progress: Double,
+        eventAt: Date?,
+        knownStateAt: Date?,
+        localIsFinished: Bool
+    ) -> Bool {
+        guard !localIsFinished, progress.isFinite, progress >= 1,
+              let knownStateAt else { return false }
+        guard let eventAt else { return true }
+        return eventAt <= knownStateAt
+    }
+
+    static func plan(
+        record: BookRecord,
+        localBook: Book,
+        cancellationStateAt: Date?
+    ) -> Plan {
+        let recordProgress = record.progress.isFinite
+            ? min(max(record.progress, 0), 1) : 0
+        // 事件时间优先：`updatedAt` 是队列写入 / 推送时刻，不能代表完成 / 取消时刻（P1-2）。
+        let eventAt = record.finishedChangedAt ?? record.updatedAt
+        let staleHundred = isStaleHundred(
+            progress: recordProgress,
+            eventAt: eventAt,
+            knownStateAt: cancellationStateAt,
+            localIsFinished: localBook.isFinished
+        )
+        // 这条记录的事件时间不晚于本机取消：无论它是不是旧 100%，恢复落页都是
+        // 程序化定位，不能回写书架进度（否则取消后的 42% 会被下一页比例写回，
+        // 极端情况落到末页就是 100%，下一次翻页又自动完成）。
+        let recordOlderThanCancel = !localBook.isFinished
+            && cancellationStateAt.map { eventAt <= $0 } ?? false
+        let suppress = staleHundred || recordOlderThanCancel
+        var plan = Plan(
+            progress: staleHundred
+                ? (localBook.progress.isFinite ? min(max(localBook.progress, 0), 1) : 0)
+                : recordProgress,
+            pageNumber: staleHundred ? nil : ((record.page ?? 0) > 0 ? record.page : nil),
+            locator: staleHundred ? nil : record.locator,
+            suppressRestoreWrite: suppress
+        )
+        // 已读完的书恢复落页本来就是程序化定位，等用户真的翻页再取消已读完。
+        if localBook.isFinished { plan.suppressRestoreWrite = true }
+        return plan
+    }
+
+    /// 程序化落页的写回（生产阅读器 `adoptRestoredPage` 的真实实现）。
+    ///
+    /// 已读完重读 / 刚取消重开都不写书架进度：恢复出的页号可能是旧排版口径，
+    /// 写回去会把取消后的 42% 变成 100%，下一次翻页又自动完成（P0-2）。
+    @MainActor
+    static func adoptRestoredPage(
+        library: LibraryStore,
+        book: Book,
+        index: Int,
+        pageCount: Int,
+        suppressRestoreWrite: Bool
+    ) {
+        let count = max(pageCount, 1)
+        let clamped = min(max(index, 0), count - 1)
+        guard !suppressRestoreWrite else { return }
+        UserDefaults.standard.set(clamped, forKey: LegacyRecordSeed.pageDefaultsKey(bookID: book.id))
+        library.markOpened(book, progress: Double(clamped + 1) / Double(count))
+    }
+}
+
 /// 进度条命中层的可起手形状：把整页宽的命中带拆成若干横向分段（页面坐标，
 /// 调用方已减去命中层自身原点）。分段之间的空隙正是左右两个 44pt 按钮，
 /// 既不挡按钮点击，也保留整页宽的左右拖动余量。
@@ -283,6 +370,9 @@ struct ReaderView: View {
     /// 记录里的跨排版定位串（章节 key + 章内字符偏移 + 可校验片段）。
     /// 新记录优先用它恢复；解析失败（旧记录 / 章节被重新解析）才回退页号/进度。
     @State private var recordLocator: String?
+    /// 这次打开读取的是「本机刚取消已读完之后仍残留的旧 100%」记录：
+    /// 恢复落页只定位、不写书架进度（否则卡片会重新变成 100%，P0-2）。
+    @State private var restoringCancelledRecord = false
     /// 阅读页版心的唯一真源：分页、正文框、页脚全部从这里算。
     /// 这里只要有一处和视图不一致，就会出现「最后一行被切掉半截」。
     private struct ReaderPageMetrics: Equatable {
@@ -1249,11 +1339,24 @@ struct ReaderView: View {
                 let name = route.serverName ?? "原服务器"
                 showToast("正在读取「\(name)」的阅读记录；保存会写回该服务器，不会动当前书库的服务器")
             }
+            // 打开时这本书是不是「已读完」：决定恢复落页与是否把记录进度回写书架。
+            // 已读完的书重新打开时先按完成前进度落页，等用户真的翻页再取消已读完。
+            // 还要取「已读完状态」的最后修改时间：本机刚取消过的书，服务器可能还残留
+            // 一条旧 100% 记录，打开时必须识别出来（P0-2）。
+            let openingBook = library.books.first(where: { $0.id == book.id }) ?? book
+            let resumingFinished = openingBook.isFinished
+            let cancellationStateAt = resumingFinished
+                ? nil
+                : library.finishedStateChangeDate(for: book.id)
+
             var record: BookRecord?
             do {
                 // 服务器书读侧车时顺带合并本机待重试的进度：断网期间读到的页号
-                // 不会退回上一次成功同步的位置。
-                record = try await ReaderSyncCoordinator.shared.loadReadingRecord(for: book)
+                // 不会退回上一次成功同步的位置。刚取消已读完的本机 pending 优先于
+                // 服务器旧 1.0，否则取消会被反杀（P0-2）。
+                record = try await ReaderSyncCoordinator.shared.loadReadingRecord(
+                    for: book, localCancelledAt: cancellationStateAt
+                )
             } catch {
                 showToast("读取阅读记录失败：\(error.localizedDescription)")
             }
@@ -1272,20 +1375,27 @@ struct ReaderView: View {
 
             // 打开时这本书是不是「已读完」：决定恢复落页与是否把记录进度回写书架。
             // 已读完的书重新打开时先按完成前进度落页，等用户真的翻页再取消已读完。
-            let openingBook = library.books.first(where: { $0.id == book.id }) ?? book
-            let resumingFinished = openingBook.isFinished
-
             if let record {
-                applyRecord(record)
+                let restorePlan = ReaderOpenRestore.plan(
+                    record: record,
+                    localBook: openingBook,
+                    cancellationStateAt: cancellationStateAt
+                )
+                // 本机刚取消过、这条记录是取消前的旧 100%：恢复落页不写书架进度。
+                restoringCancelledRecord = !resumingFinished && restorePlan.suppressRestoreWrite
+                applyRecord(record, restore: restorePlan)
                 // 服务器记录（66%）与本机 library.json（2%）经常不一致：打开就
                 // 以记录为准回写书架，详情页 / 书库卡片立刻显示服务器进度，
                 // 不等分页完成（分页失败时也不会停在 2%）。
                 // 已读完的书例外：记录里的 progress 往往是 100%，回写会让书库
                 // 在用户翻页前就被改成中间百分比，状态仍是「已读完」自相矛盾。
+                // 刚取消的书也例外：旧 100% 记录在 applyReadingRecord 里按事件时间
+                // 判 stale，只会刷新最近打开，不会把进度改回 100%。
                 if !resumingFinished {
                     applyRecordProgressToLibrary(record)
                 }
             } else {
+                restoringCancelledRecord = false
                 loadBookmarks()
                 // 服务器记录被删除（墓碑）或本机还没有记录：本机 UserDefaults 里可能
                 // 残留删除前的旧标注。把标注基线设成「当前值」，确保只是打开、没改
@@ -1403,14 +1513,15 @@ struct ReaderView: View {
 
     /// 记录 → 界面：书签、页号，以及把记录里的重点标示/笔记写回本机 UserDefaults
     ///（正文视图只读那份；之后由 `syncAnnotationsIfNeeded()` 按 id 合并推回记录）。
-    private func applyRecord(_ record: BookRecord) {
+    ///
+    /// 页号 / 进度 / locator 来自 `restore`：刚取消已读完时它们是本机取消后的进度，
+    /// 而不是记录里残留的旧末页（P0-2）。
+    private func applyRecord(_ record: BookRecord, restore: ReaderOpenRestore.Plan) {
         bookmarks = record.bookmarks
-        if let page = record.page, page > 0 {
-            recordPageNumber = page
-        }
-        recordLocator = record.locator
+        recordPageNumber = restore.pageNumber
+        recordLocator = restore.locator
         // 页码越界 / 记录里只有进度时靠它把位置换算回来（见 restorePosition）。
-        recordProgress = record.progress.isFinite ? min(max(record.progress, 0), 1) : 0
+        recordProgress = restore.progress
         let defaults = UserDefaults.standard
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -1445,7 +1556,8 @@ struct ReaderView: View {
             progress: progress,
             page: record.page,
             touchLastOpened: true,
-            recordUpdatedAt: record.updatedAt
+            recordUpdatedAt: record.updatedAt,
+            recordFinishedAt: record.finishedChangedAt
         )
     }
 
@@ -1475,18 +1587,26 @@ struct ReaderView: View {
 
     /// 落定「按记录恢复」的位置：只刷新旧 key 与书库卡片，**不写阅读记录**。
     /// 恢复出的页号可能是另一套排版算出来的，写回去会把用户的进度改成错的。
+    ///
+    /// 写回口径与 `ReaderOpenRestore.adoptRestoredPage`（同一个生产实现）一致：
+    /// 已读完重读 / 刚取消重开 / 正文不可用都只恢复页码，不写书架进度。
     private func adoptRestoredPage(_ index: Int, pageCount: Int) {
         let count = max(pageCount, 1)
         let clamped = min(max(index, 0), count - 1)
         // 程序化落页（恢复 / 重排）不进入快速翻页统计。
         turnEvents.removeAll()
         // 整页「尚未下载」时 loadedPages 只是占位空串，绝不能把 0/1 反而写成 100%。
-        // 已读完的书重新打开也一样：恢复落页是程序化定位，不写书架进度，
-        // 等用户真的翻页（persistPageProgress）再取消已读完。
-        if isContentAvailable, !isOpeningFinishedBook {
-            UserDefaults.standard.set(clamped, forKey: pageProgressKey)
-            library.markOpened(book, progress: Double(clamped + 1) / Double(count))
-        }
+        // 已读完的书重新打开、以及刚取消已读完后重开也一样：恢复落页是程序化定位，
+        // 不写书架进度，等用户真的翻页（persistPageProgress）再取消 / 完成。
+        ReaderOpenRestore.adoptRestoredPage(
+            library: library,
+            book: book,
+            index: clamped,
+            pageCount: count,
+            suppressRestoreWrite: isOpeningFinishedBook
+                || restoringCancelledRecord
+                || !isContentAvailable
+        )
         guard clamped != pageIndex else { return }
         pageIndex = clamped
     }
@@ -1912,10 +2032,18 @@ struct ReaderView: View {
         // 位置同时写「跨排版定位串」（能解析时）：另一端换字号后按章节字符偏移落页；
         // 旧版客户端读 page/progress，仍能回到大致位置。
         let pageLocator = pageLocator(page - 1) ?? "page:\(page)"
+        // 到末页时记下完成**事件**时间（LibraryStore 自动完成那一刻），供跨端按事件
+        // 时间决胜；不能用这里的写入时刻，否则离线读完延迟上传会晚于另一台设备的取消（P1-2）。
+        let finishedEventAt: Date? = progress.isFinite && progress >= 1
+            ? (library.finishedStateChangeDate(for: book.id) ?? Date())
+            : nil
         queueRecordUpdate { record in
             record.page = page
             record.progress = progress
             record.locator = pageLocator
+            if let finishedEventAt {
+                record.finishedChangedAt = finishedEventAt
+            }
         }
     }
 

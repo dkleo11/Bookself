@@ -756,9 +756,14 @@ final class FileSyncMetaStore: SyncMetaStore, @unchecked Sendable {
     }
 
     /// 与 LocalRecordStore 相同的本机目录布局（`Documents/Records/SyncMeta`）。
+    static var localDirectory: URL {
+        CoverStore.documentsDirectory
+            .appendingPathComponent("Records", isDirectory: true)
+            .appendingPathComponent("SyncMeta", isDirectory: true)
+    }
+
     static func forLocalRecords() -> FileSyncMetaStore {
-        let records = CoverStore.documentsDirectory.appendingPathComponent("Records", isDirectory: true)
-        return FileSyncMetaStore(directory: records.appendingPathComponent("SyncMeta", isDirectory: true))
+        FileSyncMetaStore(directory: localDirectory)
     }
 
     func readBaseline(_ bookKey: String) -> BookRecord? {

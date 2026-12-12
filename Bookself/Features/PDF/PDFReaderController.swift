@@ -63,6 +63,10 @@ final class PDFReaderController: NSObject, ObservableObject {
 
     let book: Book
 
+    /// 本机「已读完状态」的最后修改时间（由阅读页在 load 前注入）。本机刚取消已读完时，
+    /// 打开书用本机 pending 的 <1 进度，而不是服务器还残留的旧 1.0（P0-2）。
+    var localCancelledAt: Date?
+
     @Published private(set) var document: PDFDocument?
     @Published private(set) var loadState: PDFReaderLoadState = .loading
     @Published private(set) var pageCount = 0
@@ -177,7 +181,9 @@ final class PDFReaderController: NSObject, ObservableObject {
 
         var loadedRecord: BookRecord?
         do {
-            loadedRecord = try await ReaderSyncCoordinator.shared.loadReadingRecord(for: book)
+            loadedRecord = try await ReaderSyncCoordinator.shared.loadReadingRecord(
+                for: book, localCancelledAt: localCancelledAt
+            )
         } catch {
             // 服务器离线时 loadReadingRecord 会抛错（没有 pending 可回退）：
             // 再试一次这本书自己的记录后端，能读到本机副本就先用它。
