@@ -526,6 +526,23 @@ actor SMBClient {
         let password: String
     }
 
+    /// `dropConnection()` 的三态结果（第三轮 P1-N2 / REVIEW3 P1-R3-1）。
+    ///
+    /// 旧实现返回 `Bool`，`manager == nil` 也返回 `true`（「没有 manager 也算
+    /// 断干净」）。但 `withManager` 在传输失败时会先把 manager 退役为 nil，
+    /// 于是 SidecarStore 的「写失败 → disconnect() → 立即重试」会把这个
+    /// `true` 当成新周期、清零退避并立刻建连 —— 一次断网被放大成会话风暴。
+    ///
+    /// 因此这里区分「真的断开了一条连接」与「根本没有可断开的连接」：
+    /// - `.clean`：确实有一条 manager 被干净断开 → 调用方可以清零退避；
+    /// - `.retiredNow`：disconnectShare 失败、manager 已进退役箱 → 保留退避并计数；
+    /// - `.none`：没有 manager（例如已被传输失败退役为 nil）→ **不改动退避**。
+    enum DropOutcome: Equatable {
+        case clean
+        case retiredNow
+        case none
+    }
+
     private var manager: SMB2Manager?
     private var activeKey: ConnectionKey?
     /// 最近一次尝试过的 key（即使随后退役/断开也保留），用于判断用户是否换了
@@ -753,19 +770,28 @@ actor SMBClient {
         throw SMBClientError.connectionFailed("连不上 \(key.host)")
     }
 
-    func disconnect() async {
+    /// 断开当前连接，返回三态结果（`@discardableResult`：大多数调用方只关心
+    /// 「断开动作」本身；需要区分退避语义的调用方（SidecarStore 重试前）应读取返回值）。
+    ///
+    /// 只有 **`.clean`（真的断干净）** 才算新周期、清零退避。
+    /// `.retiredNow`（disconnectShare 失败，manager 已退役保活 +1）保留退避并计数；
+    /// `.none`（manager 已因传输失败退役为 nil，没有可断开的连接）**绝不**清零退避。
+    /// 旧语义「显式 disconnect 一律清零退避」已废弃：它让 SidecarStore 的
+    /// 「失败 → disconnect → 立即重试」绕过退避，把一次断网放大成会话风暴。
+    @discardableResult
+    func disconnect() async -> DropOutcome {
         await gate.acquire()
         defer { gate.release() }
-        // 只有**真的断干净**才算新周期：disconnectShare 失败时 manager 已被
-        // 退役保活（+1），此时若清零退避，SidecarStore 的「失败 → disconnect
-        // → 立即重试」会立刻再建一条新连接，把一次断网放大成会话风暴
-        //（第二轮审查 P1-N2）。失败时保留退避并继续计数。
-        let clean = await dropConnection()
-        if clean {
+        let outcome = await dropConnection()
+        switch outcome {
+        case .clean:
             noteConnectionReachable()
-        } else {
+        case .retiredNow:
             noteTransportFailure()
+        case .none:
+            break
         }
+        return outcome
     }
 
     // MARK: Shares
@@ -837,6 +863,14 @@ actor SMBClient {
                 // 1483-1497），所以刚返回时 manager 往往仍显示已连接。给 defer
                 // 一个短窗口：disconnect 正常完成会关闭 fd，此时释放安全；超过
                 // 窗口仍连接则按「可能残留 PDU」退役保活，绝不交给 deinit。
+                //
+                // 取舍（REVIEW3 P2-R3-2）：250ms 是启发式窗口，不是安全边界。
+                // 慢 NAS/忙碌时 defer disconnect 可能超过 250ms，这次浏览共享
+                // 会保守退役一条本来健康的会话并永久占 1 条额度。这里选择
+                // 「宁可退役、绝不误放」：误放会触发 SMB2Client.deinit 的二次
+                // service（UAF 闪退），额度问题可用 UI 诊断/二段式回收缓解；
+                // 把窗口调大只会让设置页「浏览共享」更慢，调小会增加误退役，
+                // 都不能改变正确性，因此暂不调整。
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 Self.disposeStatelessManager(manager, error: nil, context: "listShares")
                 return shares
@@ -879,27 +913,28 @@ actor SMBClient {
     /// `disconnect()` 并 service 残留 PDU。因此只要 disconnect 失败（无论是
     /// ETIMEDOUT、ENOTCONN 还是未知错误），一律退役保活，绝不置 nil 交给 deinit。
     ///
-    /// - Returns: `true` = 断开干净（本来就没有 manager，或 disconnectShare 成功）；
-    ///   `false` = disconnectShare 失败、manager 已退役保活。调用方（`disconnect`）
-    ///   据此决定是否清零退避：失败不能再被当成「新周期」。
+    /// - Returns: 三态 `DropOutcome`（见该枚举注释）：
+    ///   - `.clean` = 确实断开了一条干净连接；
+    ///   - `.retiredNow` = disconnectShare 失败、manager 已退役保活；
+    ///   - `.none` = 没有 manager，没有可断开的连接（**不能**据此清零退避）。
     ///
     /// 仅供 `SMBClient` 内部（已持有 gate）与单测直接调用。
-    func dropConnection() async -> Bool {
+    func dropConnection() async -> DropOutcome {
         guard let manager else {
             activeKey = nil
-            return true
+            return .none
         }
         self.manager = nil
         activeKey = nil
         do {
             try await connectionHooks.disconnectShare(manager, true)
-            return true
+            return .clean
         } catch {
             Self.apply(
                 ConnectionDisposal.afterFailedDisconnect(error),
                 to: manager, error: error, context: "disconnect"
             )
-            return false
+            return .retiredNow
         }
     }
 
@@ -1651,9 +1686,26 @@ actor SMBClient {
         error: (any Error)?,
         context: String
     ) {
-        let connected = managerIsConnected(manager)
-        let disposal = ConnectionDisposal.afterStatelessUse(isConnected: connected)
+        disposeStatelessManager(
+            manager,
+            isConnected: managerIsConnected(manager),
+            error: error,
+            context: context
+        )
+    }
+
+    /// 可注入连接状态的版本（单测用 `FakeConnectionState` 覆盖成功/失败两条
+    /// 分支）：判定与处置的接线本身也必须有测试，不能只测纯策略函数。
+    @discardableResult
+    static func disposeStatelessManager(
+        _ manager: AnyObject,
+        isConnected: Bool,
+        error: (any Error)?,
+        context: String
+    ) -> ConnectionDisposal {
+        let disposal = ConnectionDisposal.afterStatelessUse(isConnected: isConnected)
         apply(disposal, to: manager, error: error, context: context)
+        return disposal
     }
 
     /// 纯 TCP 可达性探测：只用 `connect()` + 立即 `close()`，不碰 libsmb2，
@@ -1734,7 +1786,7 @@ actor SMBClient {
     /// 由 `ConnectionDisposal` 给出「退役保活 / 安全释放」的判定。
     private static func apply(
         _ disposal: ConnectionDisposal,
-        to manager: SMB2Manager,
+        to manager: AnyObject,
         error: (any Error)?,
         context: String
     ) {

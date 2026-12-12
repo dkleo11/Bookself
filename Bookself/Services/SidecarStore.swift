@@ -1650,7 +1650,12 @@ actor SidecarStore: SidecarRemote {
             try await client.writeReplacing(data, to: path)
         } catch {
             NSLog("Bookself: 阅读计划 .bak 写失败，重连后重试：\(error.localizedDescription)")
-            await client.disconnect()
+            // 三态断开（第三轮 P1-N2）：只有 `.clean`（确实干净断开了一条连接）
+            // 才允许立即重连；`.none`（传输失败时 manager 已退役为 nil）与
+            // `.retiredNow`（断开也失败、连接已退役保活）都保留退避，立即重试
+            // 只会被退避挡住。这里直接抛出原错误，绝不为重试绕过退避。
+            let drop = await client.disconnect()
+            guard drop == .clean else { throw error }
             try await client.writeReplacing(data, to: path)
         }
     }
@@ -1662,7 +1667,10 @@ actor SidecarStore: SidecarRemote {
             try await client.writeReplacing(data, to: readingPlanPath)
         } catch {
             NSLog("Bookself: 阅读计划原子写失败，重连后重试：\(error.localizedDescription)")
-            await client.disconnect()
+            // 三态断开（第三轮 P1-N2）：语义同 `.bak` 写入 —— 只有 `.clean`
+            // 才允许立即重连；`.none` / `.retiredNow` 保留退避并直接失败。
+            let drop = await client.disconnect()
+            guard drop == .clean else { throw error }
             try await client.writeReplacing(data, to: readingPlanPath)
         }
     }

@@ -231,14 +231,18 @@ final class SMBConnectionLifecycleTests: XCTestCase {
         try await client.connect(makeSettings(), password: "secret")
         XCTAssertEqual(recorder.connectCount, 1)
 
-        _ = await client.dropConnection()
+        let outcome = await client.dropConnection()
 
+        XCTAssertEqual(outcome, .retiredNow, "disconnectShare 失败必须返回 .retiredNow")
         XCTAssertEqual(recorder.disconnectCount, 1, "dropConnection 必须尝试 graceful disconnect")
         XCTAssertEqual(recorder.disconnectGracefulValues, [true])
         XCTAssertEqual(
             SMBClient.retiredConnectionCount, before + 1,
             "disconnect 超时后 manager 必须进入退役箱保活，不能置 nil 交给 deinit"
         )
+
+        let again = await client.dropConnection()
+        XCTAssertEqual(again, .none, "manager 已退役后再次 drop 必须返回 .none，而不是「干净」")
     }
 
     func testSuccessfulDisconnectDoesNotRetire() async throws {
@@ -247,9 +251,10 @@ final class SMBConnectionLifecycleTests: XCTestCase {
         let before = SMBClient.retiredConnectionCount
 
         try await client.connect(makeSettings(), password: "secret")
-        _ = await client.dropConnection()
+        let outcome = await client.dropConnection()
 
         XCTAssertEqual(recorder.disconnectCount, 1)
+        XCTAssertEqual(outcome, .clean, "有 manager 且 disconnectShare 成功必须返回 .clean")
         XCTAssertEqual(SMBClient.retiredConnectionCount, before, "成功断开后释放是安全的")
     }
 
@@ -275,9 +280,12 @@ final class SMBConnectionLifecycleTests: XCTestCase {
         XCTAssertEqual(SMBClient.retiredConnectionCount, before + 1, "旧连接必须被隔离保活")
     }
 
-    /// P1-3：两次建连都失败后进入 2s 退避；`disconnect()` 必须把它清零，
-    /// 紧接着的重试要能立刻建连（SidecarStore:1653/1665 的语义）。
-    func testExplicitDisconnectClearsBackoffForImmediateRetry() async throws {
+    /// P1（第三轮，替代旧用例 `testExplicitDisconnectClearsBackoffForImmediateRetry`）：
+    /// 传输失败把 manager 退役为 nil 后，`disconnect()` 是 `.none` —— 没有可断开
+    /// 的连接，**绝不能**清零退避。旧语义「显式 disconnect 一律清退避」已废弃：
+    /// SidecarStore 的「失败 → disconnect() → 立即重试」必须被退避挡住，否则一次
+    /// 断网会立刻再建连接、每次多 1–2 条退役会话（REVIEW3 P1-N2 / P1-R3-1）。
+    func testDisconnectAfterManagerRetiredKeepsBackoffForImmediateRetry() async throws {
         let recorder = HookRecorder()
         let client = makeClient(recorder)
         var attempts = 0
@@ -295,13 +303,22 @@ final class SMBConnectionLifecycleTests: XCTestCase {
         XCTAssertEqual(attempts, 2)
         XCTAssertEqual(recorder.connectCount, 2)
 
-        // 此刻 manager 已退役，retryNotBefore = now + 2s。模拟 SidecarStore 的
-        // 「失败 → disconnect() → 立即重试」。
-        await client.disconnect()
+        // 此刻 manager 已退役为 nil，retryNotBefore = now + 2s（同一调用内的
+        // fresh retry 失败只记一次传输失败）。
+        // 模拟 SidecarStore 的「失败 → disconnect() → 立即重试」。
+        let drop = await client.disconnect()
+        XCTAssertEqual(drop, SMBClient.DropOutcome.none, "manager 已退役时 disconnect 必须返回 .none")
 
-        let value = try await client.withManager { _ in "recovered" }
-        XCTAssertEqual(value, "recovered")
-        XCTAssertEqual(recorder.connectCount, 3, "disconnect 后立即重试必须真的新建连接，而不是被退避直接打回")
+        do {
+            _ = try await client.withManager { _ in "must-not-connect" }
+            XCTFail("退役后 disconnect 不得清零退避，立即重试必须被退避挡住")
+        } catch {
+            XCTAssertTrue(
+                error.localizedDescription.contains("请稍后重试"),
+                "应返回退避错误，实际：\(error.localizedDescription)"
+            )
+        }
+        XCTAssertEqual(recorder.connectCount, 2, "退避窗口内不得新建连接")
     }
 
     /// P1-2（第二轮）：disconnectShare 失败不能清零退避。失败意味着 manager
@@ -426,6 +443,42 @@ final class SMBConnectionLifecycleTests: XCTestCase {
         )
         XCTAssertEqual(ConnectionDisposal.afterStatelessUse(isConnected: false), .release)
         XCTAssertEqual(ConnectionDisposal.afterStatelessUse(isConnected: true), .retire)
+    }
+
+    /// P0（第三轮）：`disposeStatelessManager` 的接线本身：成功的 dispose 必须
+    /// 按实测状态真的退役/释放，而不只是纯策略函数返回正确值。用 fake 对象
+    /// 直接走 `apply` 的两个出口（生产里输入来自 `SMB2Manager.customMirror`，
+    /// 测试 bundle 不链接 AMSMB2，故用 `FakeConnectionState` 注入）。
+    func testDisposeStatelessManagerRetiresConnectedAndReleasesDisconnected() {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        defer { SMBClient.resetRetiredConnectionBinForTesting() }
+        let before = SMBClient.retiredConnectionCount
+
+        let connected = FakeConnectionState(isConnected: true)
+        let retired = SMBClient.disposeStatelessManager(
+            connected,
+            isConnected: true,
+            error: POSIXError(.ETIMEDOUT),
+            context: "test-listShares-success"
+        )
+        XCTAssertEqual(retired, .retire)
+        XCTAssertEqual(
+            SMBClient.retiredConnectionCount, before + 1,
+            "实测仍连接（fd 有效）时必须进退役箱保活"
+        )
+
+        let disconnected = FakeConnectionState(isConnected: false)
+        let released = SMBClient.disposeStatelessManager(
+            disconnected,
+            isConnected: false,
+            error: nil,
+            context: "test-listShares-success"
+        )
+        XCTAssertEqual(released, .release)
+        XCTAssertEqual(
+            SMBClient.retiredConnectionCount, before + 1,
+            "实测已断开（fd 已关闭）时必须安全释放、不得进箱"
+        )
     }
 
     /// P1-1（第二轮）：饱和时 listShares 同样走恢复闸，先探测再决定。
