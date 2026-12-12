@@ -140,6 +140,109 @@ enum AtomicWritePolicy {
     }
 }
 
+// MARK: - Serialized connection access
+
+/// 串行闸门：同一个 `SMBClient` 上的读、写、连接与断开同一时刻只允许一个。
+///
+/// AMSMB2 4.0.3 的 `SMB2Manager` 用的是 **concurrent** dispatch queue
+///（`attributes: .concurrent`），而 `SMB2Client.wait_for_reply` 直接调用
+/// `smb2_service`，`withThreadSafeContext` 只锁住「发请求」那一小段，不覆盖
+/// 等待/收包；两个操作同时跑会并发进入 libsmb2。这个闸门把整个操作（含等待
+/// 回复）串行化，也是 `disconnectShare` 与在飞读请求之间唯一的同步点。
+final class SMBOperationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var busy = false
+    private var admittedCount = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    /// 0 或 1：闸门不允许多个持有者。
+    var inFlightCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return admittedCount
+    }
+
+    var isBusy: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return busy
+    }
+
+    func acquire() async {
+        if acquireIfFree() { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            appendWaiter(continuation)
+        }
+    }
+
+    /// 同步方法里持锁，避免在 async 上下文直接调用 `NSLock.lock()`。
+    private func acquireIfFree() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard busy == false else { return false }
+        busy = true
+        admittedCount = 1
+        return true
+    }
+
+    /// `acquireIfFree` 返回 false 与这里入队之间，release 可能刚好把闸门放空。
+    /// 入队时重新检查一次：已放空就直接把所有权交给这个等待者，避免丢唤醒。
+    private func appendWaiter(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        guard busy else {
+            busy = true
+            admittedCount = 1
+            lock.unlock()
+            continuation.resume()
+            return
+        }
+        waiters.append(continuation)
+        lock.unlock()
+    }
+
+    func release() {
+        lock.lock()
+        precondition(admittedCount == 1, "SMBOperationGate.release() without a holder")
+        admittedCount = 0
+        guard !waiters.isEmpty else {
+            busy = false
+            lock.unlock()
+            return
+        }
+        let next = waiters.removeFirst()
+        // busy 保持 true：所有权直接交给下一个等待者。
+        admittedCount = 1
+        lock.unlock()
+        next.resume()
+    }
+}
+
+/// AMSMB2 4.0.3 的「超时即放弃」会在 libsmb2 里留下指向 Swift 栈上 `CBData`
+/// 的未完成 PDU。连接一旦发生过传输层错误，就再也不能被 service（包括
+/// `disconnectShare` 的 `wait_for_reply`）。这里用进程级强引用把这条 manager
+/// 保活：既不复用、也不断开，连 `SMB2Manager`/`SMB2Client` 的 deinit 都不会
+/// 触发 `disconnect()`。代价是极少数超时事件会留下一个 SMB 会话直到进程结束。
+private final class RetiredConnectionBin: @unchecked Sendable {
+    static let shared = RetiredConnectionBin()
+
+    private let lock = NSLock()
+    private var managers: [SMB2Manager] = []
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return managers.count
+    }
+
+    func hold(_ manager: SMB2Manager, reason: String) {
+        lock.lock()
+        managers.append(manager)
+        let total = managers.count
+        lock.unlock()
+        NSLog("Bookself: 隔离一条连接状态已损坏的 SMB 会话（累计 %d，原因：%@）", total, reason)
+    }
+}
+
 /// Async wrapper around AMSMB2. One connection is reused per share; every call
 /// re-connects from the saved settings when the app has not connected yet.
 actor SMBClient {
@@ -164,15 +267,55 @@ actor SMBClient {
     private var activeKey: ConnectionKey?
     private var pendingConnect: (id: UUID, key: ConnectionKey, task: Task<Void, Error>)?
 
+    /// 所有 AMSMB2 manager 访问的串行闸门（含连接建立与断开）。
+    private let gate = SMBOperationGate()
+
+    /// 诊断/测试用：被隔离保活的 AMSMB2 连接数。
+    static var retiredConnectionCount: Int { RetiredConnectionBin.shared.count }
+
     /// Short timeout while opening the connection so a wrong address fails fast.
     private let connectTimeout: TimeInterval = 20
     /// Longer timeout for file transfers on slow home servers.
     private let transferTimeout: TimeInterval = 60
 
+    /// 传输层失败后的短退避：NAS 不可达时避免前台循环每 30 秒反复建连，
+    /// 每次都留下一条被隔离保活的半死连接（每条都占一个 SMB 会话 / socket）。
+    private var transportFailureStreak = 0
+    private var retryNotBefore: Date?
+
+    /// 第 n 次连续传输失败后要等多久才允许自动重连。
+    static func retryDelay(afterFailureCount count: Int) -> TimeInterval {
+        let backoff: [TimeInterval] = [2, 5, 15, 30, 60]
+        guard count > 0 else { return 0 }
+        return backoff[min(count - 1, backoff.count - 1)]
+    }
+
+    private func noteTransportFailure() {
+        transportFailureStreak = min(transportFailureStreak + 1, 64)
+        retryNotBefore = Date().addingTimeInterval(
+            Self.retryDelay(afterFailureCount: transportFailureStreak)
+        )
+    }
+
+    private func noteConnectionReachable() {
+        transportFailureStreak = 0
+        retryNotBefore = nil
+    }
+
     // MARK: Connection
 
     /// Connects (or reuses a live connection) to the configured share.
+    /// 与其他 AMSMB2 访问共用同一把串行闸门：连接期间不会有读/写在飞。
     func connect(_ settings: ServerSettings, password: String) async throws {
+        await gate.acquire()
+        defer { gate.release() }
+        try await ensureConnection(settings, password: password)
+        // 能连上就清掉退避：随后即使操作失败，也按一次新的传输失败重新计数。
+        noteConnectionReachable()
+    }
+
+    /// 实际的「复用或替换」连接逻辑。**必须持有 `gate`**：这里会断开旧连接。
+    private func ensureConnection(_ settings: ServerSettings, password: String) async throws {
         let host = settings.host.trimmingCharacters(in: .whitespacesAndNewlines)
         let share = settings.share.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -253,7 +396,11 @@ actor SMBClient {
                 activeKey = key
                 return
             } catch {
-                try? await newManager.disconnectShare(gracefully: false)
+                // 超时/断线会在 libsmb2 留下悬空回调；这种半死连接不能
+                // `disconnectShare`，直接隔离保活。认证/配置错误已收到响应，可正常释放。
+                if Self.shouldRetireConnection(after: error) {
+                    Self.retire(newManager, error: error)
+                }
                 failure = Self.mapConnection(error, share: key.share)
             }
         }
@@ -270,6 +417,8 @@ actor SMBClient {
     }
 
     func disconnect() async {
+        await gate.acquire()
+        defer { gate.release() }
         await dropConnection()
     }
 
@@ -335,6 +484,11 @@ actor SMBClient {
                         return result == .orderedAscending
                     }
             } catch {
+                // 连接/枚举失败（尤其是超时）会留下未完成的 PDU 与悬空回调，
+                // 这条临时连接不能再被 deinit 或 disconnect 去 service。
+                if Self.shouldRetireConnection(after: error) {
+                    Self.retire(manager, error: error)
+                }
                 failure = Self.mapConnection(error, share: "")
             }
         }
@@ -350,6 +504,10 @@ actor SMBClient {
         throw SMBClientError.connectionFailed("连不上 \(host)")
     }
 
+    /// 断开当前连接。**只能在持有 `gate` 时调用**：`disconnectShare` 与在飞
+    /// 读请求并发会触发 AMSMB2 的回调上下文 use-after-free（后台→前台闪退）。
+    /// 能走到这里的 manager 必然没有发生过传输层错误：有错误的 manager 已被
+    /// `withManager` 隔离，不会执行本函数。
     private func dropConnection() async {
         if let manager {
             try? await manager.disconnectShare(gracefully: true)
@@ -372,37 +530,98 @@ actor SMBClient {
             }
         }
         guard settings.isConfigured else { throw SMBClientError.notConfigured }
-        // 总是走 connect：设置里换了服务器/共享/账号时，旧连接会在这里被换掉。
-        // 旧实现只要 `manager != nil` 就直接复用，用户在设置里改了服务器后
-        // 仍会读到上一台服务器的内容。
-        try await connect(settings, password: password)
+        // 总是走 ensureConnection：设置里换了服务器/共享/账号时，旧连接会在这里
+        // 被换掉。旧实现只要 `manager != nil` 就直接复用，用户在设置里改了服务器后
+        // 仍会读到上一台服务器的内容。调用方（withManager）已持有 gate。
+        try await ensureConnection(settings, password: password)
         guard let manager else { throw SMBClientError.notConfigured }
         return manager
     }
 
-    /// Runs an operation, rebuilding the connection once if the socket died.
+    /// Runs an operation under the serial gate; rebuilds on a fresh connection
+    /// once if the socket died.
     private func withManager<T>(_ operation: (SMB2Manager) async throws -> T) async throws -> T {
+        await gate.acquire()
+        defer { gate.release() }
+
+        // 上一次传输失败后的退避窗口：直接失败，不再建一条注定要被隔离的新连接。
+        if let retryNotBefore, Date() < retryNotBefore {
+            throw SMBClientError.timeout("与服务器的连接刚刚中断，请稍后重试")
+        }
+
         let manager: SMB2Manager
         do {
             manager = try await currentManager()
         } catch let error as SMBClientError {
+            switch error {
+            case .timeout, .connectionFailed: noteTransportFailure()
+            default: noteConnectionReachable()
+            }
             throw error
         } catch {
-            throw Self.mapConnection(error, share: activeKey?.share ?? "")
+            let mapped = Self.mapConnection(error, share: activeKey?.share ?? "")
+            switch mapped {
+            case .timeout, .connectionFailed: noteTransportFailure()
+            default: noteConnectionReachable()
+            }
+            throw mapped
         }
 
         do {
-            return try await operation(manager)
+            let result = try await operation(manager)
+            noteConnectionReachable()
+            return result
         } catch {
-            guard Self.looksDisconnected(error), let key = activeKey else { throw error }
-            await dropConnection()
-            // 走 startConnection 而不是裸 openConnection：并发重连时共用一条
-            // 连接任务，避免两条 socket 互相覆盖 + 泄漏。
-            try await startConnection(key: key)
+            guard Self.shouldRetireConnection(after: error) else {
+                // 服务器有响应（例如文件不存在 / 权限不足）：连接本身是好的。
+                noteConnectionReachable()
+                throw error
+            }
+            // AMSMB2 4.0.3 的读回调上下文是栈上的 `CBData`：`wait_for_reply`
+            // 超时后它已经随栈销毁，但 libsmb2 仍把指针留在未完成的读 PDU 上。
+            // 之后任何 `smb2_service`（最典型的就是我们原来立刻执行的
+            // `dropConnection()` → `disconnectShare` 的 graceful 等待）收到迟到
+            // 的读回复都会解引用这个失效指针 → 后台回前台 EXC_BAD_ACCESS。
+            //
+            // 因此这条连接不能断开、也不能复用：把它隔离保活，换一条全新连接
+            // 重试一次。新连接是新的 libsmb2 context，不会碰到旧 PDU。
+            Self.retire(manager, error: error)
+            if self.manager === manager {
+                self.manager = nil
+                self.activeKey = nil
+            }
+            guard let key = activeKey else {
+                noteTransportFailure()
+                throw error
+            }
+            do {
+                try await startConnection(key: key)
+            } catch {
+                noteTransportFailure()
+                throw error
+            }
             guard let fresh = self.manager else {
+                noteTransportFailure()
                 throw SMBClientError.connectionFailed("与服务器的连接已断开，请重试")
             }
-            return try await operation(fresh)
+            do {
+                let result = try await operation(fresh)
+                noteConnectionReachable()
+                return result
+            } catch {
+                // 新连接上的重试也可能是传输层失败：同样不能留着它等 disconnect。
+                guard Self.shouldRetireConnection(after: error) else {
+                    noteConnectionReachable()
+                    throw error
+                }
+                Self.retire(fresh, error: error)
+                if self.manager === fresh {
+                    self.manager = nil
+                    self.activeKey = nil
+                }
+                noteTransportFailure()
+                throw error
+            }
         }
     }
 
@@ -927,11 +1146,21 @@ actor SMBClient {
         return ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.Code.fileWriteFileExists.rawValue
     }
 
+    /// 传输层错误会让 AMSMB2 的异步等待提前放弃，留下悬空回调上下文；
+    /// 这条连接只能隔离，不能复用、也不能 `disconnectShare`。
+    static func shouldRetireConnection(after error: any Error) -> Bool {
+        looksDisconnected(error)
+    }
+
+    private static func retire(_ manager: SMB2Manager, error: any Error) {
+        RetiredConnectionBin.shared.hold(manager, reason: error.localizedDescription)
+    }
+
     private static func looksDisconnected(_ error: any Error) -> Bool {
         guard let code = posixCode(error) else { return false }
         switch code {
-        case .ENOTCONN, .ECONNRESET, .EPIPE, .EBADF,
-             .ETIMEDOUT, .ECONNABORTED, .ENETDOWN, .ENETRESET, .EHOSTUNREACH, .ENETUNREACH:
+        case .ENOTCONN, .ECONNRESET, .EPIPE, .EBADF, .ECONNREFUSED,
+             .ETIMEDOUT, .ECONNABORTED, .ENETDOWN, .ENETRESET, .EHOSTUNREACH, .ENETUNREACH, .EIO:
             return true
         default: return false
         }
