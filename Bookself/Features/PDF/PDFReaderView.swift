@@ -74,10 +74,35 @@ struct PDFReaderView: View {
             startReadingSession()
             controller.onPageChangedByUser = { index, count in
                 guard count > 0 else { return }
+                // 末页自动完成要把「完成前进度」交给 markFinished：必须在 markOpened 之前
+                // 取（markOpened 会把进度写成 1.0，快照就失效了），与 EPUB
+                // `persistPageProgress` 同一顺序。
+                let previousProgress = library.books.first(where: { $0.id == book.id })?.progress
+                let wasFinished = library.books.first(where: { $0.id == book.id })?.isFinished
                 library.markOpened(
                     book,
                     progress: Double(index + 1) / Double(count)
                 )
+                // markOpened 把一本已读完的书翻成未读完 = 本机自己翻页造成的取消，
+                // 不是外部取消事实；告诉控制器，滚回末页时才能重新完成。
+                if wasFinished == true,
+                   library.books.first(where: { $0.id == book.id })?.isFinished == false {
+                    controller.noteLibraryUnfinishByPaging(
+                        at: library.finishedStateChangeDate(for: book.id)
+                    )
+                }
+                let live = library.books.first(where: { $0.id == book.id })
+                let isFinished = live?.isFinished ?? book.isFinished
+                // 需求①：PDF 读到最后一页就当场「已读完」，与 EPUB 末页自动完成同口径。
+                guard controller.noteFinishArrival(
+                    pageIndex: index,
+                    pageCount: count,
+                    isFinished: isFinished,
+                    stateDate: isFinished ? nil : library.finishedStateChangeDate(for: book.id)
+                ) else { return }
+                library.markFinished(book, previousProgress: previousProgress)
+                // 完成事件时间只写一次：用书架记下的那次状态变更时刻，不是落盘时刻（P2-B）。
+                controller.commitFinishEvent(library.finishedStateChangeDate(for: book.id))
             }
         }
         .onDisappear {

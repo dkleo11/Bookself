@@ -52,6 +52,36 @@ struct PDFOutlineItem: Identifiable, Hashable {
     let children: [PDFOutlineItem]
 }
 
+/// PDF 末页自动完成的纯判定（P1-6 半条 + P2-B 一起收口）。
+///
+/// 和 EPUB 的 `ReaderCompletionLogic.shouldAutoFinish` 同口径：真实停在末页、这本书
+/// 还没读完、并且没有**外部**取消事实 → 自动完成（`LibraryStore.markFinished` 幂等）。
+///
+/// 「外部取消事实」必须和本机自己翻页造成的取消分开：`markOpened(progress < 1)`
+/// 会把一本已读完的书翻回未读完（`LibraryStore.swift:604-614`），那是用户自己的动作，
+/// 不能当成「谁在别处取消了」——否则「已读完 → 滚回中间 → 滚回末页」永远回不到已读完。
+/// 控制器用 `selfCausedUnfinishAt` 剔除后再传进来。
+enum PDFFinishLogic {
+    static func shouldMarkFinished(
+        atLastPage: Bool,
+        isFinished: Bool,
+        hasExternalCancel: Bool
+    ) -> Bool {
+        guard atLastPage, !isFinished else { return false }
+        return !hasExternalCancel
+    }
+
+    /// 完成事件时间只写一次：记录里还没有任何完成事件时才写。
+    ///
+    /// 记录里已有事件（本机上次完成 / 另一台设备的完成或取消）一概不碰。这是
+    /// 「末页批注 / 落盘不刷新事件、不反杀更晚取消」的硬保证：本机永远不可能写出
+    /// 比记录里那条更晚的事件。
+    static func shouldStampEvent(existingRecordEvent: Date?, progress: Double) -> Bool {
+        guard progress.isFinite, progress >= 1 else { return false }
+        return existingRecordEvent == nil
+    }
+}
+
 /// PDF 阅读页的单一状态源。
 ///
 /// 全部方法都在主线程调用（SwiftUI / PDFKit 回调本身就在主线程）；
@@ -66,6 +96,14 @@ final class PDFReaderController: NSObject, ObservableObject {
     /// 本机「已读完状态」的最后修改时间（由阅读页在 load 前注入）。本机刚取消已读完时，
     /// 打开书用本机 pending 的 <1 进度，而不是服务器还残留的旧 1.0（P0-2）。
     var localCancelledAt: Date?
+
+    /// 本次会话「真实首次到达末页」的完成事件时间（由阅读页在 markFinished 后回填）。
+    /// 记录里还没有任何完成事件时，落盘只写这一个值；之后永不按落盘时刻改写（P2-B）。
+    private var finishEventToWrite: Date?
+
+    /// 本机自己翻页（`markOpened` 的自动取消）造成的「已读完 → 未读完」时刻。
+    /// 书架状态时间等于它时不算外部取消事实（见 `PDFFinishLogic`）。
+    private var selfCausedUnfinishAt: Date?
 
     @Published private(set) var document: PDFDocument?
     @Published private(set) var loadState: PDFReaderLoadState = .loading
@@ -893,29 +931,65 @@ final class PDFReaderController: NSObject, ObservableObject {
 
     // MARK: - Persistence
 
-    /// PDF 记录写入时补「完成事件时间」（与 EPUB 的 `finishedChangedAt` 同一口径）。
+    /// 本机翻页把一本「已读完」的书翻回「未读完」时由阅读页调用（`markOpened` 的自动
+    /// 取消）。参数是 `markOpened` 刚写下的状态时刻；它出现在书架状态时间上时不算
+    /// 外部取消事实，用户滚回末页仍能重新完成（需求①）。
+    func noteLibraryUnfinishByPaging(at date: Date?) {
+        guard let date else { return }
+        selfCausedUnfinishAt = date
+    }
+
+    /// 用户真实翻页后问一次：这次翻页是否构成「真实到达末页」的自动完成（P1-6 半条）。
     ///
-    /// PDF 没有自动 `markFinished`：翻到末页只写 progress=1.0。但**真实到达末页
-    /// （进度 = 1）本身就是要记下的完成事件**：一律用当前事件时刻写
-    /// `finishedChangedAt`，不依赖打开书时快照的 `localCancelledAt`。
-    ///
-    /// 旧实现只在 `localCancelledAt` 非空且旧事件 <= 它时才刷新。跨设备取消后，
-    /// 另一台设备的 `localCancelledAt` 可能是 nil（徽标是经记录 / home 才翻过来的，
-    /// 或 `finishedStateDate` 重装丢失），真实重读完仍写取消时刻 → 取消方按
-    /// `<= knownState` 判 stale，永远看不到这次真实重读（复审 4 P1-2）。
-    /// 取消时刻只用于「取消事实」（`cancelled` + 取消事件），不参与这里的裁决。
-    ///
-    /// 完成事件单调不倒退：不覆盖另一台设备更晚的事件（时钟偏差）。
-    private func stampPDFFinishEvent(on record: inout BookRecord, progress: Double) {
-        guard progress.isFinite, progress >= 1 else { return }
-        record.finishedChangedAt = Self.pdfFinishedEventDate(
-            previousEvent: record.finishedChangedAt, now: Date()
+    /// - Parameters:
+    ///   - pageIndex: 当前页索引（0 基）。
+    ///   - pageCount: 总页数。
+    ///   - isFinished: 书架里这本书**当前**是否已读完（打开书时的 `book` 快照会过期）。
+    ///   - stateDate: 书架记下的「已读完状态」最后变化时刻（取消时刻）。
+    /// - Returns: true = 调用方应 `library.markFinished(book, previousProgress:)`，
+    ///   再把书架新的状态时刻交给 `commitFinishEvent(_:)`。
+    @discardableResult
+    func noteFinishArrival(
+        pageIndex: Int,
+        pageCount: Int,
+        isFinished: Bool,
+        stateDate: Date?
+    ) -> Bool {
+        guard pageCount > 0 else { return false }
+        let hasExternalCancel = !isFinished && stateDate != nil && stateDate != selfCausedUnfinishAt
+        return PDFFinishLogic.shouldMarkFinished(
+            atLastPage: pageIndex == pageCount - 1,
+            isFinished: isFinished,
+            hasExternalCancel: hasExternalCancel
         )
     }
 
-    /// 真实完成的事件时间：当前时刻与已有事件中较晚者（至少晚 1 毫秒）。
-    nonisolated static func pdfFinishedEventDate(previousEvent: Date?, now: Date) -> Date {
-        max(now, (previousEvent ?? .distantPast).addingTimeInterval(0.001))
+    /// 阅读页完成 `markFinished` 后回填「这次真实完成」的事件时间。
+    /// 之后落盘只写它（且记录里已有事件时一律不覆盖），绝不按落盘时刻续写。
+    func commitFinishEvent(_ eventAt: Date?) {
+        guard let eventAt else { return }
+        finishEventToWrite = eventAt
+    }
+
+    /// 把完成事件写进记录：**只**写本次会话真实到达末页那一次的时间。
+    ///
+    /// 旧实现每次落盘都写 `max(now, 旧 + 1ms)`：用户在末页加批注 / 划线 / 再落盘就把
+    /// `finishedChangedAt` 一路推后，另一台设备更晚的取消被按「陈旧」放行、徽标被反杀
+    /// （P2-B）。现在：
+    /// - `eventAt == nil` → 完全不动（已在末页的批注 / 滚动 / 落盘都走这条）；
+    /// - 记录里已有**别的**事件（另一台设备的完成或取消）→ 不覆盖，本机永远写不出
+    ///   比记录更晚的事件；
+    /// - 记录里没有事件（或就是本次这个值）→ 写入（同一会话重复落盘写的是同一个值）。
+    nonisolated static func applyPDFFinishEvent(
+        to record: inout BookRecord,
+        progress: Double,
+        eventAt: Date?
+    ) {
+        guard let eventAt,
+              PDFFinishLogic.shouldStampEvent(
+                  existingRecordEvent: record.finishedChangedAt, progress: progress
+              ) else { return }
+        record.finishedChangedAt = eventAt
     }
 
     /// 翻页后本机记录立刻落盘（服务器书只在退出 / 进后台 / 标注变更时写，
@@ -960,7 +1034,8 @@ final class PDFReaderController: NSObject, ObservableObject {
             record.progress = progress
             record.locator = "pdf:\(page)"
             record.cancelled = nil
-            self.stampPDFFinishEvent(on: &record, progress: progress)
+            let finishEvent = self.finishEventToWrite
+            Self.applyPDFFinishEvent(to: &record, progress: progress, eventAt: finishEvent)
             if let marksSnapshot {
                 record.pdfMarks = marksSnapshot
                 record.pdfMarkDeletions = markDeletions
@@ -986,6 +1061,7 @@ final class PDFReaderController: NSObject, ObservableObject {
             ? (deletedMarkIDs.isEmpty ? nil : deletedMarkIDs.map { $0.uuidString.lowercased() }.sorted())
             : nil
         let key = route.key
+        let finishEvent = finishEventToWrite
 
         PDFRecordWriteQueue.enqueue(key: key) { [weak self] in
             var record = (try? await route.backend.load(key: key))
@@ -994,7 +1070,7 @@ final class PDFReaderController: NSObject, ObservableObject {
             record.progress = progress
             record.locator = "pdf:\(page)"
             record.cancelled = nil
-            self?.stampPDFFinishEvent(on: &record, progress: progress)
+            Self.applyPDFFinishEvent(to: &record, progress: progress, eventAt: finishEvent)
             if let marksSnapshot {
                 record.pdfMarks = marksSnapshot
                 record.pdfMarkDeletions = markDeletions

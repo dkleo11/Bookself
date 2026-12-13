@@ -275,47 +275,50 @@ final class PDFMarkTests: XCTestCase {
         XCTAssertFalse(BookRecordSyncer.hasNoCollections(a))
     }
 
-    // MARK: - 复审 4 P1-2：PDF 真实完成事件时间
+    // MARK: - P2-B：PDF 完成事件只写一次（旧「每次落盘续写」语义已废弃）
 
-    /// 跨设备取消后 B 的 `localCancelledAt` 为 nil（取消只经记录同步 / home 到达，
-    /// 或 `finishedStateDate` 重装丢失）：真实重读完仍然必须写**当前**完成事件时间，
-    /// 否则取消方按 `<= knownState` 判 stale，永远看不到这次真实重读。
-    func testPDFFinishEventUsesCurrentTimeWithoutLocalCancelSnapshot() {
-        let cancelAt = Date(timeIntervalSince1970: 1_700_000_000)
-        let rereadAt = Date(timeIntervalSince1970: 1_700_000_600)
+    /// 旧实现 `stampPDFFinishEvent` 每次在末页落盘都写 `max(now, 旧 + 1ms)`：
+    /// 用户在末页加批注 / 划线 / 再落盘就把事件一路推后，另一台设备更晚的取消
+    /// 被按「陈旧」放行、徽标被反杀（P2-B）。
+    ///
+    /// 新语义（`PDFFinishLogic.shouldStampEvent` + `applyPDFFinishEvent`）：
+    /// 完成事件只在记录里**还没有**任何事件时写入一次，之后本机永远写不出比记录更晚的事件。
+    func testFinishEventIsWrittenOnlyWhenRecordHasNone() {
+        var record = BookRecord(
+            bookKey: "k", relativePath: "/Books/a.pdf", title: "a",
+            progress: 1.0, locator: "pdf:10", page: 10,
+            updatedAt: Date(), deviceName: "test-device"
+        )
+        let firstArrival = Date(timeIntervalSince1970: 1_700_000_000)
 
-        // 旧事件 = 取消时刻，没有本机取消快照：当前事件覆盖它。
-        XCTAssertEqual(
-            PDFReaderController.pdfFinishedEventDate(previousEvent: cancelAt, now: rereadAt),
-            rereadAt
-        )
-        // 再次真实完成（翻页重存）：事件时间继续前进，不被旧事件粘住。
-        let laterAt = rereadAt.addingTimeInterval(120)
-        XCTAssertEqual(
-            PDFReaderController.pdfFinishedEventDate(previousEvent: rereadAt, now: laterAt),
-            laterAt
-        )
-        // 首次完成（无旧事件）：当前时刻。
-        XCTAssertEqual(
-            PDFReaderController.pdfFinishedEventDate(previousEvent: nil, now: cancelAt),
-            cancelAt
-        )
+        // 记录里没有事件 → 写入这次真实到达末页的时刻。
+        PDFReaderController.applyPDFFinishEvent(to: &record, progress: 1.0, eventAt: firstArrival)
+        XCTAssertEqual(record.finishedChangedAt, firstArrival)
+
+        // 已有事件 → 后续落盘（哪怕落盘时刻更晚）一律不覆盖。
+        let laterSave = firstArrival.addingTimeInterval(600)
+        PDFReaderController.applyPDFFinishEvent(to: &record, progress: 1.0, eventAt: laterSave)
+        XCTAssertEqual(record.finishedChangedAt, firstArrival)
+
+        // 另一台设备更晚的事件也不能被本机顶掉。
+        record.finishedChangedAt = laterSave
+        PDFReaderController.applyPDFFinishEvent(to: &record, progress: 1.0, eventAt: firstArrival)
+        XCTAssertEqual(record.finishedChangedAt, laterSave)
     }
 
-    /// 完成事件单调不倒退：另一台设备写过更晚的事件（时钟偏差）时，本机较慢的
-    /// 时钟不能把它顶回去；本机时钟领先同样保证严格前进。
-    func testPDFFinishEventNeverGoesBackwards() {
-        let future = Date(timeIntervalSince1970: 1_700_001_000)
-        let skewedNow = future.addingTimeInterval(-3600)
-        XCTAssertEqual(
-            PDFReaderController.pdfFinishedEventDate(previousEvent: future, now: skewedNow),
-            future.addingTimeInterval(0.001)
+    /// 进度 < 1、或没有「本次真实到达末页」的时间入参时，不写事件
+    /// （退出中途落盘 / 停在中间页 / 已在末页再加批注都走这条）。
+    func testFinishEventIgnoresNonEndProgressAndMissingEvent() {
+        var record = BookRecord(
+            bookKey: "k", relativePath: "/Books/a.pdf", title: "a",
+            progress: 0.5, locator: "pdf:5", page: 5,
+            updatedAt: Date(), deviceName: "test-device"
         )
-        let sameSecond = Date(timeIntervalSince1970: 1_700_002_000)
-        XCTAssertEqual(
-            PDFReaderController.pdfFinishedEventDate(previousEvent: sameSecond, now: sameSecond),
-            sameSecond.addingTimeInterval(0.001)
-        )
+        let at = Date(timeIntervalSince1970: 1_700_003_000)
+        PDFReaderController.applyPDFFinishEvent(to: &record, progress: 0.5, eventAt: at)
+        XCTAssertNil(record.finishedChangedAt)
+        PDFReaderController.applyPDFFinishEvent(to: &record, progress: 1.0, eventAt: nil)
+        XCTAssertNil(record.finishedChangedAt)
     }
 
     // MARK: - 命中测试
