@@ -142,10 +142,15 @@ struct ShelfCollectionStore {
     init(
         settings: ServerSettings? = nil,
         password: String = "",
-        defaultsKey: String = "bookself.localShelfCollections.v1"
+        defaultsKey: String = "bookself.localShelfCollections.v1",
+        userInitiated: Bool = false
     ) {
         self.folder = settings.map { SMBClient.normalizedPath($0.folderPath) }
-        self.client = settings.map { SMBClient(settings: $0, password: password) }
+        self.client = settings.map {
+            SMBClient(
+                settings: $0, password: password, userInitiatedByDefault: userInitiated
+            )
+        }
         self.defaultsKey = defaultsKey
     }
 

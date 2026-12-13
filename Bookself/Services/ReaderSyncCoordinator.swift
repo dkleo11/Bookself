@@ -156,6 +156,11 @@ struct RecordSyncTarget {
     let folderPath: String
     let store: SidecarStore
     let directoryName: String
+    /// 这条 target 服务的是**用户显式操作**的整条链路（立即同步）还是自动路径。
+    /// 它由 target 里那个 `SMBClient(userInitiatedByDefault:)` 承载：SidecarStore 的
+    /// 每一次读写（含 `write` / `writeAtomically` 的内部重试）都继承这个默认值，
+    /// 所以饱和后的恢复闸不会只放过第一步、把后面几步挡成「自动同步已暂停」。
+    let userInitiated: Bool
 }
 
 private enum SyncTrigger {
@@ -297,12 +302,19 @@ final class ReaderSyncCoordinator: ObservableObject {
     private var foregroundActive = true
 
     private var currentIdentity = ""
-    /// 当前配置对应的同步目标（含独立的 SMBClient，连接可复用）。
+    /// 当前配置对应的同步目标（含独立的 SMBClient，连接可复用）——**自动路径**专用
+    /// （30 秒被动循环 / 阅读器保存 / 待重试重放）。饱和后的恢复闸会按自动预算限流。
     private var cachedTarget: RecordSyncTarget?
+    /// 同一配置下的**用户显式路径**目标（「立即同步」整条链路）。单独缓存，绝不与
+    /// 自动目标串用：它的 client 是 `userInitiatedByDefault == true`，被自动路径复用
+    /// 就等于把自动同步也放进了用户豁免（P2-B 的反向越权）。
+    private var cachedUserTarget: RecordSyncTarget?
     /// 按 bookKey 的串行任务链：阅读器保存、手动同步、重试、打开书读记录共用一条队列，
     /// 永远不会出现两次 load→merge→save 交错把对方字段盖掉。
     /// 定义在 SidecarStore.swift（`SerialTaskChain`），纯逻辑可单测。
     private let chains = SerialTaskChain()
+    /// 按「服务器身份 + 准入路径」缓存：syncer 持有 remote（SidecarStore → SMBClient），
+    /// 自动与用户两条 target 的 client 默认值不同，不能共用一个 syncer。
     private var syncers: [String: BookRecordSyncer] = [:]
     private var lastRetryAt: Date = .distantPast
     /// 自动重试的最小间隔：切回前台很频繁，不能每次都去敲服务器。
@@ -340,11 +352,14 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     /// await 版本：设置页「立即同步」/「同步阅读计划」要拿到成功或失败原因。
     @discardableResult
-    func syncReadingPlanNow(force: Bool = false) async -> ReadingPlanSyncResult {
+    func syncReadingPlanNow(
+        force: Bool = false,
+        target injected: RecordSyncTarget? = nil
+    ) async -> ReadingPlanSyncResult {
         if !force, Date().timeIntervalSince(lastReadingPlanSyncAt) < readingPlanSyncInterval {
             return ReadingPlanSyncResult(success: true, message: "刚刚同步过")
         }
-        guard let target = makeTarget() else {
+        guard let target = injected ?? makeTarget() else {
             return ReadingPlanSyncResult(success: false, message: "还没有配置服务器")
         }
         lastReadingPlanSyncAt = Date()
@@ -576,6 +591,7 @@ final class ReaderSyncCoordinator: ObservableObject {
         alert = nil
         conflict = nil
         cachedTarget = nil
+        cachedUserTarget = nil
         if Self.shouldResetChains(currentIdentity: currentIdentity, newIdentity: newIdentity) {
             // 身份变了：旧链写的是另一台服务器 / 另一个目录，留着只会与新链并行。
             // 旧任务自身的身份守卫（`matchesCurrentConfiguration`）会作废它的 UI 结果。
@@ -604,6 +620,7 @@ final class ReaderSyncCoordinator: ObservableObject {
             states = Self.loadStates(identity: identity)
             syncers = [:]
             cachedTarget = nil
+            cachedUserTarget = nil
             baselineKeys = Self.scanBaselines(identity: identity)
         }
         pendingKeys = Self.scanPending(identity: identity)
@@ -617,44 +634,65 @@ final class ReaderSyncCoordinator: ObservableObject {
     ///
     /// 同一个配置复用同一个 target（也就复用同一条 SMB 连接）：每次退出阅读页
     /// 都新建 `SMBClient` 会重握手一次，退书/进后台都会卡一下。
-    private func makeTarget() -> RecordSyncTarget? {
+    ///
+    /// `userInitiated`：见 `RecordSyncTarget.userInitiated`。真/假两条 target 各自
+    /// 缓存（各自的 client），互不串用；默认 false = 自动路径。
+    private func makeTarget(userInitiated: Bool = false) -> RecordSyncTarget? {
         let settingsStore = ServerSettingsStore.shared
         let settings = settingsStore.settings
         let password = settingsStore.password
         guard settings.isConfigured else {
             cachedTarget = nil
+            cachedUserTarget = nil
             return nil
         }
         let identity = Self.identity(for: settings)
         guard !identity.isEmpty else { return nil }
 
-        if let cachedTarget,
-           cachedTarget.identity == identity,
-           cachedTarget.settings == settings,
-           cachedTarget.password == password {
-            return cachedTarget
+        let cached = userInitiated ? cachedUserTarget : cachedTarget
+        if let cached,
+           cached.identity == identity,
+           cached.settings == settings,
+           cached.password == password {
+            return cached
         }
 
         let folder = SMBClient.normalizedPath(settings.folderPath)
-        let client = SMBClient(settings: settings, password: password)
+        // 准入路径绑定在 client 上：SidecarStore（以及它内部的每一次读写与重试）
+        // 都靠 `userInitiatedByDefault` 决定饱和后走 allowedUser 还是自动预算。
+        let client = SMBClient(
+            settings: settings, password: password, userInitiatedByDefault: userInitiated
+        )
         let target = RecordSyncTarget(
             identity: identity,
             settings: settings,
             password: password,
             folderPath: folder,
             store: SidecarStore(client: client, folderPath: folder),
-            directoryName: Self.directoryName(for: identity)
+            directoryName: Self.directoryName(for: identity),
+            userInitiated: userInitiated
         )
-        cachedTarget = target
+        if userInitiated {
+            cachedUserTarget = target
+        } else {
+            cachedTarget = target
+        }
         return target
     }
 
+    /// syncer 的缓存键：必须带上准入路径。syncer 持有 `remote`（SidecarStore → client），
+    /// 复用自动那条会让「立即同步」的后几步又落回自动闸门（P1-2）。
+    private static func syncerKey(for target: RecordSyncTarget) -> String {
+        target.identity + (target.userInitiated ? "|user" : "|auto")
+    }
+
     private func syncer(for target: RecordSyncTarget) -> BookRecordSyncer {
-        if let existing = syncers[target.identity] { return existing }
+        let key = Self.syncerKey(for: target)
+        if let existing = syncers[key] { return existing }
         // 不传 onState：状态机走下面的 handle()，避免 actor 回调与主线程写入
         // 交叉后出现「刚显示的冲突又被 inProgress 覆盖」这类乱序。
         let syncer = BookRecordSyncer(remote: target.store, meta: metaStore(for: target))
-        syncers[target.identity] = syncer
+        syncers[key] = syncer
         return syncer
     }
 
@@ -1288,7 +1326,8 @@ final class ReaderSyncCoordinator: ObservableObject {
     /// 自动路径绝不弹冲突面板：失败落 pending，卡片状态图标提示（下一轮再试）。
     private func runPassivePull(library: LibraryStore) async {
         guard !passiveRunning, !isFullSyncRunning else { return }
-        guard makeTarget() != nil else { return }
+        // 自动路径：整轮共用一个自动 target（饱和后按自动预算限流，绝不借用用户豁免）。
+        guard let target = makeTarget() else { return }
         passiveRunning = true
         defer {
             passiveRunning = false
@@ -1298,8 +1337,8 @@ final class ReaderSyncCoordinator: ObservableObject {
         // 顺序是硬要求：先推本机未同步改动，再拉服务器，避免「本机刚读的一页
         // 被服务器旧副本覆盖」。push 用 retry 触发（不打断阅读、不弹面板）。
         let booksBefore = library.accessibleBooks
-        let push = await pushPending(books: booksBefore)
-        let plan = await syncReadingPlanNow(force: true)
+        let push = await pushPending(books: booksBefore, target: target)
+        let plan = await syncReadingPlanNow(force: true, target: target)
         // home.json 的合并本身也是「先写本机镜像，再读服务器合并」。
         let home = await library.syncHomeIndexNow()
         // 候选必须用「home 应用之前」的书快照比较，否则 lastOpened 已被服务器值覆盖。
@@ -1308,7 +1347,7 @@ final class ReaderSyncCoordinator: ObservableObject {
             serverHome: home.server,
             limit: passivePullLimit
         )
-        let pull = await pullRecords(books: candidates, library: library)
+        let pull = await pullRecords(books: candidates, library: library, target: target)
         NSLog(
             "Bookself: 前台自动同步完成 push=%d pull=%d plan=%@ home=%@",
             push.pushed, pull.pulled, plan.success ? "ok" : "fail", home.completed ? "ok" : "fail"
@@ -1320,8 +1359,13 @@ final class ReaderSyncCoordinator: ObservableObject {
     /// 顺序：刷新服务器书库列表 → 推送本机待重试记录 → 阅读计划 → home.json
     /// → 拉取服务器记录（全量）→ 读取收藏夹。任何一步失败都不阻断后面的步骤，
     /// 结果统一写进 `lastFullSyncSummary` 供设置页显示。
+    ///
+    /// `userInitiated`：**整条链路**的准入路径由调用方给出（设置页两个同步入口都是
+    /// 用户点击，传 true）。它一路决定：本次刷新的 SMBClient、本次 target（后面五步
+    /// 的 SidecarStore 全部读写）、home.json 子步骤、收藏夹读取。饱和时只有这样才能
+    /// 避免「列表刷新成功、后面四步全被自动闸门挡住并报『自动同步已暂停』」（P1-2）。
     @discardableResult
-    func fullSync(library: LibraryStore) async -> FullSyncReport {
+    func fullSync(library: LibraryStore, userInitiated: Bool = false) async -> FullSyncReport {
         var report = FullSyncReport()
         report.startedAt = Date()
 
@@ -1345,7 +1389,13 @@ final class ReaderSyncCoordinator: ObservableObject {
         // 「读 → 合并 → 写」交错（SMB 没有 CAS）。
         await waitForPassivePull()
 
-        await library.refreshRemoteLibrary()
+        // 整条链路共用一条 target：`userInitiated` 一旦为真，后面五步的记录读写
+        // （含 SidecarStore 内部的 write/回滚重试）都会继承用户准入路径。
+        let target = makeTarget(userInitiated: userInitiated)
+
+        await library.refreshRemoteLibrary(
+            intent: userInitiated ? .userAction : .automatic
+        )
         await waitForRemoteRefresh(library)
         switch library.remoteState {
         case .loaded(let count):
@@ -1367,22 +1417,22 @@ final class ReaderSyncCoordinator: ObservableObject {
         let books = library.accessibleBooks
 
         // 1) 本机待重试先推：失败保留 pending，自动路径不弹面板。
-        let push = await pushPending(books: books)
+        let push = await pushPending(books: books, target: target)
         report.recordsPushed = push.pushed
         report.recordConflicts = push.conflicts
         report.recordsRemainingPending = push.remaining
 
         // 2) 阅读计划：目标 LWW + 每天每设备 max，失败落 plan/pending。
-        let plan = await syncReadingPlanNow(force: true)
+        let plan = await syncReadingPlanNow(force: true, target: target)
         report.planSynced = plan.success
         report.planMessage = plan.message
 
         // 3) home.json：本机快照先写离线镜像，再读服务器合并。
-        let home = await library.syncHomeIndexNow()
+        let home = await library.syncHomeIndexNow(userInitiated: userInitiated)
         report.homeSynced = home.completed
 
         // 4) 阅读记录：全量读服务器（本机有 pending 的书跳过，避免覆盖本机改动）。
-        let pull = await pullRecords(books: books, library: library)
+        let pull = await pullRecords(books: books, library: library, target: target)
         report.recordsPulled = pull.pulled
         report.recordFailures += pull.failed
 
@@ -1390,7 +1440,8 @@ final class ReaderSyncCoordinator: ObservableObject {
         do {
             let collections = try await ShelfCollectionStore(
                 settings: settings,
-                password: ServerSettingsStore.shared.password(for: settings)
+                password: ServerSettingsStore.shared.password(for: settings),
+                userInitiated: userInitiated
             ).load()
             report.collectionsCount = collections.count
         } catch {
@@ -1422,8 +1473,14 @@ final class ReaderSyncCoordinator: ObservableObject {
     }
 
     /// 推送当前身份下所有待重试记录。返回推送成功数 / 冲突数 / 剩余数。
-    private func pushPending(books: [Book]) async -> (pushed: Int, conflicts: Int, remaining: Int) {
-        guard let target = makeTarget() else {
+    ///
+    /// `target`：整条链路（立即同步）注入的准入路径；自动路径传自动 target 或 nil
+    /// （nil = 从缓存取自动那条，保持被动循环 / 阅读器保存的老语义）。
+    private func pushPending(
+        books: [Book],
+        target injected: RecordSyncTarget? = nil
+    ) async -> (pushed: Int, conflicts: Int, remaining: Int) {
+        guard let target = injected ?? makeTarget() else {
             return (0, 0, pendingKeys.count)
         }
         let keys = pendingKeys
@@ -1463,8 +1520,12 @@ final class ReaderSyncCoordinator: ObservableObject {
     /// 记录的书也要按实际内容写成 `.upToDate` / `.pending` / `.failed`，不能因为
     /// 没逐本读就保留默认 `.notSynced`（否则「全量同步完成」后图标仍是「未同步」）。
     /// 所有状态在出循环后一次性发布 + 落盘，只触发一次 UI 刷新。
-    private func pullRecords(books: [Book], library: LibraryStore) async -> (pulled: Int, failed: Int) {
-        guard let target = makeTarget() else { return (0, 0) }
+    private func pullRecords(
+        books: [Book],
+        library: LibraryStore,
+        target injected: RecordSyncTarget? = nil
+    ) async -> (pulled: Int, failed: Int) {
+        guard let target = injected ?? makeTarget() else { return (0, 0) }
         // 一次列目录拿到服务器上每份记录的指纹（mtime + 字节数）：与**上次成功拉取
         // 时记下的同一来源指纹**一致的书直接跳过，不逐本读（274 本逐读实测 2–3 分钟，
         // 用户点「立即同步」会以为卡死）。列表失败 → 空表 → 每本都保守拉取。
