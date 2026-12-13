@@ -206,6 +206,39 @@ final class SMBConnectionRetirePolicyTests: XCTestCase {
         XCTAssertEqual(RetiredConnectionBinPolicy.autoRecoveryDelay(afterAttempt: 99), 300)
     }
 
+    /// P1-2：饱和闸门的文案必须区分「用户显式操作」与「自动路径」。
+    /// 用户下拉刷新书库 / 立即同步 / 保存设置被拒时，不能收到「下一次自动重试
+    /// 将在稍后进行」这种与他此刻操作无关的提示。
+    func testSaturationMessageDistinguishesUserInitiatedFromAutomatic() {
+        let automaticDelayed = SMBClient.saturationMessage(
+            .delayed, userInitiated: false, binCount: 32
+        )
+        XCTAssertTrue(automaticDelayed.contains("自动同步已暂停"), automaticDelayed)
+        XCTAssertTrue(automaticDelayed.contains("下一次自动重试将在稍后进行"), automaticDelayed)
+        XCTAssertFalse(automaticDelayed.contains("你手动发起"), automaticDelayed)
+
+        let userUnreachable = SMBClient.saturationMessage(
+            .unreachable, userInitiated: true, binCount: 32
+        )
+        XCTAssertTrue(userUnreachable.contains("你手动发起"), userUnreachable)
+        XCTAssertFalse(userUnreachable.contains("已暂停自动新建连接"), userUnreachable)
+
+        let automaticUnreachable = SMBClient.saturationMessage(
+            .unreachable, userInitiated: false, binCount: 32
+        )
+        XCTAssertTrue(automaticUnreachable.contains("已暂停自动新建连接"), automaticUnreachable)
+
+        for message in [
+            automaticDelayed, userUnreachable, automaticUnreachable,
+            SMBClient.saturationMessage(.budgetExhausted, userInitiated: false, binCount: 32),
+        ] {
+            XCTAssertTrue(message.contains("已隔离 32 条"), message)
+            XCTAssertTrue(message.contains("上限 \(SMBClient.retiredConnectionLimit)"), message)
+            XCTAssertTrue(message.contains("无需重启 App"), message)
+            XCTAssertFalse(message.contains("请重启 App"), message)
+        }
+    }
+
     /// P1-3：一次回滚最多强制重连 1 次，后续回到普通退避。
     func testAtomicRestoreForceReconnectBudget() {
         XCTAssertEqual(AtomicRestorePolicy.forceReconnectBudget, 1)
@@ -507,6 +540,241 @@ final class SMBConnectionLifecycleTests: XCTestCase {
         )
     }
 
+    // MARK: - P0-1 退避自锁
+
+    /// P0-1：连续 5 次真实建连失败后，被动轮询（30s）**不能**把退避窗口继续推后；
+    /// 窗口一过必须能真实重试成功（connectCount 增加）。
+    ///
+    /// 旧实现把「被退避挡住的重试」也当一次传输失败计数：30s 轮询 < 60s 上限，
+    /// 每一轮都把 `retryNotBefore` 再推后 60s → 自动同步永久卡死到重启。
+    /// 时间用同形的缩放表（生产 [2,5,15,30,60] → 这里 [0.05,0.1,0.2,0.4,0.8]），
+    /// 轮询间隔 100ms 同样小于上限。
+    func testSuppressedPollsDoNotExtendBackoffAndRecoveryHappens() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        defer { SMBClient.resetRetiredConnectionBinForTesting() }
+
+        let scaled: [TimeInterval] = [0.05, 0.1, 0.2, 0.4, 0.8]
+        let recorder = HookRecorder()
+        recorder.setConnectError(POSIXError(.ETIMEDOUT))
+        let client = SMBClient(
+            settings: makeSettings(), password: "secret",
+            retryBackoff: scaled, connectionHooks: recorder.hooks
+        )
+
+        // 1) 连续 5 次真实失败（每次都在当前窗口之外发起）。
+        for attempt in 0..<5 {
+            if attempt > 0 {
+                let window = scaled[attempt - 1]
+                try await Task.sleep(nanoseconds: UInt64(window * 1_000_000_000) + 40_000_000)
+            }
+            do {
+                _ = try await client.withManager { _ in "unexpected" }
+                XCTFail("建连仍失败时必须抛出")
+                return
+            } catch let error as SMBClientError {
+                switch error {
+                case .timeout, .connectionFailed:
+                    break
+                default:
+                    XCTFail("真实建连失败应是 .timeout/.connectionFailed，实际：\(error)")
+                    return
+                }
+            }
+        }
+        XCTAssertEqual(recorder.connectCount, 5, "5 次真实失败各发起一次真实建连")
+        XCTAssertEqual(
+            SMBClient.retryDelay(afterFailureCount: 5, schedule: scaled), 0.8,
+            "第 5 次失败后退避到上限"
+        )
+
+        // 2) NAS 恢复（后面的建连都能成功），但必须等窗口过去。
+        recorder.setConnectError(nil)
+        let pollInterval: UInt64 = 100_000_000
+        let started = Date()
+        var suppressedPolls = 0
+        var recovered = false
+        for _ in 0..<50 {
+            do {
+                let value = try await client.withManager { _ in "recovered" }
+                XCTAssertEqual(value, "recovered")
+                recovered = true
+                break
+            } catch let error as SMBClientError {
+                guard case .attemptSuppressed = error else {
+                    XCTFail("退避窗口内必须是 .attemptSuppressed（合成错误），实际：\(error)")
+                    return
+                }
+                XCTAssertTrue(
+                    error.localizedDescription.contains("本次没有发起新的连接尝试"),
+                    error.localizedDescription
+                )
+                suppressedPolls += 1
+                XCTAssertEqual(recorder.connectCount, 5, "被退避拦截的轮询不得新建连接")
+                try await Task.sleep(nanoseconds: pollInterval)
+            }
+        }
+
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertTrue(
+            recovered,
+            "退避上限过后必须能真实重试成功（旧实现每轮把窗口再推后，这里会永久卡住）"
+        )
+        XCTAssertGreaterThanOrEqual(suppressedPolls, 3, "窗口内应有若干次被拦截的轮询")
+        XCTAssertEqual(recorder.connectCount, 6, "恢复时必须真的新建一条连接")
+        XCTAssertLessThan(
+            elapsed, 2.5,
+            "恢复时间应≈退避上限，不能被每轮轮询无限推后（实际 \(elapsed)s）"
+        )
+    }
+
+    // MARK: - P1-1 候选连接泄漏
+
+    /// P1-1：自定义端口首候选超时（SYN 黑洞）、次候选 445 成功时退役箱**不能增长**。
+    /// 旧实现先建 manager → connectShare 等到超时 → 退役 +1，445 再成功：连接完全
+    /// 正常的用户每 30 秒多占 1 条额度，约 16 分钟耗尽 32 条。
+    func testCustomPortCandidateTimeoutDoesNotGrowRetiredBin() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        SMBClient.resetCandidatePortVetoForTesting()
+        defer {
+            SMBClient.resetRetiredConnectionBinForTesting()
+            SMBClient.resetCandidatePortVetoForTesting()
+        }
+
+        var settings = makeSettings()
+        settings.port = 1445
+        let recorder = HookRecorder()
+        recorder.setProbeResult(false)  // 1445 被防火墙丢包：TCP 探测无响应
+        // 真实世界里这个端口会一直等到超时才失败（旧实现因此退役 +1）。
+        recorder.setConnectError(POSIXError(.ETIMEDOUT), forPort: 1445)
+        let before = SMBClient.retiredConnectionCount
+
+        // 三次「每 30 秒一轮的首页同步」：生产里每轮都新建 client。
+        for _ in 0..<3 {
+            let client = SMBClient(
+                settings: settings, password: "secret", connectionHooks: recorder.hooks
+            )
+            _ = try await client.withManager { _ in "ok" }
+        }
+
+        XCTAssertEqual(
+            SMBClient.retiredConnectionCount, before,
+            "首候选超时不得往退役箱里加一条（旧实现每轮 +1）"
+        )
+        XCTAssertEqual(recorder.connectCount, 3, "每轮只应建一条连接")
+        XCTAssertEqual(recorder.connectCountByPort[445], 3, "实际建连必须落在默认端口 445")
+        XCTAssertNil(recorder.connectCountByPort[1445], "黑洞端口不应构造 manager 去白等一次超时")
+        XCTAssertEqual(recorder.probeCount, 1, "被否决的端口在 TTL 内不再重复探测")
+    }
+
+    /// P1-1：端口 TCP 可达但 SMB 握手超时 → 该候选退役 1 次后回落 445 成功；
+    /// 之后同一端口在 TTL 内不再尝试，退役箱**不再每轮增长**。
+    func testCustomPortHandshakeTimeoutIsVetoedAfterFirstRetirement() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        SMBClient.resetCandidatePortVetoForTesting()
+        defer {
+            SMBClient.resetRetiredConnectionBinForTesting()
+            SMBClient.resetCandidatePortVetoForTesting()
+        }
+
+        var settings = makeSettings()
+        settings.port = 1445
+        let recorder = HookRecorder()
+        recorder.setProbeResult(true)
+        recorder.setConnectError(POSIXError(.ETIMEDOUT), forPort: 1445)
+        let before = SMBClient.retiredConnectionCount
+
+        let first = SMBClient(
+            settings: settings, password: "secret", connectionHooks: recorder.hooks
+        )
+        _ = try await first.withManager { _ in "ok" }
+        XCTAssertEqual(
+            SMBClient.retiredConnectionCount, before + 1,
+            "这次超时确实退役了一条半死会话（不可回收）"
+        )
+        XCTAssertEqual(recorder.connectCountByPort[1445], 1)
+        XCTAssertEqual(recorder.connectCountByPort[445], 1, "必须回落到默认端口 445 并成功")
+
+        for _ in 0..<3 {
+            let client = SMBClient(
+                settings: settings, password: "secret", connectionHooks: recorder.hooks
+            )
+            _ = try await client.withManager { _ in "ok" }
+        }
+        XCTAssertEqual(
+            SMBClient.retiredConnectionCount, before + 1,
+            "被否决的自定义端口不得每轮再泄漏一条"
+        )
+        XCTAssertEqual(recorder.connectCountByPort[1445], 1, "TTL 内不得再次尝试已否决的端口")
+        XCTAssertEqual(recorder.connectCountByPort[445], 4)
+    }
+
+    // MARK: - P2-1 listShares 取消即退役
+
+    /// P2-1：任务被取消时，`listShares` 的等待不能「0ms 判定仍连接」而把健康会话退役。
+    /// 旧写法 `try? await Task.sleep` 吞掉 CancellationError：取消后立刻实测
+    /// isConnected=true → 每条被取消的浏览白送一条永久退役会话。
+    func testCancelledStatelessWaitFillsTheRemainingWindow() async {
+        let flag = MutableConnectionFlag(true)
+        let recorder = WaitRecorder()
+
+        let disconnected = await SMBClient.waitUntilDisconnected(
+            isConnected: { flag.isConnected },
+            sleep: { _ in throw CancellationError() },
+            sleepUncancellable: { nanoseconds in
+                recorder.recordUncancellable(nanoseconds)
+                // 补满窗口期间 AMSMB2 的 defer disconnect 完成。
+                flag.set(false)
+            }
+        )
+
+        XCTAssertTrue(disconnected, "补满窗口后实测已断开，应允许安全释放")
+        XCTAssertEqual(recorder.uncancellableCount, 1)
+        XCTAssertGreaterThanOrEqual(
+            recorder.uncancellableTotal, 240_000_000,
+            "取消时必须真实等满剩余窗口（旧实现是 0ms），实际 \(recorder.uncancellableTotal)ns"
+        )
+    }
+
+    /// P2-1：未取消时条件轮询：一旦实测断开立即结束，不必固定等满 250ms。
+    func testStatelessWaitReturnsAsSoonAsManagerDisconnects() async {
+        let flag = MutableConnectionFlag(true)
+        let recorder = WaitRecorder()
+
+        let disconnected = await SMBClient.waitUntilDisconnected(
+            isConnected: { flag.isConnected },
+            sleep: { nanoseconds in
+                recorder.recordSlice(nanoseconds)
+                if recorder.sliceCount >= 2 { flag.set(false) }
+            },
+            sleepUncancellable: { _ in XCTFail("未取消时不应走不可取消等待") }
+        )
+
+        XCTAssertTrue(disconnected)
+        XCTAssertGreaterThanOrEqual(recorder.sliceCount, 2)
+        XCTAssertLessThan(
+            recorder.sliceTotal,
+            UInt64(SMBClient.StatelessManagerWait.window * 1_000_000_000),
+            "已断开后必须立即结束，不能等满窗口"
+        )
+    }
+
+    /// P2-1：一直没断开时按「宁可退役」收尾，等待也不超过窗口上限。
+    func testStatelessWaitGivesUpAtTheWindowLimit() async {
+        let flag = MutableConnectionFlag(true)
+        let recorder = WaitRecorder()
+
+        let disconnected = await SMBClient.waitUntilDisconnected(
+            isConnected: { flag.isConnected },
+            sleep: { recorder.recordSlice($0) },
+            sleepUncancellable: { _ in XCTFail("未取消时不应走不可取消等待") }
+        )
+
+        XCTAssertFalse(disconnected, "实测仍连接时按「可能残留 PDU」保守退役")
+        let window = UInt64(SMBClient.StatelessManagerWait.window * 1_000_000_000)
+        XCTAssertGreaterThanOrEqual(recorder.sliceTotal, window)
+        XCTAssertLessThanOrEqual(recorder.sliceTotal, window + 1)
+    }
+
     private func makeSettings() -> ServerSettings {
         var settings = ServerSettings()
         settings.host = "127.0.0.1"
@@ -547,6 +815,7 @@ private final class FakeConnectionState: CustomReflectable {
 }
 
 /// 线程安全的 hook 记录器：connect/disconnect/probe 的调用次数、参数与注入错误。
+/// 支持按**端口**分别注入错误（自定义端口候选回退的用例需要 1445 失败、445 成功）。
 private final class HookRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var storedConnectCount = 0
@@ -554,6 +823,10 @@ private final class HookRecorder: @unchecked Sendable {
     private var storedProbeCount = 0
     private var storedGracefulValues: [Bool] = []
     private var storedConnectError: (any Error)?
+    private var storedConnectErrorByPort: [Int: any Error] = [:]
+    private var storedConnectCountByPort: [Int: Int] = [:]
+    private var pendingPort: Int?
+    private var storedObservedPorts: [Int] = []
     private var storedDisconnectError: (any Error)?
     private var storedProbeResult = false
 
@@ -561,6 +834,20 @@ private final class HookRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return storedConnectCount
+    }
+
+    /// 按候选 URL 的实际端口统计建连次数（`smb://host` 没有显式端口，记为 445）。
+    var connectCountByPort: [Int: Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedConnectCountByPort
+    }
+
+    /// 真正尝试过的候选端口序列（含被预检否决前的端口；用于断言候选顺序）。
+    var observedPorts: [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedObservedPorts
     }
 
     var disconnectCount: Int {
@@ -587,6 +874,17 @@ private final class HookRecorder: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 只让某个端口候选失败（模拟「自定义端口超时但 445 可用」）。
+    func setConnectError(_ error: (any Error)?, forPort port: Int) {
+        lock.lock()
+        if let error {
+            storedConnectErrorByPort[port] = error
+        } else {
+            storedConnectErrorByPort.removeValue(forKey: port)
+        }
+        lock.unlock()
+    }
+
     func setDisconnectError(_ error: (any Error)?) {
         lock.lock()
         storedDisconnectError = error
@@ -607,14 +905,28 @@ private final class HookRecorder: @unchecked Sendable {
             disconnectShare: { [self] _, gracefully in
                 try recordDisconnect(gracefully: gracefully)
             },
-            probeReachable: { [self] _, _, _ in recordProbe() }
+            probeReachable: { [self] _, _, _ in recordProbe() },
+            observeCandidate: { [self] url in
+                // `smb://host`（无显式端口）就是 445。
+                observe(port: url.port ?? 445)
+            }
         )
+    }
+
+    /// `observeCandidate` 记下的当前候选端口（建连紧随其后，不会被别的任务插队）。
+    private func observe(port: Int) {
+        lock.lock()
+        pendingPort = port
+        storedObservedPorts.append(port)
+        lock.unlock()
     }
 
     private func recordConnect() throws {
         lock.lock()
+        let port = pendingPort ?? 445
         storedConnectCount += 1
-        let error = storedConnectError
+        storedConnectCountByPort[port, default: 0] += 1
+        let error = storedConnectErrorByPort[port] ?? storedConnectError
         lock.unlock()
         if let error { throw error }
     }
@@ -634,6 +946,71 @@ private final class HookRecorder: @unchecked Sendable {
         let result = storedProbeResult
         lock.unlock()
         return result
+    }
+}
+
+/// 可变的「manager 实测连接状态」：模拟 defer disconnect 前后的观测变化。
+private final class MutableConnectionFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ value: Bool) {
+        self.value = value
+    }
+
+    var isConnected: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Bool) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}
+
+/// 记录 `waitUntilDisconnected` 的等待切片：区分可取消切片与补满窗口的不可取消等待。
+private final class WaitRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var slices: [UInt64] = []
+    private var uncancellable: [UInt64] = []
+
+    var sliceCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return slices.count
+    }
+
+    var sliceTotal: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return slices.reduce(0, +)
+    }
+
+    var uncancellableCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return uncancellable.count
+    }
+
+    var uncancellableTotal: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return uncancellable.reduce(0, +)
+    }
+
+    func recordSlice(_ nanoseconds: UInt64) {
+        lock.lock()
+        slices.append(nanoseconds)
+        lock.unlock()
+    }
+
+    func recordUncancellable(_ nanoseconds: UInt64) {
+        lock.lock()
+        uncancellable.append(nanoseconds)
+        lock.unlock()
     }
 }
 

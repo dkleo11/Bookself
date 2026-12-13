@@ -505,7 +505,10 @@ struct SettingsView: View {
     private func selectFolder(_ picked: String) {
         store.settings.folderPath = picked
         let selected = store.settings
-        let client = SMBClient(settings: selected, password: store.password)
+        // 用户刚选的文件夹：饱和闸门不应把「保存」这一步按自动路径拒绝（P1-2）。
+        let client = SMBClient(
+            settings: selected, password: store.password, userInitiatedByDefault: true
+        )
         folderMessage = "已选择图书文件夹：\(picked)"
         folderMessageIsError = false
         Task {
@@ -838,7 +841,10 @@ private struct ServerProfileEditorView: View {
             NavigationStack {
                 FolderLevelView(
                     path: folderPath,
-                    client: SMBClient(settings: draft, password: password)
+                    // 浏览文件夹是用户显式操作：饱和后按 allowedUser 放行（P1-2）。
+                    client: SMBClient(
+                        settings: draft, password: password, userInitiatedByDefault: true
+                    )
                 ) { picked in
                     folderPath = picked
                     showFolderBrowser = false
@@ -846,7 +852,9 @@ private struct ServerProfileEditorView: View {
                 .navigationDestination(for: FolderRoute.self) { route in
                     FolderLevelView(
                         path: route.path,
-                        client: SMBClient(settings: draft, password: password)
+                        client: SMBClient(
+                            settings: draft, password: password, userInitiatedByDefault: true
+                        )
                     ) { picked in
                         folderPath = picked
                         showFolderBrowser = false
@@ -890,8 +898,11 @@ private struct ServerProfileEditorView: View {
             library.activeServerChanged()
             Task {
                 if updated.isConfigured {
+                    // 保存设置是用户显式操作（P1-2）：这个 client 按用户路径放行。
                     try? await SidecarStore(
-                        client: SMBClient(settings: updated, password: password),
+                        client: SMBClient(
+                            settings: updated, password: password, userInitiatedByDefault: true
+                        ),
                         folderPath: SMBClient.normalizedPath(updated.folderPath)
                     ).ensureContainer()
                     await library.refreshRemoteLibrary()
@@ -910,7 +921,7 @@ private struct ServerProfileEditorView: View {
         Task {
             do {
                 let client = SMBClient(settings: settings, password: secret)
-                _ = try await client.list(settings.folderPath)
+                _ = try await client.list(settings.folderPath, userInitiated: true)
                 isTesting = false
                 status = "连接成功。"
                 statusIsError = false
