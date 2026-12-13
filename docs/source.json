@@ -11,6 +11,15 @@
   ],
   "news": [
     {
+      "title": "Bookself 1.1.2",
+      "identifier": "bookself-1-1-2-release",
+      "caption": "切后台回书库不再闪退；「已读完」显示统一且不再闪回百分比；PDF 末页自动读完；本机新进度不再被服务器旧进度覆盖；同秒取消也生效；手动同步不再被自动同步闸门挡住。",
+      "date": "2026-12-13",
+      "notify": true,
+      "appID": "com.leo.bookself",
+      "url": "https://github.com/dkleo11/Bookself/releases/tag/v1.1.2"
+    },
+    {
       "title": "Bookself 1.1.1",
       "identifier": "bookself-1-1-1-release",
       "caption": "PDF 改为原版式真渲染阅读器（单页/连续、缩放、预览质感界面、文字+自由划线）；跨设备阅读位置改用章节锚点精确落页；修复 PDF 记录打开即被覆盖、划线跨端不同步；已读完重读自动恢复。",
@@ -46,6 +55,15 @@
         }
       },
       "versions": [
+        {
+          "version": "1.1.2",
+          "buildVersion": "6",
+          "date": "2026-12-13",
+          "downloadURL": "https://github.com/dkleo11/Bookself/releases/download/v1.1.2/Bookself-1.1.2.ipa",
+          "size": 44733586,
+          "localizedDescription": "修复从后台切回书库闪退、书库偶尔变白屏；「已读完」显示与分区统一，读完的书不再闪回百分比；PDF 翻到末页自动标为已读完；本机读到较新进度时不再被服务器旧进度覆盖（同时修掉退出时把旧进度推回服务器、连累另一台设备的问题）；取消「已读完」后打开书不再被翻回去，同一秒内取消也生效；手动同步不再被「自动同步已暂停」挡住；NAS 卡住时打开书改为超时提示而不是一直转圈。",
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.1.1",
           "buildVersion": "5",
