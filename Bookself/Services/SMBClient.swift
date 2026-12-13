@@ -180,6 +180,18 @@ enum AtomicRestorePolicy {
 
 // MARK: - Serialized connection access
 
+/// 闸门排队失败：超时（前面有个操作卡住了）或任务被取消。
+enum SMBOperationGateError: LocalizedError, Equatable {
+    case timedOut(waited: TimeInterval)
+
+    var errorDescription: String? {
+        switch self {
+        case .timedOut(let waited):
+            return "等待服务器串行操作超时（已排队 \(Int(waited)) 秒），上一次操作可能卡住了，请稍后重试"
+        }
+    }
+}
+
 /// 串行闸门：同一个 `SMBClient` 上的读、写、连接与断开同一时刻只允许一个。
 ///
 /// AMSMB2 4.0.3 的 `SMB2Manager` 用的是 **concurrent** dispatch queue
@@ -187,11 +199,33 @@ enum AtomicRestorePolicy {
 /// `smb2_service`，`withThreadSafeContext` 只锁住「发请求」那一小段，不覆盖
 /// 等待/收包；两个操作同时跑会并发进入 libsmb2。这个闸门把整个操作（含等待
 /// 回复）串行化，也是 `disconnectShare` 与在飞读请求之间唯一的同步点。
+///
+/// **排队必须能放弃（P1-3）**：旧实现是裸 `withCheckedContinuation` + 无上限等待队列，
+/// NAS 半死时一个 60s 操作排在最前面，后面「打开书 / 读记录」的调用会一直挂到那个
+/// 操作结束；SwiftUI 的 `.task` 被取消（用户退出阅读页）也不会把 waiter 移出队列，
+/// 闸门放行后仍在视图销毁后执行 SMB 读并写 pending。现在：
+/// - 等待有 deadline，超时抛 `SMBOperationGateError.timedOut`（确定性失败，不永久挂起）；
+/// - 任务取消立刻从队列移除，抛 `CancellationError`，不再占位、不执行操作。
 final class SMBOperationGate: @unchecked Sendable {
+    /// 排队上限：SMB 单次操作本身按 60s 超时，排队已经超过这个时长说明前面那个
+    /// 操作卡死了（NAS 休眠 / 半死），再等下去只是「永不返回」。
+    static let defaultAdmissionTimeout: TimeInterval = 75
+
+    private struct Waiter {
+        let id: Int
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
     private let lock = NSLock()
+    private let admissionTimeout: TimeInterval
     private var busy = false
     private var admittedCount = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var nextWaiterID = 0
+    private var waiters: [Waiter] = []
+
+    init(admissionTimeout: TimeInterval = SMBOperationGate.defaultAdmissionTimeout) {
+        self.admissionTimeout = admissionTimeout
+    }
 
     /// 0 或 1：闸门不允许多个持有者。
     var inFlightCount: Int {
@@ -206,10 +240,51 @@ final class SMBOperationGate: @unchecked Sendable {
         return busy
     }
 
-    func acquire() async {
-        if acquireIfFree() { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            appendWaiter(continuation)
+    /// 仍在队列里等闸门的调用数：超时 / 取消必须真的把它们移除（不留幽灵 waiter）。
+    var pendingWaiterCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return waiters.count
+    }
+
+    /// 取得闸门。`timeout` 为 nil 时用实例的 `admissionTimeout`。
+    func acquire(timeout: TimeInterval? = nil) async throws {
+        if acquireIfFree() {
+            // 取到闸门那一刻任务已取消：把所有权交还给下一个等待者，不执行操作。
+            if Task.isCancelled {
+                release()
+                throw CancellationError()
+            }
+            return
+        }
+
+        let waited = timeout ?? admissionTimeout
+        let waiterID = allocateWaiterID()
+        // 定时器与取消同权：谁先到谁把 waiter 从队列里摘掉并 resume(throwing:)。
+        // 摘队列与 resume 都在锁内互斥，所以只有一条路径能 resume，不会重复恢复。
+        let timer = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: UInt64(waited * 1_000_000_000))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.abandonTimedOut(waiterID, waited: waited)
+        }
+        defer { timer.cancel() }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                enqueue(waiterID, continuation)
+            }
+        } onCancel: {
+            self.abandon(waiterID, error: CancellationError())
+        }
+
+        // 排队期间被取消（取消晚于入队、早于放行）：已经拿到所有权，交还给下一个。
+        if Task.isCancelled {
+            release()
+            throw CancellationError()
         }
     }
 
@@ -223,10 +298,23 @@ final class SMBOperationGate: @unchecked Sendable {
         return true
     }
 
+    private func allocateWaiterID() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        nextWaiterID += 1
+        return nextWaiterID
+    }
+
     /// `acquireIfFree` 返回 false 与这里入队之间，release 可能刚好把闸门放空。
     /// 入队时重新检查一次：已放空就直接把所有权交给这个等待者，避免丢唤醒。
-    private func appendWaiter(_ continuation: CheckedContinuation<Void, Never>) {
+    /// 任务已取消时**不入队**：直接抛 `CancellationError`（否则会留下永不恢复的 waiter）。
+    private func enqueue(_ id: Int, _ continuation: CheckedContinuation<Void, any Error>) {
         lock.lock()
+        if Task.isCancelled {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
         guard busy else {
             busy = true
             admittedCount = 1
@@ -234,8 +322,32 @@ final class SMBOperationGate: @unchecked Sendable {
             continuation.resume()
             return
         }
-        waiters.append(continuation)
+        waiters.append(Waiter(id: id, continuation: continuation))
         lock.unlock()
+    }
+
+    /// 把某个 waiter 从队列里摘掉并用 `error` 结束它。返回 false 表示它已经不在队列里
+    /// （已被 `release()` 放行，或已被别的路径摘掉）——此时**不能**再 resume。
+    @discardableResult
+    private func abandon(_ id: Int, error: any Error) -> Bool {
+        lock.lock()
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return false
+        }
+        let waiter = waiters.remove(at: index)
+        lock.unlock()
+        // 恢复 continuation 不能持锁：resume 会立刻把等待方放到别的线程继续跑。
+        waiter.continuation.resume(throwing: error)
+        return true
+    }
+
+    private func abandonTimedOut(_ id: Int, waited: TimeInterval) {
+        guard abandon(id, error: SMBOperationGateError.timedOut(waited: waited)) else { return }
+        NSLog(
+            "Bookself: SMB 串行闸门排队超时（%.0f 秒），前面的操作没有返回，本次放弃执行",
+            waited
+        )
     }
 
     func release() {
@@ -251,7 +363,7 @@ final class SMBOperationGate: @unchecked Sendable {
         // busy 保持 true：所有权直接交给下一个等待者。
         admittedCount = 1
         lock.unlock()
-        next.resume()
+        next.continuation.resume()
     }
 }
 
@@ -718,7 +830,7 @@ actor SMBClient {
     /// Connects (or reuses a live connection) to the configured share.
     /// 与其他 AMSMB2 访问共用同一把串行闸门：连接期间不会有读/写在飞。
     func connect(_ settings: ServerSettings, password: String) async throws {
-        await gate.acquire()
+        try await gate.acquire()
         defer { gate.release() }
         do {
             // 显式「测试/开始使用连接」是用户动作：不受上一次失败的退避限制，
@@ -978,7 +1090,15 @@ actor SMBClient {
     /// 「失败 → disconnect → 立即重试」绕过退避，把一次断网放大成会话风暴。
     @discardableResult
     func disconnect() async -> DropOutcome {
-        await gate.acquire()
+        do {
+            try await gate.acquire()
+        } catch {
+            // 排队超时 / 任务取消：这次没有进入 manager，也**没有断开任何东西**。
+            // 返回 `.none`（「无可断开的连接」）最保守：它不会把退避清零，也不会把
+            // 「失败 → disconnect → 立即重试」变成一次新的建连周期。
+            NSLog("Bookself: 断开连接前等不到串行闸门：\\(error.localizedDescription)")
+            return .none
+        }
         defer { gate.release() }
         let outcome = await dropConnection()
         switch outcome {
@@ -1203,7 +1323,9 @@ actor SMBClient {
         userInitiated: Bool? = nil,
         _ operation: (SMB2Manager) async throws -> T
     ) async throws -> T {
-        await gate.acquire()
+        // 排队可被超时（`SMBOperationGateError.timedOut`）和任务取消（`CancellationError`）
+        // 打断（P1-3）：这两种失败都发生在进入 manager 之前，不推进退避、不退役连接。
+        try await gate.acquire()
         defer { gate.release() }
 
         let manager: SMB2Manager

@@ -1166,13 +1166,21 @@ actor SidecarStore: SidecarRemote {
         return merged(local: remote, remote: local)
     }
 
-    /// 打开书时的服务器权威快照：服务器有记录就以它的标量（page / progress /
-    /// locator / updatedAt）为准，本机 pending 只贡献集合（书签 / 笔记 / 标注 / 墓碑）。
+    /// 打开书时用哪份标量（page / progress / locator / updatedAt）：本机副本与服务器
+    /// 谁的**内容时间**更新就用谁的，集合（书签 / 笔记 / 标注 / 墓碑）一律并集。
     ///
-    /// 为什么不能直接用 `merged`：`merged` 的标量取 `remote` 参数，而打开书时若把
-    /// 「本机 pending 更新得较晚」当成 remote，本机旧进度就会压过服务器。典型现场是
-    /// 另一台设备已读到第五章、这台还停在三章：pending 只是上次没同步上去的旧位置，
-    /// 不能当作权威。集合仍按并集合并，标注一条都不会丢。
+    /// **旧规则「服务器无条件优先，本机 pending 只并集合」已废弃（P0-3）**。它假设
+    /// 本机 pending 一定是上次没同步出去的旧位置，于是把服务器标量写回 pending，
+    /// 甚至当本机 pending 的 `updatedAt` 更晚时也照写。真实现场：断网读到 80% →
+    /// 回网后 30s 被动推送之前点开这本书 → 打开即以服务器 20% 覆盖本机这一页，退出
+    /// 时 `performReaderSave` 又拿 pending 当底稿把 20% 推回服务器，80% 没有任何副本。
+    /// 旧语义还被 `RecordSyncCoreTests.testOpeningRecordPrefersServerProgressEvenWhenPendingIsNewer`
+    /// 固化成「正确行为」，那条测试已按新语义改写。
+    ///
+    /// 裁决口径与 `recordForSave` 的 LWW 一致：`local.updatedAt >= remote.updatedAt`
+    /// （服务器不比本机新）时保留本机标量；服务器更新才采纳服务器。取消事实（P0-2）
+    /// 在 `openingRecordForPending` 里由 `preferCanceledPending` 先行裁决，这里只对它
+    /// 保留一条闸：服务器带着**更晚的真实完成事件**时服务器赢（见 `prefersLocalScalars`）。
     static func openingRecord(local: BookRecord?, remote: BookRecord) -> BookRecord {
         guard let local else { return remote }
         let union = merged(local: local, remote: remote)
@@ -1182,16 +1190,83 @@ actor SidecarStore: SidecarRemote {
         if BookRecordSyncer.isScalarless(remote), !BookRecordSyncer.isScalarless(local) {
             return BookRecordSyncPlanner.withScalars(union, scalarFrom: local)
         }
-        // `withScalars` 同时把 updatedAt / deviceName 钉回服务器：本机 pending 的
-        // 「内容时间」不能成为打开后的记录时间，否则下一次 LWW 又会判它更新。
+        if prefersLocalScalars(local: local, remote: remote, localCancelledAt: nil) {
+            // `withScalars` 同时把 updatedAt / deviceName 钉回本机：打开书不改内容时间，
+            // 之后退出保存 / 推送仍按本机这份「更新更晚」的标量走。
+            return BookRecordSyncPlanner.withScalars(union, scalarFrom: local)
+        }
+        // 服务器更新：`withScalars` 把 updatedAt / deviceName 钉回服务器，本机 pending 的
+        // 旧内容时间不能成为打开后的记录时间（否则下一次 LWW 又会判它更新）。
         return BookRecordSyncPlanner.withScalars(union, scalarFrom: remote)
+    }
+
+    /// 打开书时本机副本的标量是否应该压过服务器（P0-2 / P0-3 共用裁决）。
+    ///
+    /// - 取消事实：服务器带着比本机取消**更晚**的真实完成事件时间时让服务器赢
+    ///   （另一台设备取消后确实又读完了），与 `preferCanceledPending` 同口径；
+    ///   事件缺失（旧客户端写出的记录）不能用写入时刻推翻本机取消。
+    /// - 其余（普通 pending / baseline）：本机内容时间不早于服务器才保留本机，
+    ///   服务器更新就采纳服务器——**不得**用服务器旧记录覆盖更新更晚的本机 pending。
+    /// - 例外：本机这一份没有任何可信阅读位置（`isScalarless`：只有书签 / 笔记 / 墓碑，
+    ///   或删除后重建的空副本）时，即使 `updatedAt` 更晚也不能赢——否则服务器的有效
+    ///   页号 / 进度会被一份「只有集合」的记录清掉（P0-3 不得扩大成新的丢进度通路）。
+    static func prefersLocalScalars(
+        local: BookRecord,
+        remote: BookRecord,
+        localCancelledAt: Date?
+    ) -> Bool {
+        if local.isCancelFact,
+           let remoteFinish = remote.finishedChangedAt,
+           let cancelAt = local.finishedChangedAt ?? localCancelledAt,
+           remoteFinish > cancelAt {
+            return false
+        }
+        if BookRecordSyncer.isScalarless(local), !BookRecordSyncer.isScalarless(remote) {
+            return false
+        }
+        return local.updatedAt >= remote.updatedAt
+    }
+
+    /// 打开书时本机 pending 与服务器记录的裁决结果（`openingRecordForPending` 的决策层，
+    /// 调用方据它决定 pending 的 reason 与是否改写）。
+    enum OpeningPendingVerdict: Equatable {
+        /// 取消事实优先（P0-2）：服务器旧 1.0 / 旧 <1 记录都不能覆盖本机取消。
+        case keepCanceledPending
+        /// 普通 pending 的内容时间不早于服务器：保留本机待同步进度（P0-3）。
+        case keepLocalPending
+        /// 服务器更新：采纳服务器标量，pending 只并集合。
+        case serverWins
+    }
+
+    static func openingPendingVerdict(
+        _ pending: PendingEdit?,
+        remote: BookRecord,
+        localCancelledAt: Date?
+    ) -> OpeningPendingVerdict {
+        guard let pending else { return .serverWins }
+        // 取消事实先裁决：服务器的旧 1.0（真实 186 本取消后 progress=0 也覆盖）必须先被
+        // `preferCanceledPending` 拦下；它的门槛只对「服务器还停在已完成」成立。
+        if preferCanceledPending(pending, remote: remote, localCancelledAt: localCancelledAt) {
+            return .keepCanceledPending
+        }
+        // 服务器记录没有可信阅读位置（空 / 毒记录）：本机 pending 是唯一有内容的副本。
+        if BookRecordSyncer.isScalarless(remote), !BookRecordSyncer.isScalarless(pending.record) {
+            return .keepLocalPending
+        }
+        if prefersLocalScalars(local: pending.record, remote: remote, localCancelledAt: localCancelledAt) {
+            // 取消 pending 与更新的服务器记录同秒/更早时也走取消口径，reason 保持取消。
+            return pending.record.isCancelFact ? .keepCanceledPending : .keepLocalPending
+        }
+        return .serverWins
     }
 
     /// 打开书时这条本机 pending 是否应该压过服务器的旧 100% 标量（P0-2）。
     ///
     /// 只覆盖一种真实冲突：本机 pending 是一次「取消已读完」（带 `cancelled`
     /// 取消事实，或本机明确记录过取消状态且进度是 0<progress<1），服务器还停在
-    /// 旧的 progress=1.0。普通翻页 pending 仍由服务器优先（见 `openingRecord`）；
+    /// 旧的 progress=1.0 —— 此时取消是更新的事实，pending 的标量优先。
+    /// 该门槛（服务器 `progress >= 1`）只约束**取消**这条特殊通道：普通翻页 pending
+    /// 的覆盖问题由 `openingPendingVerdict` 按内容时间裁决（P0-3），不再走这里。
     /// 服务器记录若带着比本机取消**更晚**的真实完成事件时间（另一台设备取消后
     /// 又确实读完了），也让服务器赢。
     /// 旧客户端写出的记录没有事件时间：不能用写入时刻 `updatedAt` 推翻本机取消（P1-2）。
@@ -1223,15 +1298,15 @@ actor SidecarStore: SidecarRemote {
         return true
     }
 
-    /// 打开书时用哪份标量：取消已读写的 <1 pending 优先于服务器旧 1.0；
-    /// 其余情况维持「服务器优先，pending 只并集合」。
+    /// 打开书时用哪份标量：取消事实优先于服务器旧 1.0（P0-2）；普通 pending 的内容
+    /// 时间不早于服务器时保留本机（P0-3）；其余情况采纳服务器标量、pending 只并集合。
     static func openingRecordForPending(
         _ pending: PendingEdit?,
         remote: BookRecord,
         localCancelledAt: Date?
     ) -> BookRecord {
         guard let pending else { return remote }
-        if preferCanceledPending(pending, remote: remote, localCancelledAt: localCancelledAt) {
+        if openingPendingVerdict(pending, remote: remote, localCancelledAt: localCancelledAt) != .serverWins {
             let union = merged(local: pending.record, remote: remote)
             return BookRecordSyncPlanner.withScalars(union, scalarFrom: pending.record)
         }

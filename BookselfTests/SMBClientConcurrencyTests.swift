@@ -19,7 +19,9 @@ final class SMBClientConcurrencyTests: XCTestCase {
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<8 {
                 group.addTask {
-                    await gate.acquire()
+                    // P1-3：`acquire()` 现在可抛（排队超时 / 任务取消）。这里没取消也没
+                    // 超时，抛错就说明闸门状态机坏了——直接不进入临界区，让 maxActive 断言暴露。
+                    do { try await gate.acquire() } catch { return }
                     await probe.enter()
                     try? await Task.sleep(nanoseconds: 10_000_000)
                     await probe.leave()
@@ -37,7 +39,7 @@ final class SMBClientConcurrencyTests: XCTestCase {
         let order = EventOrder()
 
         let readTask = Task {
-            await gate.acquire()
+            do { try await gate.acquire() } catch { return }
             await order.record("read-enter")
             try? await Task.sleep(nanoseconds: 150_000_000)
             await order.record("read-exit")
@@ -46,7 +48,7 @@ final class SMBClientConcurrencyTests: XCTestCase {
         await waitUntilBusy(gate)
 
         let disconnectTask = Task {
-            await gate.acquire()
+            do { try await gate.acquire() } catch { return }
             await order.record("disconnect-enter")
             gate.release()
         }
@@ -73,7 +75,7 @@ final class SMBClientConcurrencyTests: XCTestCase {
         var tasks: [Task<Void, Never>] = []
         for index in 0..<3 {
             tasks.append(Task {
-                await gate.acquire()
+                do { try await gate.acquire() } catch { return }
                 await order.record("op-\(index)")
                 try? await Task.sleep(nanoseconds: 5_000_000)
                 gate.release()
@@ -87,15 +89,15 @@ final class SMBClientConcurrencyTests: XCTestCase {
         XCTAssertEqual(final, ["op-0", "op-1", "op-2"])
     }
 
-    func testSecondAcquireDoesNotOverlapFirst() async {
+    func testSecondAcquireDoesNotOverlapFirst() async throws {
         let gate = SMBOperationGate()
         let order = EventOrder()
 
-        await gate.acquire()
+        try await gate.acquire()
         await order.record("first")
 
         let second = Task {
-            await gate.acquire()
+            do { try await gate.acquire() } catch { return }
             await order.record("second")
             gate.release()
         }
@@ -107,6 +109,142 @@ final class SMBClientConcurrencyTests: XCTestCase {
         _ = await second.value
         let after = await order.snapshot()
         XCTAssertEqual(after, ["first", "second"])
+    }
+
+    // MARK: - P1-3 排队可放弃（超时 / 取消）
+
+    /// P1-3：NAS 半死时一个 60s 操作占着闸门，后面的「打开书 / 读记录」不能永久挂起。
+    /// 旧实现是裸 `withCheckedContinuation`（无 deadline、无上限），只能等到前一个操作
+    /// 自己返回——用户看到的是一张永远空白的阅读页。
+    func testGateAdmissionTimeoutFailsInsteadOfHanging() async throws {
+        let gate = SMBOperationGate()
+        // 先占住闸门，模拟「一次卡住的 60s 操作」。
+        try await gate.acquire()
+
+        let started = Date()
+        do {
+            try await gate.acquire(timeout: 0.15)
+            gate.release()
+            XCTFail("闸门被占住时排队必须超时，实际拿到了闸门")
+        } catch let error as SMBOperationGateError {
+            XCTAssertEqual(error, .timedOut(waited: 0.15), "必须是确定性超时错误，而不是永久挂起")
+            XCTAssertTrue(error.localizedDescription.contains("超时"), error.localizedDescription)
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertLessThan(elapsed, 3, "必须在 deadline 附近返回（实际 \(elapsed)s）")
+        XCTAssertEqual(gate.pendingWaiterCount, 0, "超时的 waiter 必须从队列里摘掉，不能留幽灵占位")
+
+        // 超时的那次没有取得所有权：闸门仍由本任务持有，release 后回到空闲。
+        XCTAssertEqual(gate.inFlightCount, 1)
+        gate.release()
+        try await waitUntilIdle(gate)
+        XCTAssertFalse(gate.isBusy)
+    }
+
+    /// P1-3：SwiftUI `.task` 被取消（用户退出阅读页）时，waiter 必须立刻离队。
+    /// 旧实现取消后仍留在队列里，闸门放行后仍在视图销毁后执行 SMB 读并写 pending。
+    func testGateCancelledWaiterLeavesTheQueueAndNeverRuns() async throws {
+        let gate = SMBOperationGate()
+        let probe = ConcurrencyProbe()
+        try await gate.acquire()
+
+        let waiter = Task {
+            do { try await gate.acquire() } catch { return }
+            await probe.enter()
+            gate.release()
+        }
+        try await waitForWaiters(gate, count: 1)
+        waiter.cancel()
+        _ = await waiter.value
+
+        XCTAssertEqual(
+            gate.pendingWaiterCount, 0,
+            "被取消的调用必须真的从队列移除（旧实现留下永不恢复的占位）"
+        )
+
+        gate.release()
+        try await waitUntilIdle(gate)
+        let maxActive = await probe.maxActive
+        XCTAssertEqual(maxActive, 0, "取消后不得在视图销毁后仍进入临界区执行 SMB 操作")
+    }
+
+    /// P1-3：取闸门那一刻任务已取消 → 立刻把所有权交还，不占用、不执行。
+    func testGateAcquireOnAlreadyCancelledTaskDoesNotTakeTheSlot() async throws {
+        let gate = SMBOperationGate()
+
+        let outcome = await Task { () -> String in
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                try await gate.acquire()
+                gate.release()
+                return "acquired"
+            } catch is CancellationError {
+                return "cancelled"
+            } catch {
+                return "other"
+            }
+        }.value
+
+        XCTAssertEqual(outcome, "cancelled")
+        XCTAssertFalse(gate.isBusy, "取消不得把闸门带走（否则后续所有 SMB 操作永久排队）")
+        XCTAssertEqual(gate.pendingWaiterCount, 0)
+    }
+
+    /// P1-3：超时的 waiter 不能在被放行时「诈尸」抢走所有权；队列里剩下的那个才拿到。
+    func testGateTimedOutWaiterDoesNotStealTheSlotFromTheNextWaiter() async throws {
+        let gate = SMBOperationGate()
+        let order = EventOrder()
+        try await gate.acquire()
+
+        let timedOut = Task { () -> Bool in
+            do {
+                try await gate.acquire(timeout: 0.1)
+                gate.release()
+                return false
+            } catch {
+                return true
+            }
+        }
+        try await waitForWaiters(gate, count: 1)
+
+        let survivor = Task {
+            do {
+                try await gate.acquire(timeout: 5)
+            } catch {
+                await order.record("survivor-failed")
+                return
+            }
+            await order.record("survivor")
+            gate.release()
+        }
+        try await waitForWaiters(gate, count: 2)
+
+        let didTimeOut = await timedOut.value
+        XCTAssertTrue(didTimeOut, "排队的 waiter 必须超时")
+        XCTAssertEqual(gate.pendingWaiterCount, 1, "队列里只剩还没到 deadline 的那个")
+
+        gate.release()
+        _ = await survivor.value
+        try await waitUntilIdle(gate)
+        let events = await order.snapshot()
+        XCTAssertEqual(events, ["survivor"], "所有权必须交给仍在队列里的 waiter")
+        XCTAssertFalse(gate.isBusy)
+    }
+
+    private func waitForWaiters(_ gate: SMBOperationGate, count: Int) async throws {
+        for _ in 0..<400 {
+            if gate.pendingWaiterCount == count { return }
+            try await Task.sleep(nanoseconds: TaskSleepQuantum.nanoseconds)
+        }
+        XCTFail("闸门等待队列未达到预期长度 \(count)（实际 \(gate.pendingWaiterCount)）")
+    }
+
+    private func waitUntilIdle(_ gate: SMBOperationGate) async throws {
+        for _ in 0..<400 {
+            if !gate.isBusy { return }
+            try await Task.sleep(nanoseconds: TaskSleepQuantum.nanoseconds)
+        }
+        XCTFail("闸门未在预期时间内回到空闲")
     }
 
     private func waitUntilBusy(_ gate: SMBOperationGate) async {
