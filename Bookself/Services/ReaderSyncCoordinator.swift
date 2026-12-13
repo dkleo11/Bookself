@@ -498,6 +498,11 @@ final class ReaderSyncCoordinator: ObservableObject {
     /// 完成状态时间）识别「刚取消」的待重试记录，普通翻页 pending 不受影响。
     nonisolated static let cancelPendingReason = "取消已读完，等待同步"
 
+    /// 打开书时裁定「本机 pending 的内容时间不早于服务器」而保留本机进度时写的 reason
+    /// （P0-3）。与取消标记区分：取消 pending 仍用 `cancelPendingReason`，两者的消费方
+    /// （`LibraryStore.presentingCanceledPendings`）只认取消标记。
+    nonisolated static let localPendingReason = "本机进度更新更晚，等待同步"
+
     /// 指定服务器身份（nil / 空 = 本机回退记录）的同步元数据目录。
     /// 与 `metaStore(for target)` 同一布局，供「非当前服务器 / 配置缺失」的直接写入路径
     /// 把取消记录暂存到正确身份的 pending 队列（P1-1）。
@@ -896,8 +901,9 @@ final class ReaderSyncCoordinator: ObservableObject {
     ///
     /// - Parameter localCancelledAt: 本机 `LibraryStore` 记录的「已读完状态」最后修改时间。
     ///   非 nil 且 pending 是取消写出的 <1 进度时，打开书的标量用 pending，而不是服务器
-    ///   还残留的旧 1.0（P0-2：取消后重开会被服务器旧记录反杀）。普通翻页 pending 的
-    ///   「服务器优先」语义不变。
+    ///   还残留的旧 1.0（P0-2：取消后重开会被服务器旧记录反杀）。
+    ///   普通 pending 的裁决已按内容时间统一（P0-3）：服务器不比本机新时保留本机进度，
+    ///   服务器更新才采纳服务器——**不再**无条件「服务器优先」。
     func loadReadingRecord(
         for book: Book,
         localCancelledAt: Date? = nil
@@ -972,35 +978,43 @@ final class ReaderSyncCoordinator: ObservableObject {
             }
 
             if let pending = meta.readPending(key) {
-                // 服务器有这本书的记录：页号 / 进度默认采用服务器值，即使本机 pending
-                // 的 updatedAt 更新。pending 可能只是上次没同步出去的旧位置（另一台设备
-                // 已经读到第五章，这台还停在三章），它的时间不能成为权威。
-                // 唯一例外：本机刚取消已读完、pending 是取消写出的 <1 进度，而服务器还
-                // 停在旧的 1.0 —— 此时取消是更新的事实，pending 的标量优先（P0-2）；
-                // 服务器的真实完成事件时间更晚时才让服务器赢（P1-2）。
+                // 服务器有这本书的记录：本机 pending 与服务器标量按**内容时间**裁决
+                // （P0-3）。旧规则是「服务器无条件优先，pending 可能只是上次没同步出去
+                // 的旧位置」——它把「本机已读到 80%、服务器还是 20%」当成旧位置丢掉，
+                // 一份副本都不留。现在：本机 pending 不早于服务器（`updatedAt >=`）就
+                // 保留本机；服务器更新才采纳服务器。
+                // 取消事实仍优先（P0-2）：服务器旧 1.0 不能反杀刚取消的 pending；
+                // 只有服务器带着更晚的真实完成事件时间时才让服务器赢（P1-2）。
                 // 集合仍按并集合并：本机新增的书签 / 笔记 / 标注一条都不丢。
-                let preferredCancel = SidecarStore.preferCanceledPending(
+                let verdict = SidecarStore.openingPendingVerdict(
                     pending, remote: existing, localCancelledAt: localCancelledAt
                 )
                 let opened = SidecarStore.openingRecordForPending(
                     pending, remote: existing, localCancelledAt: localCancelledAt
                 )
-                // 把 pending 的标量也改写成服务器值。否则用户只是「打开→退出」或加一条
-                // 标注时，performReaderSave 以 pending 当底稿，会把本机旧页号又推回服务器，
-                // 下一次打开就又看到旧进度。
+                // 每次打开都把 pending 的标量改写成裁决结果（服务器赢时就是服务器值），
+                // 否则用户只是「打开→退出」或加一条标注时，performReaderSave 以 pending
+                // 当底稿，会把输掉的那份本机旧页号又推回服务器（P0-3 / 旧报告的现场）。
+                let reason: String
+                switch verdict {
+                case .keepCanceledPending:
+                    reason = Self.cancelPendingReason
+                case .keepLocalPending:
+                    reason = Self.localPendingReason
+                case .serverWins:
+                    reason = "打开时以服务器进度为准，标注待合并"
+                }
                 let saved = meta.writePending(
                     key,
                     PendingEdit(
                         record: opened,
-                        reason: preferredCancel
-                            ? Self.cancelPendingReason
-                            : "打开时以服务器进度为准，标注待合并",
+                        reason: reason,
                         stagedAt: pending.stagedAt
                     )
                 )
                 guard saved else {
-                    // 磁盘没落下这份「服务器优先」的 pending：返回本机那份，保证界面
-                    // 与磁盘一致，下次保存不会拿只存在内存里的标量当真值（P2-5）。
+                    // 磁盘没落下这份裁决后的 pending：返回本机那份，保证界面与磁盘一致，
+                    // 下次保存不会拿只存在内存里的标量当真值（P2-5）。
                     NSLog("Bookself: 打开书时更新 pending 失败（磁盘不可写？）：《\(book.title)》")
                     return pending.record
                 }

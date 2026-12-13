@@ -852,33 +852,91 @@ final class RecordSyncCoreTests: XCTestCase {
         )
     }
 
-    // MARK: - 打开书：服务器进度权威（手动同步「旧进度复活」回归）
+    // MARK: - 打开书：标量按内容时间裁决（P0-3）
 
-    /// 本机 pending 即使 updatedAt 更晚，也不能压过服务器：另一台设备已读到第五章时，
-    /// 打开书必须落回服务器页号。本机新增的标注仍要并进结果。
-    func testOpeningRecordPrefersServerProgressEvenWhenPendingIsNewer() {
+    /// **P0-3：本用例原本断言「服务器无条件优先」的旧语义，已废弃改写。**
+    ///
+    /// 旧用例名 `testOpeningRecordPrefersServerProgressEvenWhenPendingIsNewer`，断言
+    /// 「本机 pending 的 updatedAt 更晚也必须让服务器赢」。它把 P0-3（数据永久丢失）
+    /// 固化成「正确行为」：断网读到 80% → 回网后在 30s 被动推送之前点开这本书 → 打开即可
+    /// 用服务器 20% 覆盖本机这一页，退出时 `performReaderSave` 又拿 pending 当底稿把 20%
+    /// 推回服务器，80% 没有任何副本。现在按内容时间裁决：本机不早于服务器就保留本机，
+    /// 集合仍并集（本机新增书签 / 服务器笔记都不丢）。
+    ///
+    /// 反方向（服务器更新更晚 → 采纳服务器）由
+    /// `testOpeningRecordAdoptsNewerServerRecordWhenLocalIsOlder` 覆盖——**不是**为了让
+    /// 这条测试变绿而回退修复。
+    func testOpeningRecordKeepsNewerLocalProgressOverServer() {
         let localBookmark = bookmark(UUID(), page: 2)
         let remoteNote = note(UUID())
         let local = record(
-            progress: 0.2, page: 2, locator: "ep:ch3:0",
+            progress: 0.8, page: 40, locator: "ep:ch8:0",
             bookmarks: [localBookmark],
             updatedAt: Date(timeIntervalSince1970: 900)
         )
         let remote = record(
-            progress: 0.5, page: 25, locator: "ep:ch5:0",
+            progress: 0.2, page: 8, locator: "ep:ch2:0",
             notes: [remoteNote],
             updatedAt: Date(timeIntervalSince1970: 100)
         )
 
         let opened = SidecarStore.openingRecord(local: local, remote: remote)
 
-        XCTAssertEqual(opened.page, 25, "页号必须取服务器")
-        XCTAssertEqual(opened.progress, 0.5, "进度必须取服务器")
-        XCTAssertEqual(opened.locator, "ep:ch5:0", "跨排版定位串必须取服务器")
+        XCTAssertEqual(opened.page, 40, "本机 pending 的内容时间更晚，页号必须保留本机（P0-3）")
+        XCTAssertEqual(opened.progress, 0.8, accuracy: 1e-9, "进度必须保留本机")
+        XCTAssertEqual(opened.locator, "ep:ch8:0", "跨排版定位串必须保留本机")
+        XCTAssertEqual(opened.updatedAt, local.updatedAt,
+                       "打开后的记录时间必须仍是本机内容时间，否则下一次 LWW 会判服务器更新")
+        XCTAssertEqual(opened.bookmarks.map(\.id), [localBookmark.id], "本机书签不能丢")
+        XCTAssertEqual(opened.notes.map(\.id), [remoteNote.id], "服务器笔记仍要并集进来")
+    }
+
+    /// P0-3 反方向：服务器真的更新（另一台设备读到第五章）时仍必须采纳服务器，
+    /// 本机旧 pending 只贡献集合。旧语义在这一点上是对的，修复不得把它一起改坏。
+    func testOpeningRecordAdoptsNewerServerRecordWhenLocalIsOlder() {
+        let localBookmark = bookmark(UUID(), page: 2)
+        let remoteNote = note(UUID())
+        let local = record(
+            progress: 0.2, page: 2, locator: "ep:ch3:0",
+            bookmarks: [localBookmark],
+            updatedAt: Date(timeIntervalSince1970: 100)
+        )
+        let remote = record(
+            progress: 0.5, page: 25, locator: "ep:ch5:0",
+            notes: [remoteNote],
+            updatedAt: Date(timeIntervalSince1970: 900)
+        )
+
+        let opened = SidecarStore.openingRecord(local: local, remote: remote)
+
+        XCTAssertEqual(opened.page, 25, "服务器更新时必须采纳服务器页号")
+        XCTAssertEqual(opened.progress, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(opened.locator, "ep:ch5:0")
         XCTAssertEqual(opened.updatedAt, remote.updatedAt,
-                       "打开后的记录时间必须是服务器时间，不能再让本机 pending 的时间赢下下一次 LWW")
+                       "采纳服务器后记录时间必须是服务器时间，本机旧 pending 的时间不能赢下一次 LWW")
         XCTAssertEqual(opened.bookmarks.map(\.id), [localBookmark.id], "本机新增书签不能丢")
         XCTAssertEqual(opened.notes.map(\.id), [remoteNote.id], "服务器已有笔记不能丢")
+    }
+
+    /// P0-3 边界：本机这一份没有任何可信阅读位置（只有书签 / 墓碑）时，即使 updatedAt
+    /// 更晚也不能清掉服务器的有效页号 / 进度——修复不得把「只并集合」变成新的丢进度通路。
+    func testOpeningRecordKeepsServerScalarsWhenLocalIsScalarless() {
+        let localBookmark = bookmark(UUID(), page: 2)
+        let local = record(
+            progress: 0, page: nil, locator: nil,
+            bookmarks: [localBookmark],
+            updatedAt: Date(timeIntervalSince1970: 9_000)
+        )
+        let remote = record(
+            progress: 0.5, page: 25, locator: "ep:ch5:0",
+            updatedAt: Date(timeIntervalSince1970: 100)
+        )
+
+        let opened = SidecarStore.openingRecord(local: local, remote: remote)
+
+        XCTAssertEqual(opened.page, 25, "本机没有可信阅读位置时服务器页号必须保留")
+        XCTAssertEqual(opened.progress, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(opened.bookmarks.map(\.id), [localBookmark.id], "本机集合仍要并集")
     }
 
     /// 服务器没有记录（或调用方没拿到本机副本）：原样返回服务器记录。
@@ -887,8 +945,24 @@ final class RecordSyncCoreTests: XCTestCase {
         XCTAssertEqual(SidecarStore.openingRecord(local: nil, remote: remote), remote)
     }
 
+    /// P0-3：没有 pending 时打开书＝采纳服务器（并把它记成基线）。
+    /// `openingRecordForPending(nil, ...)` 与裁决层都必须原样交回服务器记录。
+    func testOpeningRecordForPendingWithoutPendingAdoptsServer() {
+        let remote = record(progress: 0.5, page: 25, locator: "ep:ch5:0")
+
+        XCTAssertEqual(
+            SidecarStore.openingRecordForPending(nil, remote: remote, localCancelledAt: nil),
+            remote
+        )
+        XCTAssertEqual(
+            SidecarStore.openingPendingVerdict(nil, remote: remote, localCancelledAt: nil),
+            .serverWins,
+            "没有 pending 时不存在「保留本机」这回事"
+        )
+    }
+
     /// P0-2：本机刚取消已读完后写出的 <1 pending，必须压过服务器还残留的旧 1.0
-    /// 标量；书签等集合仍按并集合并。普通翻页 pending 不受影响（见上一条用例）。
+    /// 标量；书签等集合仍按并集合并。普通翻页 pending 见下面 P0-3 的用例。
     func testOpeningRecordForPendingPrefersCanceledProgress() {
         let cancelAt = Date(timeIntervalSince1970: 1_700_000_000)
         let localBookmark = bookmark(UUID(), page: 2)
@@ -918,20 +992,101 @@ final class RecordSyncCoreTests: XCTestCase {
         XCTAssertEqual(opened.finishedChangedAt, cancelAt)
     }
 
-    /// 没有本机取消状态（普通翻页 pending）：维持「服务器优先」，pending 只并集合。
-    func testOpeningRecordForPendingKeepsServerWithoutCancelState() {
-        let local = record(progress: 0.2, page: 2, locator: "ep:ch3:0",
+    /// **P0-3 回归（原用例 `testOpeningRecordForPendingKeepsServerWithoutCancelState`
+    /// 断言「普通 pending 一律服务器优先」，该旧语义已废弃）。**
+    /// 普通翻页 pending 且本机 updatedAt 更晚：打开书必须保留本机进度，并把裁决标成
+    /// `.keepLocalPending`，让协调器把 pending 的 reason 写成「本机进度更新更晚」——
+    /// 这正是「断网读到 80%，回网后没等被动推送就点开书」的现场。
+    func testOpeningRecordForPendingKeepsNewerLocalPending() {
+        let local = record(progress: 0.8, page: 40, locator: "ep:ch8:0",
                            updatedAt: Date(timeIntervalSince1970: 900))
-        let remote = record(progress: 0.5, page: 25, locator: "ep:ch5:0",
+        let remote = record(progress: 0.2, page: 8, locator: "ep:ch2:0",
                             updatedAt: Date(timeIntervalSince1970: 100))
         let pending = PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: local.updatedAt)
+
+        let verdict = SidecarStore.openingPendingVerdict(
+            pending, remote: remote, localCancelledAt: nil
+        )
+        XCTAssertEqual(verdict, .keepLocalPending)
 
         let opened = SidecarStore.openingRecordForPending(
             pending, remote: remote, localCancelledAt: nil
         )
-        XCTAssertEqual(opened.progress, 0.5)
+        XCTAssertEqual(opened.progress, 0.8, accuracy: 1e-9, "本机更晚的进度必须保留")
+        XCTAssertEqual(opened.page, 40)
+        XCTAssertEqual(opened.locator, "ep:ch8:0")
+        XCTAssertEqual(opened.updatedAt, local.updatedAt)
+    }
+
+    /// P0-3 反方向：普通 pending 但服务器更新更晚 → 采纳服务器，pending 只并集合。
+    func testOpeningRecordForPendingAdoptsNewerServerRecord() {
+        let local = record(progress: 0.2, page: 2, locator: "ep:ch3:0",
+                           updatedAt: Date(timeIntervalSince1970: 100))
+        let remote = record(progress: 0.5, page: 25, locator: "ep:ch5:0",
+                            updatedAt: Date(timeIntervalSince1970: 900))
+        let pending = PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: local.updatedAt)
+
+        XCTAssertEqual(
+            SidecarStore.openingPendingVerdict(pending, remote: remote, localCancelledAt: nil),
+            .serverWins
+        )
+
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: remote, localCancelledAt: nil
+        )
+        XCTAssertEqual(opened.progress, 0.5, accuracy: 1e-9)
         XCTAssertEqual(opened.page, 25)
         XCTAssertEqual(opened.locator, "ep:ch5:0")
+    }
+
+    /// 取消事实优先级回归（P0-2 不得被 P0-3 的内容时间裁决冲掉）：本机刚取消的 pending
+    /// 即使 `updatedAt` 早于服务器（延迟推送把服务器记录写得更晚），也必须是
+    /// `.keepCanceledPending`，绝不能被判成 `.keepLocalPending`/`.serverWins` —— 后者会让
+    /// `LibraryStore.presentingCanceledPendings` 认不出取消，徽标重新点亮。
+    func testOpeningPendingVerdictKeepsCancelFactPriorityOverNewerServer() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_000)
+        var local = record(progress: 0.42, page: nil, locator: nil, updatedAt: cancelAt)
+        local.finishedChangedAt = cancelAt
+        let pending = PendingEdit(
+            record: local,
+            reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        // 服务器旧 1.0 且 updatedAt 明显更晚（只有写入时间，没有完成事件时间）。
+        var remote = record(progress: 1.0, page: 100, locator: "ep:last")
+        remote.updatedAt = cancelAt.addingTimeInterval(600)
+
+        XCTAssertEqual(
+            SidecarStore.openingPendingVerdict(pending, remote: remote, localCancelledAt: cancelAt),
+            .keepCanceledPending,
+            "取消事实必须压过「服务器 updatedAt 更晚」"
+        )
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: remote, localCancelledAt: cancelAt
+        )
+        XCTAssertEqual(opened.progress, 0.42, accuracy: 1e-9)
+        XCTAssertEqual(opened.finishedChangedAt, cancelAt, "取消事件时间必须保留")
+    }
+
+    /// 取消事实优先级回归（跨启动形态）：`cancelled` 标记自己就是取消事实，
+    /// 不依赖 UserDefaults 传进来的 `localCancelledAt`。
+    func testOpeningPendingVerdictKeepsCancelFactWithoutStoredCancelDate() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_100)
+        var local = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        local.cancelled = true
+        local.finishedChangedAt = cancelAt
+        let pending = PendingEdit(
+            record: local,
+            reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        var remote = record(progress: 1.0, page: 100, locator: "ep:last")
+        remote.updatedAt = cancelAt.addingTimeInterval(600)
+
+        XCTAssertEqual(
+            SidecarStore.openingPendingVerdict(pending, remote: remote, localCancelledAt: nil),
+            .keepCanceledPending
+        )
     }
 
     /// 服务器记录带着比本机取消更晚的真实完成事件时间：另一台设备取消后又确实
