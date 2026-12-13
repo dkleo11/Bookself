@@ -1040,6 +1040,127 @@ final class FinishedBadgeTests: XCTestCase {
         XCTAssertEqual(Book(title: "零", author: "", progress: 0).progressText, "未读")
     }
 
+    // MARK: - 复审 4 P0-2：记录拉取路径的取消事实消费者
+
+    /// 复审 4 P0-2（核心）：跨设备取消经**记录拉取**（`RecordSyncUI.apply`，非开书
+    /// 路径）到达时，卡片徽标必须立即从「已读完」翻成未读完，进度 = 取消后的真实值，
+    /// 完成状态时间 = 取消事件时间（而不是同步时刻）。重启后仍保持。
+    func testPulledCancelRecordClearsFinishedBadge() throws {
+        let book = serverBook("跨设备取消", progress: 0.6, pageCount: 100)
+        let store = store(with: [book])
+        let finishAt = Date(timeIntervalSince1970: 1_700_000_000)
+        store.applyReadingRecord(
+            bookID: book.id, progress: 1.0, page: 100,
+            recordFinishedAt: finishAt
+        )
+        let finished = try storedBook(store, id: book.id)
+        XCTAssertTrue(finished.isFinished)
+        XCTAssertEqual(store.finishedStateChangeDate(for: book.id), finishAt)
+
+        // A 设备取消：服务器出现 0 进度取消记录（真实 186 本形态）。
+        let cancelAt = finishAt.addingTimeInterval(600)
+        var cancelRecord = BookRecord(
+            bookKey: SidecarStore.bookKey(forRelativePath: book.remotePath!),
+            relativePath: book.remotePath!,
+            title: book.title,
+            progress: 0,
+            updatedAt: cancelAt
+        )
+        cancelRecord.cancelled = true
+        cancelRecord.finishedChangedAt = cancelAt
+
+        XCTAssertTrue(RecordSyncUI.apply(cancelRecord, bookID: book.id, library: store),
+                      "拉取取消记录必须写回书架")
+        let after = try storedBook(store, id: book.id)
+        XCTAssertFalse(after.isFinished, "记录拉取的取消事实必须把「已读完」翻掉")
+        XCTAssertEqual(after.progress, 0, accuracy: 1e-9)
+        XCTAssertEqual(after.progressText, "未读", "不能再出现「已读完」+ 0% 的自相矛盾卡片")
+        XCTAssertNil(after.progressBeforeFinish, "取消后的重读快照没有意义，必须清掉")
+        XCTAssertEqual(store.finishedStateChangeDate(for: book.id), cancelAt,
+                       "状态时间必须是取消**事件**时间，不是同步时刻 Date()")
+
+        // 落盘：新的 LibraryStore 从同一份 library.json / UserDefaults 载入。
+        let restarted = LibraryStore(
+            isolatedFileURL: store.fileURL,
+            defaults: defaults
+        )
+        let restartedBook = try XCTUnwrap(restarted.books.first { $0.id == book.id })
+        XCTAssertFalse(restartedBook.isFinished)
+        XCTAssertEqual(restartedBook.progress, 0, accuracy: 1e-9)
+        XCTAssertEqual(restarted.finishedStateChangeDate(for: book.id), cancelAt)
+    }
+
+    /// 复审 4 P0-2 的反面：**没有**取消事实的 0 进度记录（历史空毒记录 / 另一台的
+    /// 普通翻页被队列清空）不得把「已读完」误翻成未读完。只认明确的 `cancelled`。
+    func testPulledZeroProgressWithoutCancelDoesNotClearFinished() throws {
+        let book = serverBook("空记录不误翻", progress: 0.3, pageCount: 100)
+        let store = store(with: [book])
+        let finishAt = Date(timeIntervalSince1970: 1_700_000_000)
+        store.applyReadingRecord(
+            bookID: book.id, progress: 1.0, page: 100,
+            recordFinishedAt: finishAt
+        )
+
+        var emptyRecord = BookRecord(
+            bookKey: SidecarStore.bookKey(forRelativePath: book.remotePath!),
+            relativePath: book.remotePath!,
+            title: book.title,
+            progress: 0,
+            updatedAt: finishAt.addingTimeInterval(600)
+        )
+        emptyRecord.cancelled = nil
+        XCTAssertTrue(RecordSyncUI.apply(emptyRecord, bookID: book.id, library: store))
+
+        let after = try storedBook(store, id: book.id)
+        XCTAssertTrue(after.isFinished, "没有取消事实的 0 进度记录不能把徽标翻成未读完")
+        XCTAssertEqual(store.finishedStateChangeDate(for: book.id), finishAt,
+                       "没有取消事实时不能改写完成状态时间")
+    }
+
+    /// 复审 4 P0-2 的陈旧保护：取消 → 更晚的真实重读完 → 一条**迟到**的旧取消记录
+    /// 到达，不能再把重新完成翻掉，也不能把进度改回 0。
+    func testStalePulledCancelDoesNotClearLaterFinish() throws {
+        let book = serverBook("迟到旧取消", progress: 0.2, pageCount: 100)
+        let store = store(with: [book])
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let refinishAt = cancelAt.addingTimeInterval(900)
+
+        func cancelRecord(at eventAt: Date) -> BookRecord {
+            var record = BookRecord(
+                bookKey: SidecarStore.bookKey(forRelativePath: book.remotePath!),
+                relativePath: book.remotePath!,
+                title: book.title,
+                progress: 0,
+                updatedAt: eventAt
+            )
+            record.cancelled = true
+            record.finishedChangedAt = eventAt
+            return record
+        }
+
+        // 1) 取消事实先到：翻成未读完，状态时间 = 取消事件。
+        XCTAssertTrue(RecordSyncUI.apply(cancelRecord(at: cancelAt), bookID: book.id, library: store))
+        var book0 = try storedBook(store, id: book.id)
+        XCTAssertFalse(book0.isFinished)
+        XCTAssertEqual(store.finishedStateChangeDate(for: book.id), cancelAt)
+
+        // 2) 另一台设备真的重新读完：事件时间更晚，必须采纳。
+        store.applyReadingRecord(
+            bookID: book.id, progress: 1.0, page: 100,
+            recordUpdatedAt: refinishAt, recordFinishedAt: refinishAt
+        )
+        book0 = try storedBook(store, id: book.id)
+        XCTAssertTrue(book0.isFinished, "明确更晚的完成事件是真实重读完")
+        XCTAssertEqual(store.finishedStateChangeDate(for: book.id), refinishAt)
+
+        // 3) 迟到的旧取消（事件时间早于重新完成）：必须按陈旧丢弃。
+        XCTAssertTrue(RecordSyncUI.apply(cancelRecord(at: cancelAt), bookID: book.id, library: store))
+        let after = try storedBook(store, id: book.id)
+        XCTAssertTrue(after.isFinished, "迟到的旧取消不能清掉更晚的真实完成")
+        XCTAssertEqual(after.progress, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(store.finishedStateChangeDate(for: book.id), refinishAt)
+    }
+
     /// 取消前服务器残留的旧 100% 记录（真实 186 本形态；可能没有完成事件时间）。
     private func oldHundredRecord(for book: Book, updatedAt: Date) -> BookRecord {
         let path = book.remotePath ?? "/Books/\(book.title).epub"

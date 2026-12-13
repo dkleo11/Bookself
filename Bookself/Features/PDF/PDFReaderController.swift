@@ -895,20 +895,27 @@ final class PDFReaderController: NSObject, ObservableObject {
 
     /// PDF 记录写入时补「完成事件时间」（与 EPUB 的 `finishedChangedAt` 同一口径）。
     ///
-    /// PDF 没有自动 `markFinished`：翻到末页只写 progress=1.0。若记录没有事件时间，
-    /// 本机取消过之后（`localCancelledAt` 非空）同步层会把这条 1.0 当「取消前的旧
-    /// 记录」丢弃，另一台设备就永远看不到这次真实完成（复审 P1-2 / §2.3）。事件时间
-    /// 取到达 100% 后的写入时刻；取消记录自带的取消时刻（<= `localCancelledAt`）
-    /// 会被这次新的完成时刻覆盖。
+    /// PDF 没有自动 `markFinished`：翻到末页只写 progress=1.0。但**真实到达末页
+    /// （进度 = 1）本身就是要记下的完成事件**：一律用当前事件时刻写
+    /// `finishedChangedAt`，不依赖打开书时快照的 `localCancelledAt`。
+    ///
+    /// 旧实现只在 `localCancelledAt` 非空且旧事件 <= 它时才刷新。跨设备取消后，
+    /// 另一台设备的 `localCancelledAt` 可能是 nil（徽标是经记录 / home 才翻过来的，
+    /// 或 `finishedStateDate` 重装丢失），真实重读完仍写取消时刻 → 取消方按
+    /// `<= knownState` 判 stale，永远看不到这次真实重读（复审 4 P1-2）。
+    /// 取消时刻只用于「取消事实」（`cancelled` + 取消事件），不参与这里的裁决。
+    ///
+    /// 完成事件单调不倒退：不覆盖另一台设备更晚的事件（时钟偏差）。
     private func stampPDFFinishEvent(on record: inout BookRecord, progress: Double) {
         guard progress.isFinite, progress >= 1 else { return }
-        guard let existing = record.finishedChangedAt else {
-            record.finishedChangedAt = Date()
-            return
-        }
-        if let cancelledAt = localCancelledAt, existing <= cancelledAt {
-            record.finishedChangedAt = Date()
-        }
+        record.finishedChangedAt = Self.pdfFinishedEventDate(
+            previousEvent: record.finishedChangedAt, now: Date()
+        )
+    }
+
+    /// 真实完成的事件时间：当前时刻与已有事件中较晚者（至少晚 1 毫秒）。
+    nonisolated static func pdfFinishedEventDate(previousEvent: Date?, now: Date) -> Date {
+        max(now, (previousEvent ?? .distantPast).addingTimeInterval(0.001))
     }
 
     /// 翻页后本机记录立刻落盘（服务器书只在退出 / 进后台 / 标注变更时写，

@@ -1041,6 +1041,84 @@ final class RecordSyncCoreTests: XCTestCase {
         XCTAssertEqual(saved.finishedChangedAt, cancelAt)
     }
 
+    /// 复审 4 P1-1：同步规划器也要把取消事实当不可被 `.pull` 覆盖的本地事实。
+    /// 服务器旧 1.0 的 `updatedAt` 更晚（时钟领先 / 延迟推送）时，`recordForSave`
+    /// 的直写短路管不到主保存路径（`plan → saveRecordPreferScalars`）：
+    /// 旧实现会 `.pull(remote)` 并清掉取消 pending，取消事实从记录层消失。
+    func testPlannerCancelPendingIsNotPulledByLaterServerTimestamp() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_500)
+        var local = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        local.cancelled = true
+        local.finishedChangedAt = cancelAt
+        // 取消前写出的旧 1.0，所在设备时钟更快：updatedAt 比取消晚一小时，没有事件时间。
+        let remote = record(progress: 1.0, page: 100, locator: "ep:last",
+                            updatedAt: cancelAt.addingTimeInterval(3600))
+
+        let plan = BookRecordSyncPlanner.plan(local: local, remote: remote, base: nil)
+        guard case let .push(pushed) = plan else {
+            return XCTFail("取消 pending 不能被时钟领先的旧 1.0 拉掉；实际决策：\(plan)")
+        }
+        XCTAssertEqual(pushed.progress, 0, accuracy: 1e-9)
+        XCTAssertTrue(pushed.isCancelFact, "推送的记录必须保留取消事实")
+        XCTAssertEqual(pushed.finishedChangedAt, cancelAt, "取消事件时间必须原样保留")
+    }
+
+    /// 复审 4 P1-1 的反面：服务器带**更晚**的完成事件时间 = 取消后真的重新读完，
+    /// 这时不能被取消短路扣下，必须按正常裁决拉取服务器。
+    func testPlannerCancelPendingYieldsToNewerRemoteFinish() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_500)
+        var local = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        local.cancelled = true
+        local.finishedChangedAt = cancelAt
+        var remote = record(progress: 1.0, page: 100, locator: "ep:last",
+                            updatedAt: cancelAt.addingTimeInterval(3600))
+        remote.finishedChangedAt = cancelAt.addingTimeInterval(600)
+
+        let plan = BookRecordSyncPlanner.plan(local: local, remote: remote, base: nil)
+        guard case let .pull(pulled) = plan else {
+            return XCTFail("更晚的真实重读完必须按正常裁决拉取；实际决策：\(plan)")
+        }
+        XCTAssertEqual(pulled.progress, 1.0, accuracy: 1e-9)
+        XCTAssertFalse(pulled.isCancelFact)
+        XCTAssertEqual(pulled.finishedChangedAt, cancelAt.addingTimeInterval(600))
+    }
+
+    /// 复审 4 P1-1 走真实 syncer：取消 pending + 服务器旧 1.0 的 updatedAt 更晚，
+    /// retryPending 必须把取消事实推上去，pending 清掉但事实留在服务器与基线。
+    func testRetryPendingCancelFactSurvivesServerTimestampSkew() async {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_500)
+        var cancel = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        cancel.cancelled = true
+        cancel.finishedChangedAt = cancelAt
+        let remote = FakeRemote(
+            current: record(progress: 1.0, page: 100, locator: "ep:last",
+                            updatedAt: cancelAt.addingTimeInterval(3600))
+        )
+        let meta = MemMeta()
+        meta.pendings["key"] = PendingEdit(
+            record: cancel, reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        let syncer = makeSyncer(remote, meta)
+
+        let outcome = await syncer.retryPending(bookKey: "key")
+        guard case let .synchronized(result, wroteRemote) = outcome else {
+            return XCTFail("取消事实 pending 必须推送成功，实际：\(outcome)")
+        }
+        XCTAssertTrue(wroteRemote)
+        XCTAssertEqual(result.progress, 0, accuracy: 1e-9)
+        XCTAssertTrue(result.isCancelFact)
+
+        let saved = await remote.current
+        XCTAssertEqual(saved?.progress ?? -1, 0, accuracy: 1e-9,
+                       "服务器记录必须落成取消事实，而不是被时钟领先的旧 1.0 换回")
+        XCTAssertTrue(saved?.isCancelFact ?? false)
+        XCTAssertEqual(saved?.finishedChangedAt, cancelAt)
+        XCTAssertNil(meta.pendings["key"], "取消 pending 不能被时钟领先的旧 1.0 拉掉")
+        XCTAssertEqual(meta.bases["key"]?.isCancelFact ?? false, true,
+                       "基线也必须是取消事实，下一轮才不会再判 pull")
+    }
+
     /// P1-2：performReaderSave 必须保留调用方给的取消 reason 与完成事件时间，
     /// 远端延迟写入的 updatedAt 不能替换掉本机取消事件时间。
     @MainActor

@@ -648,7 +648,8 @@ final class LibraryStore: ObservableObject {
         page: Int?,
         touchLastOpened: Bool = false,
         recordUpdatedAt: Date? = nil,
-        recordFinishedAt: Date? = nil
+        recordFinishedAt: Date? = nil,
+        recordCancelled: Bool = false
     ) -> Bool {
         guard let idx = books.firstIndex(where: { $0.id == bookID }),
               progress.isFinite else { return false }
@@ -663,11 +664,59 @@ final class LibraryStore: ObservableObject {
         // 在本机有取消状态时一律按陈旧丢弃；旧客户端更晚的真实完成要等一条带
         // `finishedChangedAt` 的新记录才生效（已知且有意接受的取舍）。
         let knownStateAt = finishedStateDate(bookID)
+        let stateEventAt = recordFinishedAt ?? recordUpdatedAt
+
+        // ── 取消事实（复审 4 P0-2）───────────────────────────────────────────
+        // 记录拉取（`RecordSyncUI.apply`）是卡片状态的独立、更频繁通道：A 设备
+        // 取消 → 服务器出现 0 进度取消记录 → B 拉到后进度变 0，徽标却仍亮着，
+        // 直到 home.json 的取消条目才翻。这里只认记录**明确携带**的取消事实，
+        // 绝不把「没有取消标记的 0 进度记录」当成未读完（历史空毒记录不能误翻）。
+        //
+        // 陈旧保护：取消事件不晚于本机已知的完成状态时间 → 这条是迟到 / 旧的
+        // 取消（本机或另一台设备后来真的读完了），不写进度、不改状态，避免
+        // 旧取消清掉更晚的真实完成。取消事件时间缺失时无法证明更新，按陈旧处理；
+        // 本机从无完成状态记录（全新设备）则直接采纳。
+        if recordCancelled {
+            let staleCancel: Bool
+            if let knownStateAt {
+                staleCancel = stateEventAt.map { $0 > knownStateAt } == false
+            } else {
+                staleCancel = false
+            }
+            if staleCancel {
+                // 与旧 100% 同一条出路：只刷新最近打开，进度 / 完成状态一律不动。
+                if touchLastOpened {
+                    books[idx].lastOpened = Date()
+                    changed = true
+                }
+                guard changed else { return false }
+                save()
+                if books[idx].originResolved == .server {
+                    Task { [weak self] in await self?.publishLocalHomeIndexChange() }
+                    scheduleHomeSync()
+                }
+                return true
+            }
+            if books[idx].isFinished {
+                books[idx].isFinished = false
+                changed = true
+            }
+            if books[idx].progressBeforeFinish != nil {
+                books[idx].progressBeforeFinish = nil
+                changed = true
+            }
+            // 取消成为持久事实：用取消**事件**时间记录状态时间，绝不用同步时刻
+            // Date() 伪造，否则另一台设备更晚的取消会被这条旧记录盖掉。
+            if let stateEventAt, stateEventAt != knownStateAt {
+                setFinishedStateDate(bookID, stateEventAt)
+                changed = true
+            }
+        }
 
         // 旧 100% 记录晚到：只要本机已经有一次取消/完成状态修改（甚至可能正是
         // 刚刚的取消），而这条记录不能证明完成事件更晚，就不采纳它的进度与完成状态。
         var staleHundredRecord = false
-        if clamped >= 1, !books[idx].isFinished, let knownStateAt {
+        if clamped >= 1, !recordCancelled, !books[idx].isFinished, let knownStateAt {
             if let recordFinishedAt {
                 staleHundredRecord = recordFinishedAt <= knownStateAt
             } else {
@@ -710,7 +759,7 @@ final class LibraryStore: ObservableObject {
         // 阅读的证据（不存在「从未打开却有书」的侧车记录），无需再要求 lastOpened。
         // 只要求一条记录事件时间：完成状态需要时间戳，也必须能和取消时间比较。
         let finishStateAt = recordFinishedAt ?? recordUpdatedAt
-        if clamped >= 1, !books[idx].isFinished, let finishStateAt {
+        if clamped >= 1, !recordCancelled, !books[idx].isFinished, let finishStateAt {
             if previousProgress.isFinite, previousProgress > 0, previousProgress < 1 {
                 books[idx].progressBeforeFinish = previousProgress
             }

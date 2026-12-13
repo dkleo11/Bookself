@@ -2320,6 +2320,19 @@ enum BookRecordSyncPlanner {
             return .push(local)
         }
 
+        // ── 取消事实不可被 `.pull` 覆盖（复审 4 P1-1）────────────────────────
+        // `recordForSave` 的取消短路只保护直写；阅读记录的主保存路径走
+        // `plan → saveRecordPreferScalars`，这里没有裁决。服务器上一条更早写出、
+        // 但所在设备时钟更快（或延迟推送）的旧 1.0 会让 `isBodyNewer` 判远端新 →
+        // `.pull(remote)` → `commitSynced` 清掉取消 pending，取消事实从记录层消失。
+        // 与 `recordForSave` 同构：本机是取消事实、服务器不是，且服务器没有更晚的
+        // 完成事件（取消后真的重新读完）时，标量取本机，集合仍按并集。
+        if local.isCancelFact, let localCancelAt = local.finishedChangedAt,
+           !remote.isCancelFact,
+           remote.finishedChangedAt.map({ $0 <= localCancelAt }) ?? true {
+            return .push(SidecarStore.merged(local: remote, remote: local))
+        }
+
         guard let base else {
             let chosen = isBodyNewer(local, remote)
                 ? SidecarStore.merged(local: remote, remote: local)

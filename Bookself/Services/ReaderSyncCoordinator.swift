@@ -1938,7 +1938,11 @@ enum RecordSyncUI {
             progress: record.progress,
             page: record.page,
             recordUpdatedAt: record.updatedAt,
-            recordFinishedAt: record.finishedChangedAt
+            recordFinishedAt: record.finishedChangedAt,
+            // 记录拉取是跨设备取消到达的一条独立（更频繁）通道：服务器上的取消
+            // 记录（progress 0 + cancelled=true）必须同时把卡片的「已读完」翻掉，
+            // 不能等 home.json 的取消条目（复审 4 P0-2）。
+            recordCancelled: record.cancelled == true
         )
         return true
     }

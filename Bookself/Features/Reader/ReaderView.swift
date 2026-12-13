@@ -1555,14 +1555,18 @@ struct ReaderView: View {
     private func applyRecordProgressToLibrary(_ record: BookRecord) {
         guard record.progress.isFinite else { return }
         let progress = min(max(record.progress, 0), 1)
-        guard progress > 0 else { return }
+        // 0 进度取消记录同样是权威：跨设备取消到达时进度就是 0，不能按「空记录」
+        // 丢弃（复审 4 P0-2）。普通空记录（没有取消事实）仍不写，避免历史毒
+        // 记录把本机有效进度抹成 0（P1-2）。
+        guard progress > 0 || record.cancelled == true else { return }
         library.applyReadingRecord(
             bookID: book.id,
             progress: progress,
             page: record.page,
             touchLastOpened: true,
             recordUpdatedAt: record.updatedAt,
-            recordFinishedAt: record.finishedChangedAt
+            recordFinishedAt: record.finishedChangedAt,
+            recordCancelled: record.cancelled == true
         )
     }
 
