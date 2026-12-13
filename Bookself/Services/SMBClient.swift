@@ -698,18 +698,46 @@ actor SMBClient {
     /// 传输失败退避表；单测注入更短的表来验证「窗口过后会真实重试」。
     private let retryBackoff: [TimeInterval]
 
+    /// 用户显式操作作用域（P1-B）。
+    ///
+    /// 书库卡片「同步阅读记录」/ 冲突面板选择 / 设置页「立即同步阅读计划」这几条
+    /// 入口复用的是协调器缓存里的**同一条** target（同一份 `SMBClient`），没法靠
+    /// `userInitiatedByDefault` 区分。入口用 `withUserInitiated { }` 把这一段链路
+    /// 包起来：作用域内发生的任何建连（含 `SidecarStore` 内部重试、`writeAtomically`
+    /// 的 `.bak` 回写）都按 `allowedUser` 准入，用户在饱和态下点按钮不会收到
+    /// 「自动同步已暂停」这种与他此刻操作无关的提示。
+    @TaskLocal private static var userInitiatedScope = false
+
+    /// 在「用户显式操作」作用域里执行 `body`；见 `userInitiatedScope`。
+    static func withUserInitiated<T>(_ body: () async -> T) async -> T {
+        await $userInitiatedScope.withValue(true) { await body() }
+    }
+
+    #if DEBUG
+    /// 仅测试：让**内部创建**的 client（协调器 / LibraryStore / ShelfCollectionStore）
+    /// 也走假连接。生产不读这个值（Release 里整段不存在）。
+    static var testConnectionHooksOverride: SMBConnectionHooks?
+
+    /// 仅测试：当前任务是否处在用户显式操作作用域里。
+    static var isUserInitiatedScopeActive: Bool { userInitiatedScope }
+    #endif
+
     init(
         settings: ServerSettings? = nil,
         password: String = "",
         userInitiatedByDefault: Bool = false,
         retryBackoff: [TimeInterval] = SMBClient.defaultRetryBackoff,
-        connectionHooks: SMBConnectionHooks = .live
+        connectionHooks: SMBConnectionHooks? = nil
     ) {
         fixedSettings = settings
         fixedPassword = password
         self.userInitiatedByDefault = userInitiatedByDefault
         self.retryBackoff = retryBackoff
-        self.connectionHooks = connectionHooks
+        #if DEBUG
+        self.connectionHooks = connectionHooks ?? Self.testConnectionHooksOverride ?? .live
+        #else
+        self.connectionHooks = connectionHooks ?? .live
+        #endif
     }
 
     private struct ConnectionKey: Equatable {
@@ -1300,10 +1328,14 @@ actor SMBClient {
         // 总是走 ensureConnection：设置里换了服务器/共享/账号时，旧连接会在这里
         // 被换掉。旧实现只要 `manager != nil` 就直接复用，用户在设置里改了服务器后
         // 仍会读到上一台服务器的内容。调用方（withManager）已持有 gate。
+        //
+        // 准入路径：显式实参 > client 默认值 > 当前是否处在用户点按的作用域里。
+        // 第三条是 P1-B：卡片「同步阅读记录」/ 冲突选择 / 设置页「立即同步阅读计划」
+        // 复用协调器缓存的自动 target，靠作用域才不会被饱和闸门当成自动同步挡住。
         try await ensureConnection(
             settings, password: password,
             forceReconnect: forceReconnect,
-            userInitiated: userInitiated ?? userInitiatedByDefault
+            userInitiated: userInitiated ?? (userInitiatedByDefault || Self.userInitiatedScope)
         )
         guard let manager else { throw SMBClientError.notConfigured }
         return manager
