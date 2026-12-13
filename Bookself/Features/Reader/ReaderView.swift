@@ -168,7 +168,10 @@ enum ReaderOpenRestore {
         guard !localIsFinished, progress.isFinite, progress >= 1,
               let knownStateAt else { return false }
         guard let eventAt else { return true }
-        return eventAt <= knownStateAt
+        // 侧车 / home 的时间戳只有整秒：完成侧必须**严格更晚**（整秒）才算真实
+        // 重读完，同秒并列一律判陈旧 —— 取消赢（P2-A），同一份 1.0 记录每轮重新
+        // 到达也不会反复把书翻回已完成。
+        return !SidecarStore.finishBeatsCancel(eventAt, cancelAt: knownStateAt)
     }
 
     static func plan(
@@ -194,8 +197,11 @@ enum ReaderOpenRestore {
         // 程序化定位，不能回写书架进度（否则取消后的 42% 会被下一页比例写回，
         // 极端情况落到末页就是 100%，下一次翻页又自动完成）。
         // <1 的普通阅读记录没有事件时间时，仍可退回写入时间比较「记录早于取消」。
+        // 同秒并列按「记录不晚于取消」处理（P2-A）：取消赢。
         let recordOlderThanCancel = !localBook.isFinished
-            && cancellationStateAt.map { (explicitEventAt ?? record.updatedAt) <= $0 } ?? false
+            && cancellationStateAt.map {
+                SidecarStore.stateEventOrder(explicitEventAt ?? record.updatedAt, versus: $0) != .later
+            } ?? false
         let suppress = staleHundred || recordOlderThanCancel
         var plan = Plan(
             progress: staleHundred

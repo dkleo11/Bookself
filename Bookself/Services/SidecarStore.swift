@@ -1026,6 +1026,43 @@ actor SidecarStore: SidecarRemote {
         }
     }
 
+    // MARK: - 「已读完状态」事件时间比较（P2-A）
+
+    /// 侧车记录与 home.json 的时间戳都是 ISO8601 **整秒**（无小数秒），而本机的
+    /// `finishedStateDate` 是带亚秒的 `Date()`（取消 / 完成时就地取 `Date()`）。
+    /// 跨设备比较必须先压到同一精度，否则「同一秒内先到达 100%、随后取消」会拿
+    /// 服务器 `.000` 去比本机 `.750`，取消被判成「不更新」而静默输掉（P2-A）。
+    enum StateEventOrder: Equatable {
+        case earlier
+        case sameSecond
+        case later
+    }
+
+    static func stateEventOrder(_ incoming: Date, versus known: Date) -> StateEventOrder {
+        let a = incoming.timeIntervalSince1970.rounded(.down)
+        let b = known.timeIntervalSince1970.rounded(.down)
+        if a < b { return .earlier }
+        if a > b { return .later }
+        return .sameSecond
+    }
+
+    /// 取消事件是否**不早于**已知的完成状态时间（同一秒并列算取消赢）。
+    ///
+    /// 「取消同秒必赢」（P2-A）只在这一侧放宽：取消结果是幂等的，重复到达再写一次
+    /// 也是同一个事实，不会来回翻。
+    static func cancelNotStale(_ cancelAt: Date, knownStateAt: Date) -> Bool {
+        stateEventOrder(cancelAt, versus: knownStateAt) != .earlier
+    }
+
+    /// 服务器的完成事件是否**严格更晚**（整秒）于本机取消时刻。
+    ///
+    /// 完成侧必须严格更晚才能赢过取消事实：若把同秒也算「更新」，同一份 1.0 记录
+    /// 每轮拉取都会重新反杀取消（同一事件重复到达永不尽头），这是「不能简单把
+    /// `>` 改成 `>=`」的另一半。
+    static func finishBeatsCancel(_ finish: Date, cancelAt: Date) -> Bool {
+        stateEventOrder(finish, versus: cancelAt) == .later
+    }
+
     /// 侧车 JSON 的唯一编码口径（prettyPrinted + sortedKeys + ISO8601，无小数秒）。
     /// 所有远端写路径都走它，保证磁盘上的字段与日期格式逐字节不变。
     static func encodeRecord(_ record: BookRecord) -> Data {
@@ -1144,7 +1181,7 @@ actor SidecarStore: SidecarRemote {
         // （取消后又确实读完了）才走正常 LWW 裁决。
         if local.isCancelFact, let localCancelAt = local.finishedChangedAt,
            !remote.isCancelFact,
-           remote.finishedChangedAt.map({ $0 <= localCancelAt }) ?? true {
+           remote.finishedChangedAt.map({ !Self.finishBeatsCancel($0, cancelAt: localCancelAt) }) ?? true {
             return BookRecordSyncPlanner.withScalars(union, scalarFrom: local)
         }
         if local.updatedAt >= remote.updatedAt {
@@ -1218,7 +1255,7 @@ actor SidecarStore: SidecarRemote {
         if local.isCancelFact,
            let remoteFinish = remote.finishedChangedAt,
            let cancelAt = local.finishedChangedAt ?? localCancelledAt,
-           remoteFinish > cancelAt {
+           Self.finishBeatsCancel(remoteFinish, cancelAt: cancelAt) {
             return false
         }
         if BookRecordSyncer.isScalarless(local), !BookRecordSyncer.isScalarless(remote) {
@@ -1273,6 +1310,12 @@ actor SidecarStore: SidecarRemote {
     ///
     /// 真实 186 本取消后 pending 的 progress 就是 0：不能再用 `progress > 0` 当
     /// 门槛（复审阻断 A），`cancelled` 标记本身就是取消事实。
+    ///
+    /// 门槛口径与 `openingPendingVerdict` 对齐（新-N1）：`remote.progress >= 1`
+    /// 只对「普通 pending + 本机记录过取消状态」这条宽松范围成立。带 `cancelled`
+    /// 标记的 pending 是**显式取消事实**，服务器上一条 <1 的普通记录（另一台设备
+    /// 还没拉到取消时写下的旧阅读位置）不许把它抹掉——否则打开一次书就把取消事实
+    /// 从 pending 里改写没了，之后重试 / 推送出去的是非取消记录，记录层取消闭环断掉。
     static func preferCanceledPending(
         _ pending: PendingEdit?,
         remote: BookRecord,
@@ -1280,19 +1323,20 @@ actor SidecarStore: SidecarRemote {
     ) -> Bool {
         guard let pending else { return false }
         let local = pending.record
-        guard local.progress.isFinite, remote.progress.isFinite, remote.progress >= 1 else {
-            return false
-        }
-        // 取消事实优先；普通 pending 仍要求本机明确记录过取消状态（P0-2 的原来范围）。
+        guard local.progress.isFinite, remote.progress.isFinite else { return false }
+        // 取消事实优先；普通 pending 仍要求本机明确记录过取消状态（P0-2 的原来范围），
+        // 那条旧范围继续沿用「服务器还停在已完成」的门槛。
         if !local.isCancelFact {
-            guard let localCancelledAt, local.progress > 0, local.progress < 1 else {
+            guard remote.progress >= 1,
+                  let localCancelledAt, local.progress > 0, local.progress < 1 else {
                 return false
             }
         }
         // 取消事件时间：pending 自己带的取消时刻优先（跨启动不依赖 UserDefaults），
         // 其次才是本机已读完状态时间。服务器更晚的真实完成事件才让它赢。
         let cancelAt = local.finishedChangedAt ?? localCancelledAt
-        if let remoteFinish = remote.finishedChangedAt, let cancelAt, remoteFinish > cancelAt {
+        if let remoteFinish = remote.finishedChangedAt, let cancelAt,
+           Self.finishBeatsCancel(remoteFinish, cancelAt: cancelAt) {
             return false
         }
         return true
@@ -2412,7 +2456,7 @@ enum BookRecordSyncPlanner {
         // 完成事件（取消后真的重新读完）时，标量取本机，集合仍按并集。
         if local.isCancelFact, let localCancelAt = local.finishedChangedAt,
            !remote.isCancelFact,
-           remote.finishedChangedAt.map({ $0 <= localCancelAt }) ?? true {
+           remote.finishedChangedAt.map({ !SidecarStore.finishBeatsCancel($0, cancelAt: localCancelAt) }) ?? true {
             return .push(SidecarStore.merged(local: remote, remote: local))
         }
 
