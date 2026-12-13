@@ -123,7 +123,10 @@ struct LibraryView: View {
 
     private var collectionStore: ShelfCollectionStore {
         if showServer && isServerConfigured {
-            return ShelfCollectionStore(settings: server.settings, password: server.password)
+            // 收藏夹是用户在书库里点出来的：饱和时不能按自动路径拿空列表。
+            return UserSyncEntry.collectionStore(
+                settings: server.settings, password: server.password
+            )
         }
         return ShelfCollectionStore()
     }
@@ -224,7 +227,9 @@ struct LibraryView: View {
                         prompt: prompt,
                         onResolve: { choice in
                             Task {
-                                guard let outcome = await ReaderSyncCoordinator.shared
+                                // 用户刚在冲突面板上点了「用本机 / 用服务器」：
+                                // 整段链路按用户准入路径跑。
+                                guard let outcome = await UserSyncEntry
                                     .resolve(prompt, choice: choice) else { return }
                                 if let book = library.books.first(where: { $0.id == prompt.bookID }) {
                                     RecordSyncUI.applySynced(outcome, book: book, library: library)
@@ -912,7 +917,9 @@ private struct LibraryGridCell: View {
     private func requestManualSync() {
         guard sync.state(for: book) != .inProgress else { return }
         Task {
-            guard let outcome = await ReaderSyncCoordinator.shared.syncNow(book: book) else { return }
+            // 用户点了卡片上的「同步阅读记录」：按用户准入路径跑（饱和时不能回
+            // 「自动同步已暂停」）。
+            guard let outcome = await UserSyncEntry.syncNow(book: book) else { return }
             RecordSyncUI.applySynced(outcome, book: book, library: library)
         }
     }
@@ -1013,7 +1020,8 @@ private struct LibraryListRow: View {
     private func requestManualSync() {
         guard sync.state(for: book) != .inProgress else { return }
         Task {
-            guard let outcome = await ReaderSyncCoordinator.shared.syncNow(book: book) else { return }
+            // 列表行同样：用户点按，按用户准入路径跑。
+            guard let outcome = await UserSyncEntry.syncNow(book: book) else { return }
             RecordSyncUI.applySynced(outcome, book: book, library: library)
         }
     }

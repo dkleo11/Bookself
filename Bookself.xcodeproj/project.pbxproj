@@ -55,6 +55,8 @@
 		8FFEACE99ED1B77294439D2D /* BooksTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62233ADDDC336CE29FE319B9 /* BooksTheme.swift */; };
 		9146BB3E7F33A838E89FB18B /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75D002EB36BEC9FEF15D0753 /* SettingsView.swift */; };
 		91BAE927C3E51CE8262BAE2A /* ShelfCollectionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAEAFFBB01DEE84CBBFAB78B /* ShelfCollectionStore.swift */; };
+		E1A0B0030000000000000A02 /* UserSyncEntry.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1A0B0020000000000000A01 /* UserSyncEntry.swift */; };
+		E1A0B0030000000000000A04 /* UserSyncEntryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1A0B0020000000000000A03 /* UserSyncEntryTests.swift */; };
 		957A062D28BF343C69F57C25 /* IconBlue.png in Resources */ = {isa = PBXBuildFile; fileRef = F430B2466403983E18A9FE89 /* IconBlue.png */; };
 		98D0F763B85DE0C4B754B8D5 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D51ECA204744917B79F821A5 /* HomeView.swift */; };
 		9A6636747AF80AD1C6E6D6A7 /* ServerSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64B69BEB70776790D6A3CF71 /* ServerSettings.swift */; };
@@ -212,6 +214,8 @@
 		E3A0A80B38AB5161A3AA7E67 /* ReaderFontLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderFontLibrary.swift; sourceTree = "<group>"; };
 		E5CDB0C5974C5B003A68668B /* FolderRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderRoute.swift; sourceTree = "<group>"; };
 		EAEAFFBB01DEE84CBBFAB78B /* ShelfCollectionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShelfCollectionStore.swift; sourceTree = "<group>"; };
+		E1A0B0020000000000000A01 /* UserSyncEntry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserSyncEntry.swift; sourceTree = "<group>"; };
+		E1A0B0020000000000000A03 /* UserSyncEntryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserSyncEntryTests.swift; sourceTree = "<group>"; };
 		EED3F1CF76CBB584673874E1 /* BookDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookDetailView.swift; sourceTree = "<group>"; };
 		F430B2466403983E18A9FE89 /* IconBlue.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = IconBlue.png; sourceTree = "<group>"; };
 		F5F4FD6DBA02C4F641163F8B /* ReaderFontFace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderFontFace.swift; sourceTree = "<group>"; };
@@ -334,6 +338,7 @@
 				6AF5C781D8AF72470F54FAA6 /* RemoteMetadataExtractor.swift */,
 				F70F3E81A653EEDF5B81A214 /* ServerImportService.swift */,
 				EAEAFFBB01DEE84CBBFAB78B /* ShelfCollectionStore.swift */,
+				E1A0B0020000000000000A01 /* UserSyncEntry.swift */,
 				ABE8A4FE3B12668BC141E9CF /* SidecarStore.swift */,
 				317ED533478768D61609F1DF /* SMBClient.swift */,
 				B11C09136CE30FC1BFF88C50 /* UpdateChecker.swift */,
@@ -448,6 +453,7 @@
 				2E8448332A74BD8513F96C3D /* ShelfCollectionTests.swift */,
 				0FE3BC0A9AB8D80FC8B989C7 /* UpdateCheckerTests.swift */,
 				F86A80DC4411530BF2AC88D4 /* SMBClientConcurrencyTests.swift */,
+				E1A0B0020000000000000A03 /* UserSyncEntryTests.swift */,
 			);
 			path = BookselfTests;
 			sourceTree = "<group>";
@@ -628,6 +634,7 @@
 				46261E7058D7A50F8B10C6C5 /* ServerSharePickerView.swift in Sources */,
 				9146BB3E7F33A838E89FB18B /* SettingsView.swift in Sources */,
 				91BAE927C3E51CE8262BAE2A /* ShelfCollectionStore.swift in Sources */,
+				E1A0B0030000000000000A02 /* UserSyncEntry.swift in Sources */,
 				3670E577B55CA4B490CD1B2D /* SidecarStore.swift in Sources */,
 				EC4ABF01834926E9F89ACF6A /* UpdateChecker.swift in Sources */,
 				F8D0768FA39CAED4D8F179C0 /* UpdateLogic.swift in Sources */,
@@ -666,6 +673,7 @@
 				A43B6D4ED21FD053FCF44EC0 /* ShelfCollectionTests.swift in Sources */,
 				FFC300DF0AA3D150A7C9824D /* UpdateCheckerTests.swift in Sources */,
 				9ED129F18913D68E02752D82 /* SMBClientConcurrencyTests.swift in Sources */,
+				E1A0B0030000000000000A04 /* UserSyncEntryTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

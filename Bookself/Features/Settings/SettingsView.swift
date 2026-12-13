@@ -353,7 +353,9 @@ struct SettingsView: View {
                 readingTimeStatus = nil
                 Task {
                     defer { isSyncingReadingTime = false }
-                    let result = await ReaderSyncCoordinator.shared.syncReadingPlanNow(force: true)
+                    // 用户刚点的按钮：整段链路按用户准入路径跑（饱和时不能回
+                    // 「自动同步已暂停」，那是自动路径的提示）。
+                    let result = await UserSyncEntry.syncReadingPlanNow()
                     guard store.settings == settings else { return }
                     readingTimeStatus = result.success
                         ? "阅读计划已同步（\(readingPlan.dailyGoalMinutes) 分钟）"
@@ -502,7 +504,8 @@ struct SettingsView: View {
         guard store.settings.isConfigured else { return }
         planSyncDebounce = Task {
             do { try await Task.sleep(nanoseconds: 800_000_000) } catch { return }
-            _ = await ReaderSyncCoordinator.shared.syncReadingPlanNow(force: true)
+            // 用户刚改的目标：同样按用户准入路径上传（饱和时不该被自动闸门挡）。
+            _ = await UserSyncEntry.syncReadingPlanNow()
         }
     }
 

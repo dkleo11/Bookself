@@ -38,10 +38,11 @@ struct BookselfApp: App {
                 .preferredColorScheme(schemeFor(appearanceMode))
                 // 启动时异步同步一次服务器书库：本地缓存只存了上次看到的书架，
                 // 不刷新的话「服务器上新加的书」要等用户手动进设置页才会出现。
-                // 这是自动行为，不是用户点击：必须走自动准入路径（`.automatic`），
+                // 这是自动行为，不是用户点击：`LaunchRefresh.intent` 固定
+                // `.automatic`（单测 `testLaunchRefreshEntryStaysAutomatic` 锁死），
                 // 否则饱和时它不仅绕开自动恢复预算，还会给用户显示
                 // 「这是你手动发起的操作」这种与事实相反的提示（P2-B）。
-                .task { await library.refreshRemoteLibrary(intent: .automatic) }
+                .task { await LaunchRefresh.run(library: library) }
         }
     }
 
