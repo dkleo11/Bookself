@@ -681,7 +681,15 @@ final class LibraryStore: ObservableObject {
         if recordCancelled {
             let staleCancel: Bool
             if let knownStateAt {
-                staleCancel = stateEventAt.map { $0 > knownStateAt } == false
+                // P2-A（取消同秒必输）：侧车 / home 的时间戳只有整秒，这里原先用严格
+                // `>` —— 「同一秒内先记录下完成、随后的取消」会被服务器侧的整秒时间
+                // 判成「不更新」而静默输掉。取消侧按**整秒不早于即赢**：
+                // 「同秒」这一侧只有取消结果（幂等，重复到达写回同一事实，不会来回
+                // 翻），完成侧仍然要求严格更晚（见下方 staleHundredRecord 与
+                // SidecarStore.finishBeatsCancel），所以不能简单把 `>` 改成 `>=`。
+                staleCancel = stateEventAt.map {
+                    !SidecarStore.cancelNotStale($0, knownStateAt: knownStateAt)
+                } ?? true
             } else {
                 staleCancel = false
             }
@@ -709,7 +717,13 @@ final class LibraryStore: ObservableObject {
             }
             // 取消成为持久事实：用取消**事件**时间记录状态时间，绝不用同步时刻
             // Date() 伪造，否则另一台设备更晚的取消会被这条旧记录盖掉。
-            if let stateEventAt, stateEventAt != knownStateAt {
+            // 只在取消事件**严格更晚**（整秒）时推进：同一事件重复到达（侧车整秒
+            // 时间与本机亚秒时间同秒不等）不能把状态时间往回挪，那只会削弱后面
+            // 旧 100% 记录的陈旧判定。
+            if let stateEventAt,
+               knownStateAt.map({
+                   SidecarStore.stateEventOrder(stateEventAt, versus: $0) == .later
+               }) ?? true {
                 setFinishedStateDate(bookID, stateEventAt)
                 changed = true
             }
@@ -720,7 +734,12 @@ final class LibraryStore: ObservableObject {
         var staleHundredRecord = false
         if clamped >= 1, !recordCancelled, !books[idx].isFinished, let knownStateAt {
             if let recordFinishedAt {
-                staleHundredRecord = recordFinishedAt <= knownStateAt
+                // 完成侧必须**严格更晚**（整秒）才能推翻本机更晚的取消/状态：同秒并列
+                // 判陈旧，取消赢（P2-A）。这也是「不能把 `>` 全改 `>=`」的另一半——
+                // 同一份 1.0 每轮拉取都重新到达，等号成立就会无限反杀取消。
+                staleHundredRecord = !SidecarStore.finishBeatsCancel(
+                    recordFinishedAt, cancelAt: knownStateAt
+                )
             } else {
                 // 老侧车 / PDF 记录没有完成事件时间：兼容兜底是比较「取消时刻」与
                 // 记录写入时间——取消晚于记录写入（记录写在取消前）必定陈旧。
@@ -731,6 +750,28 @@ final class LibraryStore: ObservableObject {
         }
         if staleHundredRecord {
             // 打开书仍然要刷新「最近打开」，但旧 100% 的进度 / 页码一律不写。
+            if touchLastOpened {
+                books[idx].lastOpened = Date()
+                changed = true
+            }
+            guard changed else { return false }
+            save()
+            if books[idx].originResolved == .server {
+                Task { [weak self] in await self?.publishLocalHomeIndexChange() }
+                scheduleHomeSync()
+            }
+            return true
+        }
+
+        // ── 已读完 + 非取消的 <1 记录：进度闪回（P1-7）────────────────────────
+        // 本机已「已读完」时，一条 <1 的非取消记录只可能是别处写下的**旧阅读位置**
+        // （另一台设备改了记录、Footnote 迁移刷新了 mtime，都会让记录晚于本机的
+        // 完成事件到达）。直接写回就得到「50% + 已读完」的自相矛盾卡片，之后点
+        // 「取消已读完」的恢复落点也基于这个错进度。
+        // 完成状态只能由**取消事实**（recordCancelled）或 home 条目翻掉：没有
+        // 取消标记的 0 / 50% 记录不得翻徽标（`testPulledZeroProgressWithoutCancel
+        // DoesNotClearFinished`），所以这里既不写进度也不写页码，只允许刷新「最近打开」。
+        if books[idx].isFinished, clamped < 1, !recordCancelled {
             if touchLastOpened {
                 books[idx].lastOpened = Date()
                 changed = true
@@ -1495,7 +1536,15 @@ final class LibraryStore: ObservableObject {
             let knownState = finishedStateDate(book.id)
                 ?? (book.isFinished ? book.lastOpened : nil)
                 ?? .distantPast
-            let entryHasNewerState = stateStamp.map { $0 > knownState } ?? false
+            // P2-A：home.json 时间戳同样是整秒。取消（未读完条目）按「整秒不早于即赢」
+            // —— 同一秒内先写下已读完、随后取消，取消不能被 `>` 判成「不更新」；
+            // 已读完条目仍要求整秒**严格更晚**，否则同一份旧完成条目每轮合并都会
+            // 重新反杀取消（同一事件重复到达永不尽头）。
+            let entryHasNewerState = stateStamp.map { stamp in
+                entryFinished
+                    ? SidecarStore.stateEventOrder(stamp, versus: knownState) == .later
+                    : SidecarStore.stateEventOrder(stamp, versus: knownState) != .earlier
+            } ?? false
 
             // 1) 阅读位置：只接受比本机更晚打开的时间。
             if let opened = HomeTimestampParser.date(from: entry.lastOpened) {
@@ -1525,8 +1574,9 @@ final class LibraryStore: ObservableObject {
                 }
             }
 
-            // 2) 已读完状态：独立按 updatedAt 决胜，与本机已知状态修改时间比较。
-            if let stateStamp, stateStamp > knownState {
+            // 2) 已读完状态：独立按 updatedAt 决胜，与本机已知状态修改时间比较
+            //    （同秒口径见上面 `entryHasNewerState`）。
+            if let stateStamp, entryHasNewerState {
                 var effectiveEntry = entry
                 effectiveEntry.isFinished = entryFinished
                 if Self.keepsLocalResumeState(local: book, entry: effectiveEntry) {
