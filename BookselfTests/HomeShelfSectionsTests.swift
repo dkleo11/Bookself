@@ -9,26 +9,38 @@ import XCTest
 /// - 切换服务器三个服务器分区整组替换，本机分区不变；
 /// - home.json 存在但没有某本书的条目 → 视为「从未打开」，进待读；
 /// - home.json 里残留的已删除书条目直接忽略（点不开的书不能出现在首页）。
+@MainActor
 final class HomeShelfSectionsTests: XCTestCase {
 
     private let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-    private let finishedStateKey = "bookself.finishedStateAt"
-    private var savedFinishedState: [String: Any]?
+    private var tempDirectory: URL!
+    private var suiteName: String!
+    private var defaults: UserDefaults!
 
     override func setUp() {
         super.setUp()
-        // LibraryStore 把「已读完状态」的修改时间单独存 UserDefaults；
-        // 这些用例会触发写入，结束后恢复，避免污染同进程里的其它用例。
-        savedFinishedState = UserDefaults.standard.dictionary(forKey: finishedStateKey)
+        // 隔离：独立临时目录 + 独立 UserDefaults suite。本套件也会构造
+        // LibraryStore 并触发写盘，绝不能再落到宿主 App 的 library.json。
+        suiteName = "BookselfTests.HomeShelfSections.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)
+        tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HomeShelfSectionsTests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
     }
 
     override func tearDown() {
-        if let savedFinishedState {
-            UserDefaults.standard.set(savedFinishedState, forKey: finishedStateKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: finishedStateKey)
-        }
+        defaults?.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: tempDirectory)
         super.tearDown()
+    }
+
+    private func makeStore() -> LibraryStore {
+        let store = LibraryStore(
+            isolatedFileURL: tempDirectory.appendingPathComponent("library.json"),
+            defaults: defaults
+        )
+        store.cancelRecordWriter = { _, _, _ in }
+        return store
     }
 
     // MARK: - Fixtures
@@ -136,10 +148,14 @@ final class HomeShelfSectionsTests: XCTestCase {
     }
 
     func testHomeRecordFinishedStateWinsOverBookField() {
+        // 本机最后一次打开是 t0，远端完成状态写于 t0+120（之后本机没有再打开）：
+        // 本机书架快照的 isFinished=false 是旧值，首页 / 书库以记录为准。
+        // （本机仍在重读 0<progress<1 且最后打开不早于条目的冲突见 FinishedBadgeTests 的
+        // `testHomeShelfSectionsKeepLocalRereadingAgainstHundredEntry`。）
         let book = serverBook("本机未标完成", path: "/书.epub", identity: "id",
                               progress: 0.5, lastOpened: t0)
         let record = HomeIndex(books: [
-            entry(path: "/书.epub", progress: 1, lastOpened: t0,
+            entry(path: "/书.epub", progress: 1, lastOpened: t0.addingTimeInterval(120),
                   updatedAt: t0.addingTimeInterval(120), isFinished: true)
         ])
 
@@ -174,7 +190,7 @@ final class HomeShelfSectionsTests: XCTestCase {
         local.progress = 0.3
         local.lastOpened = t0
 
-        let store = LibraryStore()
+        let store = makeStore()
         store.books = [aContinue, aUnread, bFinished, bUnread, local]
 
         // 与 activeServerChanged() 相同的链路：读这台服务器的离线镜像 + 书架快照并发布。
@@ -302,7 +318,7 @@ final class HomeShelfSectionsTests: XCTestCase {
         try JSONEncoder().encode(mirror).write(to: url, options: .atomic)
         defer { try? FileManager.default.removeItem(at: url) }
 
-        let store = LibraryStore()
+        let store = makeStore()
         // 不塞书架书：用镜像单独验证「读的是这台的离线镜像」这条链路，
         // 也避免派生落库回写真实 library.json。
         store.books = []

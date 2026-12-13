@@ -887,6 +887,278 @@ final class RecordSyncCoreTests: XCTestCase {
         XCTAssertEqual(SidecarStore.openingRecord(local: nil, remote: remote), remote)
     }
 
+    /// P0-2：本机刚取消已读完后写出的 <1 pending，必须压过服务器还残留的旧 1.0
+    /// 标量；书签等集合仍按并集合并。普通翻页 pending 不受影响（见上一条用例）。
+    func testOpeningRecordForPendingPrefersCanceledProgress() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let localBookmark = bookmark(UUID(), page: 2)
+        var local = record(
+            progress: 0.42, page: nil, locator: nil,
+            bookmarks: [localBookmark],
+            updatedAt: cancelAt
+        )
+        local.finishedChangedAt = cancelAt
+        let pending = PendingEdit(
+            record: local,
+            reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        // 服务器旧 1.0：延迟推送时 updatedAt 可能更晚，但只有写入时间、没有事件时间。
+        var remote = record(progress: 1.0, page: 100, locator: "ep:last")
+        remote.updatedAt = cancelAt.addingTimeInterval(600)
+
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: remote, localCancelledAt: cancelAt
+        )
+        XCTAssertEqual(opened.progress, 0.42, accuracy: 1e-9,
+                       "取消 pending 的 <1 进度不能被服务器旧 1.0 覆盖")
+        XCTAssertNil(opened.page, "旧末页页码必须丢弃")
+        XCTAssertNil(opened.locator, "旧末页 locator 必须丢弃")
+        XCTAssertEqual(opened.bookmarks.map(\.id), [localBookmark.id], "本机书签不能丢")
+        XCTAssertEqual(opened.finishedChangedAt, cancelAt)
+    }
+
+    /// 没有本机取消状态（普通翻页 pending）：维持「服务器优先」，pending 只并集合。
+    func testOpeningRecordForPendingKeepsServerWithoutCancelState() {
+        let local = record(progress: 0.2, page: 2, locator: "ep:ch3:0",
+                           updatedAt: Date(timeIntervalSince1970: 900))
+        let remote = record(progress: 0.5, page: 25, locator: "ep:ch5:0",
+                            updatedAt: Date(timeIntervalSince1970: 100))
+        let pending = PendingEdit(record: local, reason: "阅读器保存，等待同步", stagedAt: local.updatedAt)
+
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: remote, localCancelledAt: nil
+        )
+        XCTAssertEqual(opened.progress, 0.5)
+        XCTAssertEqual(opened.page, 25)
+        XCTAssertEqual(opened.locator, "ep:ch5:0")
+    }
+
+    /// 服务器记录带着比本机取消更晚的真实完成事件时间：另一台设备取消后又确实
+    /// 读完了，服务器赢，不能拿本机旧取消把新的完成压回去（P1-2）。
+    func testOpeningRecordForPendingYieldsToNewerRemoteFinishEvent() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_000)
+        var local = record(progress: 0.4, page: nil, updatedAt: cancelAt)
+        local.finishedChangedAt = cancelAt
+        let pending = PendingEdit(
+            record: local,
+            reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        var remote = record(progress: 1.0, page: 100)
+        remote.finishedChangedAt = cancelAt.addingTimeInterval(60)
+        remote.updatedAt = cancelAt.addingTimeInterval(60)
+
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: remote, localCancelledAt: cancelAt
+        )
+        XCTAssertEqual(opened.progress, 1.0, "更晚的真实完成事件必须赢")
+        XCTAssertEqual(opened.page, 100)
+    }
+
+    /// 复审阻断 A：真实 186 本取消后 progress=0。取消 pending 带 `cancelled` 标记
+    /// 与事件时间，即使 0 进度也必须是「取消事实」，压过服务器旧 1.0。
+    func testOpeningRecordForPendingPrefersZeroProgressCancelFact() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_100)
+        var local = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        local.cancelled = true
+        local.finishedChangedAt = cancelAt
+        let pending = PendingEdit(
+            record: local,
+            reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        // 服务器旧 1.0：延迟推送，updatedAt 还晚于取消，但没有完成事件时间。
+        var remote = record(progress: 1.0, page: 100, locator: "ep:last")
+        remote.updatedAt = cancelAt.addingTimeInterval(600)
+
+        XCTAssertTrue(
+            SidecarStore.preferCanceledPending(pending, remote: remote, localCancelledAt: nil),
+            "取消事实不依赖 UserDefaults 的取消时间也能成立"
+        )
+        let opened = SidecarStore.openingRecordForPending(
+            pending, remote: remote, localCancelledAt: nil
+        )
+        XCTAssertEqual(opened.progress, 0, accuracy: 1e-9,
+                       "0 进度的取消 pending 不能被服务器旧 1.0 覆盖")
+        XCTAssertNil(opened.page, "旧末页页码必须丢弃")
+        XCTAssertNil(opened.locator, "旧末页 locator 必须丢弃")
+        XCTAssertTrue(opened.isCancelFact, "取消事实必须随标量保留")
+        XCTAssertEqual(opened.finishedChangedAt, cancelAt)
+    }
+
+    /// 复审阻断 A：取消事实不是「空毒记录」。retryPending 不能 clearPending 丢弃，
+    /// 必须把它推成服务器记录（progress 0 也照推）。
+    func testRetryPendingKeepsZeroProgressCancelFact() async {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_200)
+        var cancel = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        cancel.cancelled = true
+        cancel.finishedChangedAt = cancelAt
+        XCTAssertFalse(BookRecordSyncer.isScalarless(cancel),
+                       "0 进度 + 取消标记不是空记录")
+
+        let remote = FakeRemote(
+            current: record(progress: 1.0, page: 100, locator: "ep:last",
+                            updatedAt: cancelAt.addingTimeInterval(-600))
+        )
+        let meta = MemMeta()
+        meta.pendings["key"] = PendingEdit(
+            record: cancel, reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        let syncer = makeSyncer(remote, meta)
+
+        let outcome = await syncer.retryPending(bookKey: "key")
+        guard case let .synchronized(result, wroteRemote) = outcome else {
+            return XCTFail("取消事实 pending 必须推送成功，实际：\(outcome)")
+        }
+        XCTAssertTrue(wroteRemote)
+        XCTAssertEqual(result.progress, 0, accuracy: 1e-9)
+        XCTAssertTrue(result.isCancelFact)
+        XCTAssertEqual(result.finishedChangedAt, cancelAt)
+
+        let saved = await remote.current
+        XCTAssertEqual(saved?.progress ?? -1, 0, accuracy: 1e-9,
+                       "服务器记录必须落成取消事实，而不是被旧 1.0 回填")
+        XCTAssertTrue(saved?.isCancelFact ?? false)
+        XCTAssertEqual(saved?.finishedChangedAt, cancelAt)
+        XCTAssertNil(meta.pendings["key"], "推送成功后清 pending（事实已在服务器）")
+        XCTAssertEqual(meta.bases["key"]?.isCancelFact ?? false, true, "baseline 也必须是取消事实")
+    }
+
+    /// 复审阻断 A（直写路径）：服务器时钟领先时，LWW 不能把取消事实换回旧 1.0。
+    func testDirectSaveLWWKeepsCancelFactAgainstOlderHundred() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_300)
+        var local = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        local.cancelled = true
+        local.finishedChangedAt = cancelAt
+        var remote = record(progress: 1.0, page: 100, locator: "ep:last",
+                            updatedAt: cancelAt.addingTimeInterval(600))
+        let saved = SidecarStore.recordForSave(local: local, remote: remote)
+        XCTAssertEqual(saved.progress, 0, accuracy: 1e-9,
+                       "取消事实不能被写入时间更晚的旧 1.0 换回")
+        XCTAssertTrue(saved.isCancelFact)
+        XCTAssertEqual(saved.finishedChangedAt, cancelAt)
+    }
+
+    /// 复审 4 P1-1：同步规划器也要把取消事实当不可被 `.pull` 覆盖的本地事实。
+    /// 服务器旧 1.0 的 `updatedAt` 更晚（时钟领先 / 延迟推送）时，`recordForSave`
+    /// 的直写短路管不到主保存路径（`plan → saveRecordPreferScalars`）：
+    /// 旧实现会 `.pull(remote)` 并清掉取消 pending，取消事实从记录层消失。
+    func testPlannerCancelPendingIsNotPulledByLaterServerTimestamp() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_500)
+        var local = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        local.cancelled = true
+        local.finishedChangedAt = cancelAt
+        // 取消前写出的旧 1.0，所在设备时钟更快：updatedAt 比取消晚一小时，没有事件时间。
+        let remote = record(progress: 1.0, page: 100, locator: "ep:last",
+                            updatedAt: cancelAt.addingTimeInterval(3600))
+
+        let plan = BookRecordSyncPlanner.plan(local: local, remote: remote, base: nil)
+        guard case let .push(pushed) = plan else {
+            return XCTFail("取消 pending 不能被时钟领先的旧 1.0 拉掉；实际决策：\(plan)")
+        }
+        XCTAssertEqual(pushed.progress, 0, accuracy: 1e-9)
+        XCTAssertTrue(pushed.isCancelFact, "推送的记录必须保留取消事实")
+        XCTAssertEqual(pushed.finishedChangedAt, cancelAt, "取消事件时间必须原样保留")
+    }
+
+    /// 复审 4 P1-1 的反面：服务器带**更晚**的完成事件时间 = 取消后真的重新读完，
+    /// 这时不能被取消短路扣下，必须按正常裁决拉取服务器。
+    func testPlannerCancelPendingYieldsToNewerRemoteFinish() {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_500)
+        var local = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        local.cancelled = true
+        local.finishedChangedAt = cancelAt
+        var remote = record(progress: 1.0, page: 100, locator: "ep:last",
+                            updatedAt: cancelAt.addingTimeInterval(3600))
+        remote.finishedChangedAt = cancelAt.addingTimeInterval(600)
+
+        let plan = BookRecordSyncPlanner.plan(local: local, remote: remote, base: nil)
+        guard case let .pull(pulled) = plan else {
+            return XCTFail("更晚的真实重读完必须按正常裁决拉取；实际决策：\(plan)")
+        }
+        XCTAssertEqual(pulled.progress, 1.0, accuracy: 1e-9)
+        XCTAssertFalse(pulled.isCancelFact)
+        XCTAssertEqual(pulled.finishedChangedAt, cancelAt.addingTimeInterval(600))
+    }
+
+    /// 复审 4 P1-1 走真实 syncer：取消 pending + 服务器旧 1.0 的 updatedAt 更晚，
+    /// retryPending 必须把取消事实推上去，pending 清掉但事实留在服务器与基线。
+    func testRetryPendingCancelFactSurvivesServerTimestampSkew() async {
+        let cancelAt = Date(timeIntervalSince1970: 1_700_000_500)
+        var cancel = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
+        cancel.cancelled = true
+        cancel.finishedChangedAt = cancelAt
+        let remote = FakeRemote(
+            current: record(progress: 1.0, page: 100, locator: "ep:last",
+                            updatedAt: cancelAt.addingTimeInterval(3600))
+        )
+        let meta = MemMeta()
+        meta.pendings["key"] = PendingEdit(
+            record: cancel, reason: ReaderSyncCoordinator.cancelPendingReason,
+            stagedAt: cancelAt
+        )
+        let syncer = makeSyncer(remote, meta)
+
+        let outcome = await syncer.retryPending(bookKey: "key")
+        guard case let .synchronized(result, wroteRemote) = outcome else {
+            return XCTFail("取消事实 pending 必须推送成功，实际：\(outcome)")
+        }
+        XCTAssertTrue(wroteRemote)
+        XCTAssertEqual(result.progress, 0, accuracy: 1e-9)
+        XCTAssertTrue(result.isCancelFact)
+
+        let saved = await remote.current
+        XCTAssertEqual(saved?.progress ?? -1, 0, accuracy: 1e-9,
+                       "服务器记录必须落成取消事实，而不是被时钟领先的旧 1.0 换回")
+        XCTAssertTrue(saved?.isCancelFact ?? false)
+        XCTAssertEqual(saved?.finishedChangedAt, cancelAt)
+        XCTAssertNil(meta.pendings["key"], "取消 pending 不能被时钟领先的旧 1.0 拉掉")
+        XCTAssertEqual(meta.bases["key"]?.isCancelFact ?? false, true,
+                       "基线也必须是取消事实，下一轮才不会再判 pull")
+    }
+
+    /// P1-2：performReaderSave 必须保留调用方给的取消 reason 与完成事件时间，
+    /// 远端延迟写入的 updatedAt 不能替换掉本机取消事件时间。
+    @MainActor
+    func testReaderSavePreservesCancelPendingReasonAndFinishEventTime() async {
+        let meta = MemMeta()
+        let cancelAt = Date(timeIntervalSince1970: 1_900_000)
+        var remote = BookRecord(bookKey: "k", relativePath: "/书.epub", title: "书",
+                                progress: 1.0, page: 100)
+        remote.updatedAt = cancelAt.addingTimeInterval(600)
+        var synced: BookRecord?
+
+        _ = await ReaderSyncCoordinator.performReaderSave(
+            key: "k",
+            relativePath: "/书.epub",
+            title: "书",
+            meta: meta,
+            pendingReason: ReaderSyncCoordinator.cancelPendingReason,
+            mutate: { record in
+                record.progress = 0.42
+                record.page = nil
+                record.locator = nil
+                record.finishedChangedAt = cancelAt
+            },
+            loadRemote: { remote },
+            onPendingStaged: {},
+            sync: { record in
+                synced = record
+                return .pending(record: record, reason: "离线")
+            }
+        )
+
+        XCTAssertEqual(meta.readPending("k")?.reason, ReaderSyncCoordinator.cancelPendingReason,
+                       "取消 pending 的 reason 不能被二阶段合并冲掉")
+        XCTAssertEqual(meta.readPending("k")?.record.progress ?? -1, 0.42, accuracy: 1e-9)
+        XCTAssertEqual(meta.readPending("k")?.record.finishedChangedAt, cancelAt)
+        XCTAssertEqual(synced?.progress ?? -1, 0.42, accuracy: 1e-9)
+        XCTAssertEqual(synced?.finishedChangedAt, cancelAt,
+                       "远端集合合并后仍要保留取消事件时间，而不是延迟写入时间")
+    }
+
     /// 标注删除墓碑同样参与合并：服务器权威只作用于标量，集合仍按并集 + 墓碑。
     func testOpeningRecordKeepsDeletionTombstones() {
         let highlightID = UUID()
@@ -1375,7 +1647,17 @@ final class CriticalFixRegressionTests: XCTestCase {
 
     @MainActor
     func testLegacyServerBooksBelongOnlyToRememberedListing() {
-        let defaults = UserDefaults.standard
+        // 隔离：这个用例以前用 `LibraryStore()` 默认实例（读真实 library.json），
+        // 全量跑测试时属于潜在的宿主数据污染源。改用独立 suite + 临时文件。
+        let suiteName = "BookselfTests.RecordSyncLegacy.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RecordSyncLegacy-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDirectory)
+        }
         let folderKey = "bookself.lastRemoteFolderPath"
         let endpointKey = "bookself.lastRemoteEndpoint"
         let oldFolder = defaults.string(forKey: folderKey)
@@ -1395,7 +1677,10 @@ final class CriticalFixRegressionTests: XCTestCase {
         defaults.set(SMBClient.normalizedPath(settings.folderPath), forKey: folderKey)
         defaults.set(settings.serverURLText.trimmingCharacters(in: .whitespacesAndNewlines), forKey: endpointKey)
 
-        let store = LibraryStore()
+        let store = LibraryStore(
+            isolatedFileURL: tempDirectory.appendingPathComponent("library.json"),
+            defaults: defaults
+        )
         let identity = ReaderSyncCoordinator.identity(for: settings)
 
         var legacyBook = Book(title: "旧书", author: "")

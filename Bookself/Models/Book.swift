@@ -101,7 +101,17 @@ struct Book: Identifiable, Codable, Hashable {
         // 直接 Int(NaN) 会崩，这里先夹到合法区间。
         let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
         if clamped <= 0 { return "未读" }
-        return "\(Int((clamped * 100).rounded()))%"
+        // 有进度但不足 0.5%（0 < progress < 0.005）时显示「<1%」，与 Android
+        // `Book.progressText` 的 `<1%` 对齐：四舍五入会得到 0%，真实书库有 9 本
+        // 会被误显示成「0%」（复审 P2-1）。0.005 本身四舍五入是 1%，不进这里。
+        if clamped < 0.005 { return "<1%" }
+        // 只对「接近 100% 但还没进已读完区」特判：0.995–0.999 的四舍五入会让用户
+        // 看到「100% 却不算读完」的矛盾，统一显示 99%。其余仍按四舍五入，与
+        // Android `Book.progressText` 一致——全局向下取整会让真实书库 40 本与
+        // Android 差 1%、14 本显示成「0%」（复审 P2-1）。
+        if clamped >= 0.995 { return "99%" }
+        let percent = Int((clamped * 100).rounded())
+        return "\(percent)%"
     }
 }
 

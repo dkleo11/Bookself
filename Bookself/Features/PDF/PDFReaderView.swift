@@ -65,6 +65,9 @@ struct PDFReaderView: View {
         // 沉浸时连状态栏一起收起，整屏只剩阅读内容。
         .statusBarHidden(controller.isChromeHidden)
         .task {
+            controller.localCancelledAt = book.isFinished
+                ? nil
+                : library.finishedStateChangeDate(for: book.id)
             await controller.load()
         }
         .onAppear {

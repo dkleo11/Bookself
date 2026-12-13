@@ -9,6 +9,36 @@ import UIKit
 @MainActor
 final class IOSHomeP2Tests: XCTestCase {
 
+    private var tempDirectory: URL!
+    private var suiteName: String!
+    private var defaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        // 隔离：本套件的 LibraryStore 用例（尤其批量落盘）绝不能再写宿主 App
+        // 的 Documents/library.json。独立临时文件 + 独立 UserDefaults suite。
+        suiteName = "BookselfTests.IOSHomeP2.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)
+        tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IOSHomeP2Tests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        defaults?.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: tempDirectory)
+        super.tearDown()
+    }
+
+    private func makeStore() -> LibraryStore {
+        let store = LibraryStore(
+            isolatedFileURL: tempDirectory.appendingPathComponent("library.json"),
+            defaults: defaults
+        )
+        store.cancelRecordWriter = { _, _, _ in }
+        return store
+    }
+
     // MARK: - P2-3 首页发布乱序
 
     /// 先发起、后完成的慢任务不能用旧 snapshot 盖掉后发起、先完成的新结果。
@@ -204,12 +234,12 @@ final class IOSHomeP2Tests: XCTestCase {
 
     /// 批量 apply 期间磁盘内容不变，出批后一次写入全部改动。
     func testBatchUpdatePersistsOnlyOnceAtEnd() throws {
-        let store = LibraryStore()
+        let store = makeStore()
         store.books = Book.samples
         XCTAssertGreaterThanOrEqual(store.books.count, 2)
 
-        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("library.json")
+        // 隔离 store 的临时文件：不再读宿主 App 真实 library.json。
+        let url = store.fileURL
         let before = try? Data(contentsOf: url)
 
         store.beginBatchUpdate()
@@ -326,7 +356,7 @@ final class IOSHomeP2Tests: XCTestCase {
 
     /// 未读完 → 已读完：记录完成前进度、进度置 1、文案变「已读完」。
     func testMarkFinishedSnapshotsProgressAndSetsFinished() {
-        let store = LibraryStore()
+        let store = makeStore()
         var book = Book(title: "尾程测试", author: "作者", progress: 0.9)
         book.id = UUID()
         store.books = [book]
@@ -343,7 +373,7 @@ final class IOSHomeP2Tests: XCTestCase {
 
     /// 重复调用必须幂等：不覆盖 progressBeforeFinish，也不改回其他状态。
     func testMarkFinishedIsIdempotent() {
-        let store = LibraryStore()
+        let store = makeStore()
         var book = Book(title: "幂等测试", author: "作者", progress: 0.88)
         book.id = UUID()
         store.books = [book]
@@ -361,7 +391,7 @@ final class IOSHomeP2Tests: XCTestCase {
 
     /// 已经读完的书再调用：原样返回，保留原来的 progress / progressBeforeFinish。
     func testMarkFinishedLeavesAlreadyFinishedBookUntouched() {
-        let store = LibraryStore()
+        let store = makeStore()
         var book = Book(title: "已读完测试", author: "作者", progress: 0.55,
                         isFinished: true, progressBeforeFinish: 0.55)
         book.id = UUID()
