@@ -342,6 +342,8 @@ final class LibraryStore: ObservableObject {
     /// 同一时刻只允许一次远程刷新，两次 list 交叉返回会互相覆盖 books。
     private var isRefreshing = false
     private var pendingRefresh = false
+    /// 被挡下的那次刷新是不是用户操作（决定重跑走哪条准入路径，见 `RefreshIntent`）。
+    private var pendingRefreshUserInitiated = false
     /// 封面提取任务（一次只跑一条，避免重复读同一个 EPUB）。
     private var coverTask: Task<Void, Never>?
     /// 「服务器成功返回 0 本书」的连续次数（见 `RemoteShelfEmptyListingGuard`）。
@@ -733,13 +735,29 @@ final class LibraryStore: ObservableObject {
 
     // MARK: Remote library
 
+    /// 书库刷新的两种准入路径（P2-B）。
+    ///
+    /// 两者共用同一条刷新链路，但饱和（退役箱触顶）后的恢复闸对它们的口径完全不同：
+    /// - `.userAction`：`allowedUser`，不受自动恢复预算/节流限制 —— 用户此刻正在等这份列表；
+    /// - `.automatic`：走自动路径 —— 启动时的后台刷新不是用户点击，既不该显示
+    ///   「这是你手动发起的操作」这种与事实相反的提示，也不该绕开自动恢复预算。
+    enum RefreshIntent: Equatable {
+        /// 启动 / 被动刷新：自动路径。
+        case automatic
+        /// 下拉刷新 / 设置保存 / 首页重试 / 立即同步：用户显式操作。
+        case userAction
+
+        var userInitiated: Bool { self == .userAction }
+    }
+
     /// Connects to the configured SMB server and **merges** the EPUB/PDF files found
     /// in the chosen books folder into the shelf.
     ///
     /// 合并而不是替换：本机导入的书（`originResolved == .local`）永远保留，
     /// 只有 server 组会被这一次列出的结果替换。服务器文件夹暂时为空 / 被清空时
     /// 也不会连本机书一起清掉。
-    func refreshRemoteLibrary() async {
+    func refreshRemoteLibrary(intent: RefreshIntent = .userAction) async {
+        let userInitiated = intent.userInitiated
         let settingsStore = ServerSettingsStore.shared
         let settings = settingsStore.settings
         guard settings.isConfigured else {
@@ -750,6 +768,7 @@ final class LibraryStore: ObservableObject {
         adoptLegacyServerIdentity()
         guard !isRefreshing else {
             pendingRefresh = true
+            pendingRefreshUserInitiated = pendingRefreshUserInitiated || userInitiated
             return
         }
         isRefreshing = true
@@ -757,15 +776,26 @@ final class LibraryStore: ObservableObject {
             isRefreshing = false
             if pendingRefresh {
                 pendingRefresh = false
-                Task { await refreshRemoteLibrary() }
+                let rerunUserInitiated = pendingRefreshUserInitiated
+                pendingRefreshUserInitiated = false
+                Task {
+                    await refreshRemoteLibrary(
+                        intent: rerunUserInitiated ? .userAction : .automatic
+                    )
+                }
             }
         }
         remoteState = .loading
 
         do {
             let listStart = CFAbsoluteTimeGetCurrent()
-            let client = SMBClient(settings: settings, password: settingsStore.password)
-            let entries = try await RemoteLibrary(client: client, folderPath: settings.folderPath).listBooks()
+            let client = SMBClient(
+                settings: settings, password: settingsStore.password,
+                userInitiatedByDefault: userInitiated
+            )
+            let entries = try await RemoteLibrary(
+                client: client, folderPath: settings.folderPath, userInitiated: userInitiated
+            ).listBooks()
             #if DEBUG
             perfLog("refreshRemote list", listStart)
             #endif
@@ -839,7 +869,9 @@ final class LibraryStore: ObservableObject {
             perfLog("refreshRemote publishLocalHomeIndex", publishStart)
             #endif
             // 首页内容记录：拉取服务器上的最近阅读并按 lastOpened 合并。
-            scheduleHomeSync(delay: 0.5)
+            // 用户刚点完刷新时，这条 0.5s 后的子步骤也必须是用户路径，否则饱和态下
+            // 它会被自动闸门挡住、静默失败（P1-2 的 home.json 子步骤）。
+            scheduleHomeSync(delay: 0.5, userInitiated: userInitiated)
         } catch {
             remoteState = settingsStore.settings == settings ? .failed(error.localizedDescription) : .idle
         }
@@ -850,7 +882,10 @@ final class LibraryStore: ObservableObject {
     /// 最近阅读跨端同步：把「打开时间 + 当时进度」写进服务器的
     /// `<图书文件夹>/.bookself/home.json`，并在本机 `Records/Home/` 留离线镜像。
     /// 阅读器每翻一页都会 markOpened，这里用 3 秒防抖合并成一次写入。
-    private func scheduleHomeSync(delay: TimeInterval = 3) {
+    ///
+    /// `userInitiated`：由用户显式刷新触发的补写（`refreshRemoteLibrary` 成功后的
+    /// 0.5s 子步骤）走用户路径；翻页 / 本地导入这类自动行为保持 false。
+    private func scheduleHomeSync(delay: TimeInterval = 3, userInitiated: Bool = false) {
         homeSyncTask?.cancel()
         let settings = ServerSettingsStore.shared.settings
         let identity = ReaderSyncCoordinator.identity(for: settings)
@@ -862,7 +897,12 @@ final class LibraryStore: ObservableObject {
             }
             guard !Task.isCancelled, let self else { return }
             // 写入放到独立任务：下一次翻页只取消防抖计时，不会中断正在进行的 SMB 写。
-            Task { _ = await self.syncHomeIndex(settings: settings, identity: identity, password: password) }
+            Task {
+                _ = await self.syncHomeIndex(
+                    settings: settings, identity: identity, password: password,
+                    userInitiated: userInitiated
+                )
+            }
         }
     }
 
@@ -870,7 +910,7 @@ final class LibraryStore: ObservableObject {
     /// 返回服务器上读到的原始 home（供「哪些书被另一台设备更新过」筛选记录候选）
     /// 以及是否完成（离线 / 配置改变时为 false）。
     @discardableResult
-    func syncHomeIndexNow() async -> (server: HomeIndex?, completed: Bool) {
+    func syncHomeIndexNow(userInitiated: Bool = false) async -> (server: HomeIndex?, completed: Bool) {
         homeSyncTask?.cancel()
         homeSyncTask = nil
         let settingsStore = ServerSettingsStore.shared
@@ -878,13 +918,17 @@ final class LibraryStore: ObservableObject {
         let identity = ReaderSyncCoordinator.identity(for: settings)
         guard settings.isConfigured, !identity.isEmpty else { return (nil, false) }
         let password = settingsStore.password(for: settings)
-        return await syncHomeIndex(settings: settings, identity: identity, password: password)
+        return await syncHomeIndex(
+            settings: settings, identity: identity, password: password,
+            userInitiated: userInitiated
+        )
     }
 
     private func syncHomeIndex(
         settings: ServerSettings,
         identity: String,
-        password: String
+        password: String,
+        userInitiated: Bool = false
     ) async -> (server: HomeIndex?, completed: Bool) {
         // 发起后切换了服务器：这份结果作废，绝不写到新服务器。
         guard ReaderSyncCoordinator.identity(for: ServerSettingsStore.shared.settings) == identity else {
@@ -892,7 +936,10 @@ final class LibraryStore: ObservableObject {
         }
         let folder = SMBClient.normalizedPath(settings.folderPath)
         let remoteStore = SidecarStore(
-            client: SMBClient(settings: settings, password: password),
+            client: SMBClient(
+                settings: settings, password: password,
+                userInitiatedByDefault: userInitiated
+            ),
             folderPath: folder
         )
         // 发布序号在两个阶段各自「开始前」领：慢合并的结果不能盖掉后发起的快结果。

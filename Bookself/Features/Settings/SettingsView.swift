@@ -476,7 +476,11 @@ struct SettingsView: View {
             return
         }
         Task {
-            let report = await ReaderSyncCoordinator.shared.fullSync(library: library)
+            // 「立即同步」/「从服务器刷新书库」都是用户刚点的：整条链路按用户准入路径跑，
+            // 否则饱和时只有第一步（书库列表）成功，后面步骤全被自动闸门挡回来。
+            let report = await ReaderSyncCoordinator.shared.fullSync(
+                library: library, userInitiated: true
+            )
             if report.isBusy {
                 folderMessage = "正在同步，请稍候"
                 folderMessageIsError = false

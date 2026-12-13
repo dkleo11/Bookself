@@ -372,6 +372,13 @@ final class CandidatePortVeto: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 端口恢复后清掉否决：一次真实成功的建连就是最强证据，不必再等 TTL 到点。
+    func clear(host: String, port: Int) {
+        lock.lock()
+        entries[Self.key(host: host, port: port)] = nil
+        lock.unlock()
+    }
+
     func isVetoed(host: String, port: Int, now: Date = Date()) -> Bool {
         let key = Self.key(host: host, port: port)
         lock.lock()
@@ -555,6 +562,13 @@ private final class RetiredConnectionBin: @unchecked Sendable {
         nextAutoRecoveryAt = nil
         lock.unlock()
     }
+
+    /// 仅测试：读过多少次「自动恢复尝试」预算（用户路径不得扣这个预算）。
+    var autoRecoveryAttemptsSnapshot: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return autoRecoveryAttempts
+    }
     #endif
 }
 
@@ -642,6 +656,21 @@ actor SMBClient {
         for index in 0..<count {
             RetiredConnectionBin.shared.hold(NSObject(), reason: "test-fill-\(index)")
         }
+    }
+
+    /// 仅测试：自动恢复预算的当前消耗（断言「用户路径不扣自动预算」）。
+    static var autoRecoveryAttemptsForTesting: Int {
+        RetiredConnectionBin.shared.autoRecoveryAttemptsSnapshot
+    }
+
+    /// 仅测试：把某个自定义端口打进否决缓存（模拟 10 分钟内的黑洞/握手失败）。
+    static func vetoCandidatePortForTesting(host: String, port: Int) {
+        CandidatePortVeto.shared.veto(host: host, port: port)
+    }
+
+    /// 仅测试：该自定义端口当前是否处于否决期。
+    static func isCandidatePortVetoedForTesting(host: String, port: Int) -> Bool {
+        CandidatePortVeto.shared.isVetoed(host: host, port: port)
     }
     #endif
 
@@ -806,7 +835,9 @@ actor SMBClient {
 
         lastAttemptKey = key
         let id = UUID()
-        let task = Task { try await self.openConnection(key: key) }
+        let task = Task {
+            try await self.openConnection(key: key, userInitiated: userInitiated)
+        }
         pendingConnect = (id, key, task)
         defer {
             if pendingConnect?.id == id { pendingConnect = nil }
@@ -825,17 +856,28 @@ actor SMBClient {
     /// 连接完全正常的用户也会**每 30 秒泄漏一条**退役会话（≈16 分钟填满 32 条）。
     /// 预检不构造 manager，失败也不进退役箱；被否决的端口写进 `CandidatePortVeto`
     /// （TTL 内不再尝试），既不再泄漏也不再让每次尝试白等一个超时。
-    private func openConnection(key: ConnectionKey) async throws {
+    ///
+    /// `userInitiated`：用户显式操作（设置页「测试连接」/ 重新保存设置 / 立即同步）
+    /// 跳过否决缓存——他自己刚修好 NAS，不该被我们 10 分钟前的缓存挡住；仍然保留
+    /// 2 秒 TCP 预检，黑洞端口不会又白等 20 秒超时。
+    private func openConnection(key: ConnectionKey, userInitiated: Bool) async throws {
         let candidates = Self.candidateURLs(host: key.host, port: key.port)
         guard !candidates.isEmpty else {
             throw SMBClientError.connectionFailed("服务器地址格式不对，请填 IP 或主机名（如 192.168.1.20）")
         }
 
         var failure: SMBClientError?
+        /// 这次**真的**对自定义端口发起过建连（构造了 manager 并 connectShare）。
+        /// 错误文案必须据此区分「试过但没成」与「否决期内根本没试」——旧文案
+        /// 一律说「已尝试端口 X」，在被否决时是假话。
+        var attemptedCustomPort = false
         for url in candidates {
             // 自定义端口预检/否决：只对「非 445 + 有回退候选」生效，默认端口不探测。
-            if let candidatePort = url.port, candidatePort != 445, candidates.count > 1 {
-                guard await candidateSurvivesPrecheck(host: key.host, port: candidatePort) else {
+            let customPort: Int? = url.port.flatMap { $0 == 445 ? nil : $0 }
+            if let candidatePort = customPort, candidates.count > 1 {
+                guard await candidateSurvivesPrecheck(
+                    host: key.host, port: candidatePort, userInitiated: userInitiated
+                ) else {
                     continue
                 }
             }
@@ -847,9 +889,14 @@ actor SMBClient {
                 failure = .connectionFailed("无法创建到 \(key.host) 的 SMB 连接")
                 continue
             }
+            if customPort != nil { attemptedCustomPort = true }
             newManager.timeout = connectTimeout
             do {
                 try await connectionHooks.connectShare(newManager, key.share)
+                // 端口通了：之前那条否决记录已失效，别让它再挡下一次自动同步。
+                if let candidatePort = customPort {
+                    CandidatePortVeto.shared.clear(host: key.host, port: candidatePort)
+                }
                 newManager.timeout = transferTimeout
                 manager = newManager
                 activeKey = key
@@ -864,7 +911,8 @@ actor SMBClient {
                 failure = Self.mapConnection(error, share: key.share)
                 // 这个自定义端口在传输层就失败：TTL 内不再尝试，避免下一次同步周期
                 // 重复「先超时退役一条，再回落 445 成功」的固定泄漏。
-                if let candidatePort = url.port, candidatePort != 445, candidates.count > 1,
+                if let candidatePort = customPort,
+                   candidates.count > 1,
                    Self.shouldRetireConnection(after: error) {
                     CandidatePortVeto.shared.veto(host: key.host, port: candidatePort)
                 }
@@ -873,8 +921,15 @@ actor SMBClient {
 
         if let failure {
             if key.port != 445, candidates.count > 1, case .connectionFailed(let message) = failure {
+                if attemptedCustomPort {
+                    throw SMBClientError.connectionFailed(
+                        "\(message)（已尝试端口 \(key.port)，服务器可能只接受默认端口 445）"
+                    )
+                }
+                // 自定义端口在否决期 / TCP 预检无响应：这次根本没对它发起建连，
+                // 不能对用户说「已尝试端口 X」（那是假诊断）。
                 throw SMBClientError.connectionFailed(
-                    "\(message)（已尝试端口 \(key.port)，服务器可能只接受默认端口 445）"
+                    "\(message)（自定义端口 \(key.port) 暂无 TCP 响应，本次未尝试它，已改用默认端口 445；端口恢复后会自动再试）"
                 )
             }
             throw failure
@@ -885,8 +940,20 @@ actor SMBClient {
     /// 自定义端口候选能否进入建连（P1-1）：TTL 内被否决的直接跳过（连 manager 都
     /// 不构造），否则做一次纯 TCP 探测；探测失败即否决该端口并回落到 445。
     /// 探测失败**不产生 any manager**，因此不增加退役箱计数。
-    private func candidateSurvivesPrecheck(host: String, port: Int) async -> Bool {
-        if CandidatePortVeto.shared.isVetoed(host: host, port: port) { return false }
+    ///
+    /// `userInitiated == true` 时跳过否决缓存（仍探测），让用户在修好 NAS 后能立刻
+    /// 重试被否决过的自定义端口，不必等 10 分钟 TTL。
+    private func candidateSurvivesPrecheck(
+        host: String, port: Int, userInitiated: Bool
+    ) async -> Bool {
+        let vetoed = CandidatePortVeto.shared.isVetoed(host: host, port: port)
+        if vetoed, !userInitiated { return false }
+        if vetoed {
+            NSLog(
+                "Bookself: 用户显式操作，跳过自定义端口 %@ 的否决缓存，重新探测一次",
+                String(port)
+            )
+        }
         let cleaned = Self.sanitizedHost(host)
         let reachable = await connectionHooks.probeReachable(
             cleaned, port, Self.candidateProbeTimeout
@@ -980,8 +1047,11 @@ actor SMBClient {
         for url in candidates {
             // P1-1 / P2-1：自定义端口先做纯 TCP 预检。浏览共享被取消时每次
             // 取消都退役一条会话已经够糟，不能再叠加「黑洞端口超时退役 +1」。
+            // 浏览共享是用户显式操作：被否决过的端口也要重新试一次（见 openConnection）。
             if let candidatePort = url.port, candidatePort != 445, candidates.count > 1 {
-                guard await candidateSurvivesPrecheck(host: host, port: candidatePort) else {
+                guard await candidateSurvivesPrecheck(
+                    host: host, port: candidatePort, userInitiated: true
+                ) else {
                     continue
                 }
             }

@@ -708,6 +708,259 @@ final class SMBConnectionLifecycleTests: XCTestCase {
         XCTAssertEqual(recorder.connectCountByPort[445], 4)
     }
 
+    // MARK: - P1-1 用户显式操作的旁路 + 真实文案
+
+    /// 被否决的自定义端口必须能被**用户显式操作**重新尝试（P1-1 必修）：
+    /// `connect()`（设置页「测试连接」）硬编码 userInitiated，不能因为 10 分钟前的
+    /// 否决缓存就永远只试 445。旧实现里 `openConnection` 拿不到 userInitiated，
+    /// 这条用例会看到 1445 一次都没被尝试、probeCount 为 0。
+    func testUserInitiatedConnectBypassesCandidatePortVeto() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        SMBClient.resetCandidatePortVetoForTesting()
+        defer {
+            SMBClient.resetRetiredConnectionBinForTesting()
+            SMBClient.resetCandidatePortVetoForTesting()
+        }
+
+        var settings = makeSettings()
+        settings.port = 1445
+        // 模拟「此前这个端口被黑洞过，TTL 内处于否决期」。
+        SMBClient.vetoCandidatePortForTesting(host: settings.host, port: 1445)
+        XCTAssertTrue(
+            SMBClient.isCandidatePortVetoedForTesting(host: settings.host, port: 1445)
+        )
+
+        let recorder = HookRecorder()
+        recorder.setProbeResult(true)
+        let before = SMBClient.retiredConnectionCount
+        let client = SMBClient(
+            settings: settings, password: "secret", connectionHooks: recorder.hooks
+        )
+
+        try await client.connect(settings, password: "secret")
+
+        XCTAssertTrue(recorder.observedPorts.contains(1445), "用户显式操作必须重新尝试被否决的端口")
+        XCTAssertEqual(recorder.connectCountByPort[1445], 1, "1445 应真的发起一次建连")
+        XCTAssertEqual(recorder.connectCount, 1, "1445 成功后不再回落到 445")
+        XCTAssertEqual(
+            SMBClient.retiredConnectionCount, before,
+            "旁路只是重新探测，不得因此多退役一条会话"
+        )
+        XCTAssertFalse(
+            SMBClient.isCandidatePortVetoedForTesting(host: settings.host, port: 1445),
+            "端口真的连上之后，否决缓存必须被清掉（否则下一次自动同步还会跳过它）"
+        )
+    }
+
+    /// 旁路只属于用户：自动路径仍在否决期内跳过该端口（不泄漏、不白等）。
+    func testAutomaticPathStillHonoursCandidatePortVeto() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        SMBClient.resetCandidatePortVetoForTesting()
+        defer {
+            SMBClient.resetRetiredConnectionBinForTesting()
+            SMBClient.resetCandidatePortVetoForTesting()
+        }
+
+        var settings = makeSettings()
+        settings.port = 1445
+        SMBClient.vetoCandidatePortForTesting(host: settings.host, port: 1445)
+
+        let recorder = HookRecorder()
+        recorder.setProbeResult(true)
+        let client = SMBClient(
+            settings: settings, password: "secret", connectionHooks: recorder.hooks
+        )
+        _ = try await client.withManager { _ in "ok" }
+
+        XCTAssertNil(recorder.connectCountByPort[1445], "自动路径不得越过否决缓存")
+        XCTAssertEqual(recorder.connectCountByPort[445], 1)
+        XCTAssertEqual(recorder.probeCount, 0, "否决期内连 TCP 预检都不该做")
+        XCTAssertTrue(
+            SMBClient.isCandidatePortVetoedForTesting(host: settings.host, port: 1445),
+            "自动路径不能把否决记录清掉"
+        )
+    }
+
+    /// 文案必须与事实一致：自定义端口**没被尝试**（否决期 / TCP 预检无响应）时，
+    /// 不能报「已尝试端口 1445」。旧实现无条件追加这句话，是假的诊断信息。
+    func testVetoedCandidateFailureMessageDoesNotClaimAnAttempt() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        SMBClient.resetCandidatePortVetoForTesting()
+        defer {
+            SMBClient.resetRetiredConnectionBinForTesting()
+            SMBClient.resetCandidatePortVetoForTesting()
+        }
+
+        var settings = makeSettings()
+        settings.port = 1445
+        SMBClient.vetoCandidatePortForTesting(host: settings.host, port: 1445)
+
+        let recorder = HookRecorder()
+        recorder.setProbeResult(true)
+        recorder.setConnectError(SMBClientError.connectionFailed("服务器拒绝连接"))
+        let client = SMBClient(
+            settings: settings, password: "secret", connectionHooks: recorder.hooks
+        )
+
+        do {
+            _ = try await client.withManager { _ in "unexpected" }
+            XCTFail("两个候选都失败时必须抛出")
+        } catch {
+            let message = error.localizedDescription
+            XCTAssertFalse(
+                message.contains("已尝试端口 1445"),
+                "1445 处于否决期、本次根本没试过，不能谎称试过：\(message)"
+            )
+            XCTAssertTrue(message.contains("自定义端口 1445"), message)
+            XCTAssertTrue(message.contains("未尝试"), message)
+            XCTAssertNil(recorder.connectCountByPort[1445])
+        }
+    }
+
+    /// 反方向：自定义端口**真的试过**并且失败（这次不处于否决期）时，文案仍要说
+    /// 「已尝试端口 X」，不能把这条有用的诊断一起删掉。
+    func testAttemptedCustomPortFailureMessageKeepsTheAttemptHint() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        SMBClient.resetCandidatePortVetoForTesting()
+        defer {
+            SMBClient.resetRetiredConnectionBinForTesting()
+            SMBClient.resetCandidatePortVetoForTesting()
+        }
+
+        var settings = makeSettings()
+        settings.port = 1445
+        let recorder = HookRecorder()
+        recorder.setProbeResult(true)
+        recorder.setConnectError(SMBClientError.connectionFailed("服务器拒绝连接"), forPort: 1445)
+        recorder.setConnectError(SMBClientError.connectionFailed("服务器拒绝连接"), forPort: 445)
+        let client = SMBClient(
+            settings: settings, password: "secret", connectionHooks: recorder.hooks
+        )
+
+        do {
+            _ = try await client.withManager { _ in "unexpected" }
+            XCTFail("两个候选都失败时必须抛出")
+        } catch {
+            let message = error.localizedDescription
+            XCTAssertTrue(message.contains("已尝试端口 1445"), message)
+            XCTAssertFalse(message.contains("未尝试"), message)
+            XCTAssertEqual(recorder.connectCountByPort[1445], 1, "这次确实对 1445 发起过建连")
+        }
+    }
+
+    // MARK: - P1-2 用户整条链路的准入路径
+
+    /// 饱和 + 自动恢复窗口内，用户显式路径必须仍被放行（这就是「立即同步」第 2–5 步
+    /// 依赖的语义）：自动路径收到节流拒绝，用户路径照常建连。
+    func testSaturatedUserPathIsAdmittedWhileAutomaticPathIsThrottled() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        defer { SMBClient.resetRetiredConnectionBinForTesting() }
+        SMBClient.fillRetiredConnectionBinForTesting(count: SMBClient.retiredConnectionLimit)
+
+        let recorder = HookRecorder()
+        recorder.setProbeResult(true)
+        recorder.setConnectError(POSIXError(.ETIMEDOUT))
+        let automatic = makeClient(recorder)
+
+        // 第一次自动恢复尝试：真的建连失败 → 计入预算并开 30s 窗口。
+        do {
+            _ = try await automatic.withManager { _ in "unreachable" }
+            XCTFail("恢复尝试传输失败时必须抛出")
+        } catch {}
+        XCTAssertEqual(recorder.connectCount, 1)
+
+        // 同一窗口内自动路径被节流。
+        do {
+            _ = try await automatic.withManager { _ in "throttled" }
+            XCTFail("自动恢复窗口内必须拒绝")
+        } catch {
+            XCTAssertTrue(
+                error.localizedDescription.contains("下一次自动重试将在稍后进行"),
+                error.localizedDescription
+            )
+        }
+
+        // 用户显式路径（`userInitiatedByDefault`，与 fullSync 的 target 同构）不被节流。
+        recorder.setConnectError(nil)
+        let userClient = SMBClient(
+            settings: makeSettings(), password: "secret",
+            userInitiatedByDefault: true,
+            connectionHooks: recorder.hooks
+        )
+        do {
+            _ = try await userClient.withManager { _ in "user" }
+        } catch {
+            XCTFail("饱和时用户显式操作必须被放行，实际：\(error.localizedDescription)")
+        }
+        XCTAssertEqual(recorder.connectCount, 2, "用户路径真的建了一条连接")
+    }
+
+    /// 用户显式路径不得偷扣自动恢复预算，也不得留下自动节流窗口（P1-2 反方向）。
+    /// 旧实现里 fullSync 用的是默认 false 的 client，这一步会被闸门挡住；现在它必须
+    /// 整个走 `allowedUser`，且不影响自动路径下一次被准入。
+    func testUserInitiatedRecoveryDoesNotConsumeTheAutomaticBudget() async throws {
+        SMBClient.resetRetiredConnectionBinForTesting()
+        defer { SMBClient.resetRetiredConnectionBinForTesting() }
+        SMBClient.fillRetiredConnectionBinForTesting(count: SMBClient.retiredConnectionLimit)
+
+        let recorder = HookRecorder()
+        recorder.setProbeResult(true)
+        recorder.setConnectError(POSIXError(.ETIMEDOUT))
+        let userClient = SMBClient(
+            settings: makeSettings(), password: "secret",
+            userInitiatedByDefault: true,
+            connectionHooks: recorder.hooks
+        )
+
+        do {
+            _ = try await userClient.withManager { _ in "unreachable" }
+            XCTFail("用户路径的传输失败同样应抛出真实错误")
+        } catch {}
+
+        XCTAssertEqual(
+            SMBClient.autoRecoveryAttemptsForTesting, 0,
+            "用户显式操作不得扣自动恢复预算"
+        )
+
+        // 自动路径仍然被准入（说明用户那次既没扣预算、也没把节流窗口推后）。
+        recorder.setConnectError(nil)
+        let automatic = makeClient(recorder)
+        _ = try await automatic.withManager { _ in "auto" }
+        XCTAssertEqual(recorder.connectCountByPort[445], 2, "自动路径与用户路径各建一条连接")
+    }
+
+    // MARK: - P2-B 启动刷新不得冒充用户操作
+
+    /// `BookselfApp` 启动时的后台刷新是自动行为，不是用户点击：它必须走
+    /// `.automatic`（自动预算 + 自动文案），否则饱和时会绕开预算并给用户显示
+    /// 「这是你手动发起的操作」。刷新入口改用 `RefreshIntent` 后，这条口径可断言。
+    func testLaunchLibraryRefreshStaysOnTheAutomaticAdmissionPath() {
+        XCTAssertFalse(
+            LibraryStore.RefreshIntent.automatic.userInitiated,
+            "启动自动刷新不是用户点击，不能拿到 allowedUser"
+        )
+        XCTAssertTrue(LibraryStore.RefreshIntent.userAction.userInitiated)
+
+        let binCount = SMBClient.retiredConnectionLimit
+        let launchMessage = SMBClient.saturationMessage(
+            .unreachable,
+            userInitiated: LibraryStore.RefreshIntent.automatic.userInitiated,
+            binCount: binCount
+        )
+        XCTAssertFalse(
+            launchMessage.contains("这是你手动发起的操作"),
+            "启动刷新不得给用户看「这是你手动发起的操作」：\(launchMessage)"
+        )
+        XCTAssertTrue(launchMessage.contains("已暂停自动新建连接"), launchMessage)
+
+        let userMessage = SMBClient.saturationMessage(
+            .unreachable,
+            userInitiated: LibraryStore.RefreshIntent.userAction.userInitiated,
+            binCount: binCount
+        )
+        XCTAssertTrue(userMessage.contains("这是你手动发起的操作"), userMessage)
+    }
+
     // MARK: - P2-1 listShares 取消即退役
 
     /// P2-1：任务被取消时，`listShares` 的等待不能「0ms 判定仍连接」而把健康会话退役。
