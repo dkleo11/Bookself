@@ -11,6 +11,15 @@
   ],
   "news": [
     {
+      "title": "Bookself 1.1.3",
+      "identifier": "bookself-1-1-3-release",
+      "caption": "同步后进度不再被旧记录改回；点同步不再无限转圈（有超时与明确提示）；取消「已读完」同秒也生效；同步失败提示更准确。",
+      "date": "2026-12-17",
+      "notify": true,
+      "appID": "com.leo.bookself",
+      "url": "https://github.com/dkleo11/Bookself/releases/tag/v1.1.3"
+    },
+    {
       "title": "Bookself 1.1.2",
       "identifier": "bookself-1-1-2-release",
       "caption": "切后台回书库不再闪退；「已读完」显示统一且不再闪回百分比；PDF 末页自动读完；本机新进度不再被服务器旧进度覆盖；同秒取消也生效；手动同步不再被自动同步闸门挡住。",
@@ -55,6 +64,15 @@
         }
       },
       "versions": [
+        {
+          "version": "1.1.3",
+          "buildVersion": "7",
+          "date": "2026-12-17",
+          "downloadURL": "https://github.com/dkleo11/Bookself/releases/download/v1.1.3/Bookself-1.1.3.ipa",
+          "size": 44753322,
+          "localizedDescription": "修复同步后进度显示不对、点同步一直转圈：手动同步不再把本机更靠前的进度改回服务器旧位置；全量同步遇到服务器只改书签或其它设备进度更旧时保留本机进度；全量同步有 300 秒上限并明确提示，单本同步超时会给出提示且不再被后台晚到结果写乱；取消「已读完」后同一秒取消也生效，不会被 100% 进度归一翻回。",
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.1.2",
           "buildVersion": "6",
