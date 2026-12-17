@@ -461,6 +461,33 @@ final class SyncHangFixTests: XCTestCase {
         )
     }
 
+    /// P2-1：非有限 progress 记录不能应用、不能确认 baseline；旧实现返回 .unchanged
+    /// 让 apply 从 false 变 true 且 pullRecords 还会推进 baseline。
+    func testNonFinitePullRecordDoesNotConfirmOrAdvanceBaseline() {
+        let book = serverBook("伦敦蒙难记", progress: 0.7149)
+        let library = makeLibrary([book])
+        let baseline = record(progress: 0.6554)
+        var nanRecord = record(progress: .nan)
+        nanRecord.updatedAt = Date(timeIntervalSince1970: 2_000)
+
+        XCTAssertFalse(
+            RecordSyncUI.apply(nanRecord, bookID: book.id, library: library),
+            "NaN progress 的 apply 必须保持旧语义返回 false（不能因为重构变成 true）"
+        )
+        let reported = RecordSyncUI.applyReporting(nanRecord, bookID: book.id, library: library)
+        XCTAssertEqual(reported, .invalid,
+                       "非有限 progress 必须与 .unchanged 区分，不能伪装成已确认")
+        XCTAssertFalse(reported.confirmsPulledRecord,
+                       "非有限记录不得推进 baseline / 文件指纹")
+        XCTAssertEqual(
+            RecordSyncUI.applyPulled(nanRecord, baseline: baseline, book: book, library: library),
+            .invalid,
+            "拉取入口对非有限记录也必须返回不可确认"
+        )
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0.7149, accuracy: 1e-9,
+                       "非有限记录不得改动书库进度")
+    }
+
     // MARK: - P2-2 拉取循环使用书库当前进度而非 home 同步前快照
 
     func testLiveBookForPullUsesCurrentLibraryProgress() {

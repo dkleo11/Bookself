@@ -1869,16 +1869,24 @@ final class ReaderSyncCoordinator: ObservableObject {
             // 拉一次，不会永久漏）。P1-3：远端只改集合、标量仍等于 baseline 且本机
             // 未读完进度领先时保留本机进度（只推进 baseline / 指纹）；P2-6：只有
             // 书库真的发生变化才计入 pulled，未变 / 被守卫拒绝 / 保留本机计入 skipped。
-            switch RecordSyncUI.applyPulled(record, baseline: baseline, book: book, library: library) {
-            case .missingBook:
+            let pullResult = RecordSyncUI.applyPulled(
+                record, baseline: baseline, book: book, library: library
+            )
+            // P2-1：非有限 progress（.invalid）与书不在库（.missingBook）都不能确认
+            // 这份记录，不得推进 baseline / 文件指纹，下一轮还要重试。
+            guard pullResult.confirmsPulledRecord else {
                 scanStates[key] = RecordSyncStateResolver.state(local: baseline, remote: record)
                 continue
+            }
+            switch pullResult {
             case .preservedLocal, .unchanged:
                 scanStates[key] = .upToDate
                 skipped += 1
             case .changed:
                 scanStates[key] = .upToDate
                 pulled += 1
+            case .missingBook, .invalid:
+                break // 上面 guard 已拦截
             }
             applied.append(AppliedPullRecord(key: key, record: record, stamp: serverStamp))
         }
@@ -2318,10 +2326,21 @@ final class ReaderSyncCoordinator: ObservableObject {
 /// 被守卫拒绝（不再计入 pulled）」，同时保留原有 `apply` 的 Bool 兼容语义。
 enum RecordApplyResult: Equatable {
     case missingBook
+    /// 记录 progress 非有限（NaN / infinity）：不能应用，也不能确认 baseline（P2-1）。
+    case invalid
     case changed
     case unchanged
     /// 远端只改集合、标量未变，本机未读完进度领先：保留本机进度（P1-3）。
     case preservedLocal
+
+    /// 这份拉取结果是否已确认服务器记录，允许推进 baseline / 文件指纹。
+    /// 书不在库与非有限记录都不能确认，下一轮必须重试。
+    var confirmsPulledRecord: Bool {
+        switch self {
+        case .changed, .unchanged, .preservedLocal: return true
+        case .missingBook, .invalid: return false
+        }
+    }
 }
 
 @MainActor
@@ -2333,15 +2352,17 @@ enum RecordSyncUI {
     }
 
     /// 把服务器记录写回书架进度（含页码）。返回 `false` = 这本书不在当前书库
-    /// （列表刷新窗口 / 已被移除），调用方不能据此推进同步基线，下一轮要再试。
+    /// 或记录 progress 非有限（不能确认 / 不能推进同步基线，下一轮要再试）。
     /// 进度相同时返回 `true`：记录本身已确认，基线应当推进。
     @discardableResult
     static func apply(_ record: BookRecord, bookID: UUID, library: LibraryStore) -> Bool {
-        applyReporting(record, bookID: bookID, library: library) != .missingBook
+        applyReporting(record, bookID: bookID, library: library).confirmsPulledRecord
     }
 
     /// P2-6：返回 `applyReadingRecord` 的真实结果。`unchanged` 表示记录已被确认
     /// （基线仍应推进），但书库没有发生实际变化（进度相同或守卫拒绝）。
+    /// P2-1：非有限 progress 返回 `.invalid`（不是 `.unchanged`），`apply` 仍为 false，
+    /// 且 pullRecords 不为其推进 baseline。
     @discardableResult
     static func applyReporting(
         _ record: BookRecord,
@@ -2349,7 +2370,7 @@ enum RecordSyncUI {
         library: LibraryStore
     ) -> RecordApplyResult {
         guard library.books.contains(where: { $0.id == bookID }) else { return .missingBook }
-        guard record.progress.isFinite else { return .unchanged }
+        guard record.progress.isFinite else { return .invalid }
         let changed = library.applyReadingRecord(
             bookID: bookID,
             progress: record.progress,
