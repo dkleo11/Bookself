@@ -63,6 +63,8 @@ struct FullSyncReport: Equatable {
     var libraryError: String?
     var recordsPushed: Int = 0
     var recordsPulled: Int = 0
+    /// 读到了服务器记录但本机没有真的采用（进度未变 / 被守卫拒绝 / 为保留领先本机进度而跳过）。
+    var recordsSkipped: Int = 0
     var recordFailures: Int = 0
     var recordConflicts: Int = 0
     var recordsRemainingPending: Int = 0
@@ -110,6 +112,7 @@ struct FullSyncReport: Equatable {
         }
         parts.append("记录推送 \(recordsPushed)")
         parts.append("拉取 \(recordsPulled)")
+        if recordsSkipped > 0 { parts.append("跳过 \(recordsSkipped)") }
         parts.append(planSynced ? "阅读计划已同步" : "阅读计划未同步")
         if let collectionsCount {
             parts.append("收藏夹 \(collectionsCount) 个")
@@ -255,9 +258,69 @@ struct PassiveWakeThrottle: Equatable {
     }
 }
 
+/// 给异步等待一个硬上界（P0-1 转圈修复）。
+///
+/// 后台 SMB 调用即使自身有 60s 传输超时，串行链前面卡住 / 多步叠加也会让
+/// 「立即同步」「同步阅读记录」的无界 `await` 一直转圈。这里用非结构化任务赛跑：
+/// 超时立刻返回 `.timedOut` 并取消孤儿任务，调用方据此复位运行状态并给出可见错误；
+/// 孤儿任务之后返回的结果被丢弃，不会再改 UI 状态。
+@MainActor
+enum MainActorTimeout {
+    enum Result<T> {
+        case finished(T)
+        case timedOut
+    }
+
+    static func race<T>(
+        seconds: TimeInterval,
+        operation: @escaping @MainActor () async -> T
+    ) async -> Result<T> {
+        let state = RaceState<T>()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Result<T>, Never>) in
+            state.continuation = continuation
+            let work = Task { @MainActor in
+                let value = await operation()
+                state.finish(.finished(value))
+            }
+            state.work = work
+            Task { @MainActor in
+                do {
+                    try await Task.sleep(
+                        nanoseconds: UInt64(max(seconds, 0) * 1_000_000_000)
+                    )
+                } catch {
+                    return
+                }
+                state.finish(.timedOut)
+            }
+        }
+    }
+}
+
+@MainActor
+private final class RaceState<T> {
+    var continuation: CheckedContinuation<MainActorTimeout.Result<T>, Never>?
+    var work: Task<Void, Never>?
+    private var finished = false
+
+    func finish(_ result: MainActorTimeout.Result<T>) {
+        guard !finished else { return }
+        finished = true
+        if case .timedOut = result { work?.cancel() }
+        continuation?.resume(returning: result)
+        continuation = nil
+    }
+}
+
 @MainActor
 final class ReaderSyncCoordinator: ObservableObject {
     static let shared = ReaderSyncCoordinator()
+
+    /// 全量同步（「立即同步」/「刷新书库」）总等待上限：超时给出可见错误并复位状态，
+    /// 不再等底层 SMB 逐个 60s 超时叠加。
+    static let defaultFullSyncTimeout: TimeInterval = 45
+    /// 单本「同步阅读记录」等待上限（含串行链排队）。
+    static let defaultManualSyncTimeout: TimeInterval = 30
 
     /// bookKey → 当前状态。未登记 / 从未同步过的服务器书默认 `.notSynced`。
     /// 冷启动会先从 `SyncStateLedger` hydrate 上次拉取结果，见 `refreshConfiguration`。
@@ -328,7 +391,15 @@ final class ReaderSyncCoordinator: ObservableObject {
     private let readingPlanSyncInterval: TimeInterval = 60
     private static let readingPlanChainKey = "$reading-plan"
 
-    init() {
+    private var fullSyncTimeout: TimeInterval
+    private var manualSyncTimeout: TimeInterval
+
+    init(
+        fullSyncTimeout: TimeInterval = ReaderSyncCoordinator.defaultFullSyncTimeout,
+        manualSyncTimeout: TimeInterval = ReaderSyncCoordinator.defaultManualSyncTimeout
+    ) {
+        self.fullSyncTimeout = fullSyncTimeout
+        self.manualSyncTimeout = manualSyncTimeout
         let defaults = UserDefaults.standard
         if let stamp = defaults.object(forKey: Self.lastFullSyncAtKey) as? Double, stamp > 0 {
             lastFullSyncAt = Date(timeIntervalSince1970: stamp)
@@ -1397,11 +1468,61 @@ final class ReaderSyncCoordinator: ObservableObject {
             return report
         }
 
+        return await runFullSyncWithDeadline(timeout: fullSyncTimeout) {
+            await self.performFullSync(
+                library: library, userInitiated: userInitiated, settings: settings
+            )
+        }
+    }
+
+    /// 全量同步的有界执行器：维护 `isFullSyncRunning`，超时给出可见错误并保证复位。
+    /// 抽成独立方法供单测注入挂死操作，防止以后又退回无界 `await`。
+    func runFullSyncWithDeadline(
+        timeout: TimeInterval,
+        operation: @escaping @MainActor () async -> FullSyncReport
+    ) async -> FullSyncReport {
+        guard !isFullSyncRunning else {
+            var busy = FullSyncReport()
+            busy.libraryError = "正在同步，请稍候"
+            busy.finishedAt = Date()
+            return busy
+        }
         isFullSyncRunning = true
         defer { isFullSyncRunning = false }
+
+        let startedAt = Date()
+        let raced = await MainActorTimeout.race(seconds: timeout, operation: operation)
+        let finishedReport: FullSyncReport
+        switch raced {
+        case .finished(let value):
+            finishedReport = value
+        case .timedOut:
+            var timeoutReport = FullSyncReport()
+            timeoutReport.startedAt = startedAt
+            timeoutReport.libraryError =
+                "同步超时：超过 \(Int(timeout.rounded(.up))) 秒仍未完成，已停止等待。请检查网络后重试。"
+            timeoutReport.finishedAt = Date()
+            finishedReport = timeoutReport
+        }
+        finish(finishedReport)
+        objectWillChange.send()
+        if finishedReport.libraryError == nil { LibrarySyncChange.post() }
+        return finishedReport
+    }
+
+    /// 全量链路主体（不自行 finish / 不自行复位 isFullSyncRunning）。
+    /// 外层 `fullSync` 用 `MainActorTimeout` 包住它，保证任何等待都有上界。
+    private func performFullSync(
+        library: LibraryStore,
+        userInitiated: Bool,
+        settings: ServerSettings
+    ) async -> FullSyncReport {
+        var report = FullSyncReport()
+        report.startedAt = Date()
         // 自动拉取正在读同一台服务器：等它收工再跑全量，避免两条 home.json
         // 「读 → 合并 → 写」交错（SMB 没有 CAS）。
         await waitForPassivePull()
+        if Task.isCancelled { return report }
 
         // 整条链路共用一条 target：`userInitiated` 一旦为真，后面五步的记录读写
         // （含 SidecarStore 内部的 write/回滚重试）都会继承用户准入路径。
@@ -1410,7 +1531,9 @@ final class ReaderSyncCoordinator: ObservableObject {
         await library.refreshRemoteLibrary(
             intent: userInitiated ? .userAction : .automatic
         )
+        if Task.isCancelled { return report }
         await waitForRemoteRefresh(library)
+        if Task.isCancelled { return report }
         switch library.remoteState {
         case .loaded(let count):
             report.libraryCount = count
@@ -1419,12 +1542,10 @@ final class ReaderSyncCoordinator: ObservableObject {
             report.libraryError = message
             report.planMessage = "离线，未同步"
             report.finishedAt = Date()
-            finish(report)
             return report
         case .idle, .loading:
             report.libraryError = "服务器书库没有完成刷新"
             report.finishedAt = Date()
-            finish(report)
             return report
         }
 
@@ -1435,20 +1556,28 @@ final class ReaderSyncCoordinator: ObservableObject {
         report.recordsPushed = push.pushed
         report.recordConflicts = push.conflicts
         report.recordsRemainingPending = push.remaining
+        if Task.isCancelled { return report }
 
         // 2) 阅读计划：目标 LWW + 每天每设备 max，失败落 plan/pending。
         let plan = await syncReadingPlanNow(force: true, target: target)
         report.planSynced = plan.success
         report.planMessage = plan.message
+        if Task.isCancelled { return report }
 
         // 3) home.json：本机快照先写离线镜像，再读服务器合并。
         let home = await library.syncHomeIndexNow(userInitiated: userInitiated)
         report.homeSynced = home.completed
+        if Task.isCancelled { return report }
 
         // 4) 阅读记录：全量读服务器（本机有 pending 的书跳过，避免覆盖本机改动）。
-        let pull = await pullRecords(books: books, library: library, target: target)
+        // P2-2：step 3 的 home 合并可能已经把书库进度抬高，必须重新取快照，
+        // 不能用 home 同步前的 `books` 做漂移判定。
+        let pullBooks = library.accessibleBooks
+        let pull = await pullRecords(books: pullBooks, library: library, target: target)
         report.recordsPulled = pull.pulled
+        report.recordsSkipped = pull.skipped
         report.recordFailures += pull.failed
+        if Task.isCancelled { return report }
 
         // 5) 收藏夹：整份读取服务器最新列表，失败只影响这一项。
         do {
@@ -1463,12 +1592,6 @@ final class ReaderSyncCoordinator: ObservableObject {
         }
 
         report.finishedAt = Date()
-        finish(report)
-        // 全量同步结束：无论这次有没有真的拉到新内容（`pullRecords` 里状态快照
-        // 可能与上次一致、`@Published` 没有变化），都显式发一次变更，保证书库
-        // 卡片上的同步图标按本次判定结果重绘，而不是停在旧的「未同步」。
-        objectWillChange.send()
-        if report.libraryError == nil { LibrarySyncChange.post() }
         return report
     }
 
@@ -1538,8 +1661,8 @@ final class ReaderSyncCoordinator: ObservableObject {
         books: [Book],
         library: LibraryStore,
         target injected: RecordSyncTarget? = nil
-    ) async -> (pulled: Int, failed: Int) {
-        guard let target = injected ?? makeTarget() else { return (0, 0) }
+    ) async -> (pulled: Int, failed: Int, skipped: Int) {
+        guard let target = injected ?? makeTarget() else { return (0, 0, 0) }
         // 一次列目录拿到服务器上每份记录的指纹（mtime + 字节数）：与**上次成功拉取
         // 时记下的同一来源指纹**一致的书直接跳过，不逐本读（274 本逐读实测 2–3 分钟，
         // 用户点「立即同步」会以为卡死）。列表失败 → 空表 → 每本都保守拉取。
@@ -1547,6 +1670,7 @@ final class ReaderSyncCoordinator: ObservableObject {
         let meta = metaStore(for: target)
         var pulled = 0
         var failed = 0
+        var skipped = 0
         /// 应用成功、等批量落盘后再写基线的书。
         struct AppliedPull {
             var key: String
@@ -1564,6 +1688,9 @@ final class ReaderSyncCoordinator: ObservableObject {
         defer { if batchOpen { library.endBatchUpdate() } }
         for book in books {
             guard let key = bookKey(for: book) else { continue }
+            // P2-2：home 同步可能已在循环前抬高书库进度；始终以书库当前值为准，
+            // 防止用旧快照做漂移 / 领先判定。
+            let liveBook = Self.liveBookForPull(book, library: library)
 
             // 本机有未推送改动：不拉（会盖掉本机），但状态必须是 pending，
             // 不能因为这里的 `continue` 让卡片一直显示默认的「未同步」。
@@ -1590,8 +1717,8 @@ final class ReaderSyncCoordinator: ObservableObject {
                 // 覆盖未上传的改动。
                 //
                 if let baseline = meta.readBaseline(key),
-                   RecordPullGate.driftedProgress(baseline: baseline, local: book.progress, pageCount: book.pageCount) != nil,
-                   RecordSyncUI.apply(baseline, bookID: book.id, library: library) {
+                   RecordPullGate.driftedProgress(baseline: baseline, local: liveBook.progress, pageCount: liveBook.pageCount) != nil,
+                   case .changed = RecordSyncUI.applyReporting(baseline, bookID: book.id, library: library) {
                     pulled += 1
                 }
                 continue
@@ -1642,7 +1769,7 @@ final class ReaderSyncCoordinator: ObservableObject {
             guard matchesCurrentConfiguration(target.identity) else {
                 batchOpen = false
                 library.endBatchUpdate()
-                return (pulled, failed)
+                return (pulled, failed, skipped)
             }
             if result.failed {
                 failed += 1
@@ -1659,15 +1786,21 @@ final class ReaderSyncCoordinator: ObservableObject {
                 scanStates[key] = RecordSyncStateResolver.state(local: baseline, remote: nil)
                 continue
             }
-            // 先写回书架（apply 成功才记基线）：书不在当前书库（列表刷新窗口）就
-            // 不推进基线，下一轮同一份服务器内容还会被拉一次，不会永久漏。
-            // 状态仍按刚读到的那份算（书不在书库时图标也看不到，不影响界面）。
-            guard RecordSyncUI.apply(record, bookID: book.id, library: library) else {
+            // 先写回书架（书不在当前书库就不推进基线，下一轮同一份服务器内容还会被
+            // 拉一次，不会永久漏）。P1-3：远端只改集合、标量仍等于 baseline 且本机
+            // 未读完进度领先时保留本机进度（只推进 baseline / 指纹）；P2-6：只有
+            // 书库真的发生变化才计入 pulled，未变 / 被守卫拒绝 / 保留本机计入 skipped。
+            switch RecordSyncUI.applyPulled(record, baseline: baseline, book: book, library: library) {
+            case .missingBook:
                 scanStates[key] = RecordSyncStateResolver.state(local: baseline, remote: record)
                 continue
+            case .preservedLocal, .unchanged:
+                scanStates[key] = .upToDate
+                skipped += 1
+            case .changed:
+                scanStates[key] = .upToDate
+                pulled += 1
             }
-            scanStates[key] = .upToDate
-            pulled += 1
             applied.append(AppliedPull(key: key, record: record, stamp: serverStamp))
         }
 
@@ -1701,7 +1834,12 @@ final class ReaderSyncCoordinator: ObservableObject {
             states = merged
             persistStates(identity: target.identity)
         }
-        return (pulled, failed)
+        return (pulled, failed, skipped)
+    }
+
+    /// P2-2：拉取循环取书库当前状态（home 同步 / 并发应用后），同名书以书库为准。
+    static func liveBookForPull(_ snapshot: Book, library: LibraryStore) -> Book {
+        library.books.first { $0.id == snapshot.id } ?? snapshot
     }
 
     /// 按 home.json 找「另一台设备刚读过」的书，作为被动拉取候选。
@@ -1771,8 +1909,8 @@ final class ReaderSyncCoordinator: ObservableObject {
             return nil
         }
 
-        states[key] = .inProgress
-        let outcome = await serialized(key) {
+        let outcome = await awaitManualSyncWait(key: key, timeout: manualSyncTimeout) {
+            await self.serialized(key) {
             guard self.matchesCurrentConfiguration(target.identity) else { return nil }
             let syncer = self.syncer(for: target)
             let meta = self.metaStore(for: target)
@@ -1787,7 +1925,9 @@ final class ReaderSyncCoordinator: ObservableObject {
             var local: BookRecord
             if let snapshot = BookRecordSyncPlanner.manualSyncLocal(
                 pending: meta.readPending(key)?.record,
-                baseline: meta.readBaseline(key)
+                baseline: meta.readBaseline(key),
+                libraryProgress: book.progress,
+                libraryIsFinished: book.isFinished
             ) {
                 local = snapshot
             } else {
@@ -1819,7 +1959,13 @@ final class ReaderSyncCoordinator: ObservableObject {
                 // 服务器记录有效：拿它当底稿。planner 会判 `.upToDate` / `.pull` →
                 // `commitSynced(wroteRemote: false)`，顺带把本机 baseline 建起来（旧实现
                 // 就是这个结果）。没有本机改动要推，不会写服务器。
-                local = anchor
+                // P0-1：本机书库进度若已领先这条服务器记录（未读完），仍要让它成为
+                // 本机改动被推送上去，不能被旧服务器记录覆盖。
+                local = BookRecordSyncPlanner.adoptingLeadingLibraryProgress(
+                    anchor,
+                    libraryProgress: book.progress,
+                    libraryIsFinished: book.isFinished
+                )
             }
             if local.relativePath.isEmpty { local.relativePath = book.remotePath ?? "" }
             if local.title.isEmpty { local.title = book.title }
@@ -1836,14 +1982,40 @@ final class ReaderSyncCoordinator: ObservableObject {
                 result = await syncer.sync(bookKey: key, local: local)
             }
             return result
+            }
         }
 
-        guard let outcome else {
-            states[key] = .notSynced
-            return nil
-        }
+        guard let outcome else { return nil }
         handle(outcome, bookID: book.id, key: key, trigger: .manual, target: target)
         return outcome
+    }
+
+    /// 手动同步的等待上界 + 状态复位（P0-1 转圈）。
+    ///
+    /// 串行链前面若有挂死任务，`serialized(key).value` 会永久等待；这里给整段等待
+    /// 一个硬超时，超时后把状态置为 `.failed` 并弹可见错误，任何退出路径都不会把
+    /// `states[key]` 留在 `.inProgress`。
+    func awaitManualSyncWait(
+        key: String,
+        timeout: TimeInterval,
+        operation: @escaping @MainActor () async -> SyncOutcome?
+    ) async -> SyncOutcome? {
+        states[key] = .inProgress
+        switch await MainActorTimeout.race(seconds: timeout, operation: operation) {
+        case .timedOut:
+            states[key] = .failed
+            alert = SyncAlert(
+                title: "同步超时",
+                message: "超过 \(Int(timeout.rounded(.up))) 秒仍未完成，本次同步已放弃等待，没有改动服务器上的记录。请检查网络后重试。"
+            )
+            return nil
+        case .finished(let outcome):
+            guard let outcome else {
+                states[key] = .notSynced
+                return nil
+            }
+            return outcome
+        }
     }
 
     // MARK: - 冲突选择
@@ -1993,6 +2165,16 @@ final class ReaderSyncCoordinator: ObservableObject {
 
 // MARK: - UI 辅助（书库卡片使用）
 
+/// `RecordSyncUI.apply` 的细分结果（P2-6）：区分「书不在库」「真的改动」「确认但无变化 /
+/// 被守卫拒绝（不再计入 pulled）」，同时保留原有 `apply` 的 Bool 兼容语义。
+enum RecordApplyResult: Equatable {
+    case missingBook
+    case changed
+    case unchanged
+    /// 远端只改集合、标量未变，本机未读完进度领先：保留本机进度（P1-3）。
+    case preservedLocal
+}
+
 @MainActor
 enum RecordSyncUI {
     /// 同步把钱写进记录后，卡片上的进度要跟着变（拉取时尤其明显）。
@@ -2006,9 +2188,20 @@ enum RecordSyncUI {
     /// 进度相同时返回 `true`：记录本身已确认，基线应当推进。
     @discardableResult
     static func apply(_ record: BookRecord, bookID: UUID, library: LibraryStore) -> Bool {
-        guard library.books.contains(where: { $0.id == bookID }) else { return false }
-        guard record.progress.isFinite else { return false }
-        library.applyReadingRecord(
+        applyReporting(record, bookID: bookID, library: library) != .missingBook
+    }
+
+    /// P2-6：返回 `applyReadingRecord` 的真实结果。`unchanged` 表示记录已被确认
+    /// （基线仍应推进），但书库没有发生实际变化（进度相同或守卫拒绝）。
+    @discardableResult
+    static func applyReporting(
+        _ record: BookRecord,
+        bookID: UUID,
+        library: LibraryStore
+    ) -> RecordApplyResult {
+        guard library.books.contains(where: { $0.id == bookID }) else { return .missingBook }
+        guard record.progress.isFinite else { return .unchanged }
+        let changed = library.applyReadingRecord(
             bookID: bookID,
             progress: record.progress,
             page: record.page,
@@ -2019,7 +2212,30 @@ enum RecordSyncUI {
             // 不能等 home.json 的取消条目（复审 4 P0-2）。
             recordCancelled: record.cancelled == true
         )
-        return true
+        return changed ? .changed : .unchanged
+    }
+
+    /// 拉取记录时的统一入口：先做 P1-3 方向保护（远端只改集合、标量未变且本机
+    /// 未读完进度领先 → 保留本机进度），再按真实结果应用。生产 `pullRecords`
+    /// 与单测共用这一条路径。
+    static func applyPulled(
+        _ record: BookRecord,
+        baseline: BookRecord?,
+        book: Book,
+        library: LibraryStore
+    ) -> RecordApplyResult {
+        guard let live = library.books.first(where: { $0.id == book.id }) else {
+            return .missingBook
+        }
+        if RecordPullGate.preservesLeadingLocalProgress(
+            remote: record,
+            baseline: baseline,
+            localProgress: live.progress,
+            isFinished: live.isFinished
+        ) {
+            return .preservedLocal
+        }
+        return applyReporting(record, bookID: book.id, library: library)
     }
 }
 

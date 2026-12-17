@@ -577,6 +577,30 @@ enum RecordPullGate {
         guard server - localProgress > tolerance else { return nil }
         return server
     }
+
+    /// 拉取到的服务器记录是否只有集合变化、标量仍等于 baseline（P1-3）。
+    ///
+    /// 服务器书在阅读中只写 `library.progress`、不落 pending，本机领先 baseline 是常态。
+    /// 另一台设备只改了书签 / 笔记 / 高亮时文件指纹变化 → `needsPull=true`，但记录里的
+    /// 进度仍是旧 baseline；此时把进度的旧值写回书库会让卡片百分比倒退。
+    ///
+    /// 返回 true = 保留本机领先的未读完进度（只推进 baseline / 指纹，不改书库进度）。
+    /// 远端标量真的变了（或本机落后 / 已读完）时返回 false，照旧应用服务器记录。
+    static func preservesLeadingLocalProgress(
+        remote: BookRecord,
+        baseline: BookRecord?,
+        localProgress: Double,
+        isFinished: Bool = false
+    ) -> Bool {
+        guard !isFinished, localProgress.isFinite else { return false }
+        let local = min(max(localProgress, 0), 1)
+        guard local > 0, local < 1 else { return false }
+        guard let baseline, baseline.progress.isFinite, remote.progress.isFinite else { return false }
+        // 只有「远端标量相对 baseline 没变」才是纯集合更新；标量变化走正常拉取 / 冲突路径。
+        guard !BookRecordSyncPlanner.scalarDiffers(remote, baseline) else { return false }
+        let remoteProgress = min(max(remote.progress, 0), 1)
+        return local > remoteProgress + 1e-9
+    }
 }
 
 /// 阅读计划写入的纯决策层：SMB 不可单测，把「写前合并 / 回读确认」抽出来锁定。
@@ -2420,6 +2444,50 @@ enum BookRecordSyncPlanner {
         baseline: BookRecord?
     ) -> BookRecord? {
         pending ?? baseline
+    }
+
+    /// 手动「同步阅读记录」的底稿：在 pending → baseline 快照之上并入**本机书库里
+    /// 已经领先的未读完进度**（P0-1）。
+    ///
+    /// 服务器书在阅读中只写 `library.progress`、通常没有 pending；若直接拿旧 baseline
+    /// 当底稿，planner 看到 `local == remote == base` 会返回 `.upToDate(base)`，随后
+    /// `RecordSyncUI.applySynced` 把书库进度改回旧 baseline（真实 71%→66%）。这里把
+    /// 领先的书库标量当作本机改动：planner 判 `localChanged` 并 push 上去，既不回退
+    /// 卡片，也让用户真正读到进度同步到服务器。
+    ///
+    /// 只抬未读完且未取消的记录；已读完（1.0）由完成状态通道处理，取消 pending 的
+    /// 0 进度不能被旧书库值覆盖。
+    static func manualSyncLocal(
+        pending: BookRecord?,
+        baseline: BookRecord?,
+        libraryProgress: Double,
+        libraryIsFinished: Bool
+    ) -> BookRecord? {
+        guard let snapshot = manualSyncLocal(pending: pending, baseline: baseline) else {
+            return nil
+        }
+        return adoptingLeadingLibraryProgress(
+            snapshot,
+            libraryProgress: libraryProgress,
+            libraryIsFinished: libraryIsFinished
+        )
+    }
+
+    /// 把本机书库领先的未读完成进度并进记录底稿（P0-1 / P1-3 共用的方向保护）。
+    /// 取消事实（`cancelled`）与已读完状态绝不被旧书库进度覆盖。
+    static func adoptingLeadingLibraryProgress(
+        _ record: BookRecord,
+        libraryProgress: Double,
+        libraryIsFinished: Bool
+    ) -> BookRecord {
+        guard !libraryIsFinished, record.cancelled != true, libraryProgress.isFinite else { return record }
+        let clamped = min(max(libraryProgress, 0), 1)
+        guard clamped > 0, clamped < 1 else { return record }
+        let current = record.progress.isFinite ? min(max(record.progress, 0), 1) : 0
+        guard clamped > current + 1e-9 else { return record }
+        var updated = record
+        updated.progress = clamped
+        return updated
     }
 
     /// 本机完全没有快照时读到的服务器记录，能不能当底稿？

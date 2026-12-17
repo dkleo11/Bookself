@@ -1,0 +1,383 @@
+import XCTest
+@testable import Bookself
+
+/// 同步进度回退（P0-1 / P1-3）与同步转圈无界等待（fullSync / syncNow 超时）回归。
+@MainActor
+final class SyncHangFixTests: XCTestCase {
+
+    private let identity = "smb://nas.local:445/books/Books"
+    private var tempDirectory: URL!
+    private var suiteName: String!
+    private var defaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "BookselfTests.SyncHangFix.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)
+        tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SyncHangFixTests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        defaults?.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: tempDirectory)
+        super.tearDown()
+    }
+
+    // MARK: - Fakes
+
+    private actor FakeRemote: SidecarRemote {
+        var current: BookRecord?
+        var saveCount = 0
+
+        init(current: BookRecord? = nil) { self.current = current }
+
+        func loadRecord(bookKey: String) async throws -> BookRecord? { current }
+
+        func saveRecord(_ record: BookRecord) async throws {
+            saveCount += 1
+            current = record
+        }
+
+        func saveRecordPreferScalars(_ record: BookRecord) async throws {
+            saveCount += 1
+            current = record
+        }
+
+        func snapshot() -> BookRecord? { current }
+    }
+
+    private final class MemMeta: SyncMetaStore, @unchecked Sendable {
+        var bases: [String: BookRecord] = [:]
+        var pendings: [String: PendingEdit] = [:]
+        func readBaseline(_ bookKey: String) -> BookRecord? { bases[bookKey] }
+        func writeBaseline(_ bookKey: String, _ record: BookRecord) -> Bool {
+            bases[bookKey] = record
+            return true
+        }
+        func clearBaseline(_ bookKey: String) { bases[bookKey] = nil }
+        func readPending(_ bookKey: String) -> PendingEdit? { pendings[bookKey] }
+        func writePending(_ bookKey: String, _ edit: PendingEdit) -> Bool {
+            pendings[bookKey] = edit
+            return true
+        }
+        func clearPending(_ bookKey: String) { pendings[bookKey] = nil }
+    }
+
+    // MARK: - Fixtures
+
+    private func serverBook(_ title: String, progress: Double) -> Book {
+        var book = Book(title: title, author: "", progress: progress)
+        book.id = UUID()
+        book.origin = .server
+        book.remotePath = "/Books/\(title).epub"
+        book.remoteShelfIdentity = identity
+        return book
+    }
+
+    private func record(
+        progress: Double,
+        page: Int? = 154,
+        bookmarks: [BookBookmark] = [],
+        updatedAt: Date = Date(timeIntervalSince1970: 1_000)
+    ) -> BookRecord {
+        var record = BookRecord(bookKey: "key", relativePath: "/Books/伦敦蒙难记.epub", title: "伦敦蒙难记")
+        record.progress = progress
+        record.page = page
+        record.bookmarks = bookmarks
+        record.updatedAt = updatedAt
+        record.deviceName = "test-device"
+        return record
+    }
+
+    private func makeLibrary(_ books: [Book]) -> LibraryStore {
+        let store = LibraryStore(
+            isolatedFileURL: tempDirectory.appendingPathComponent("library.json"),
+            defaults: defaults
+        )
+        store.cancelRecordWriter = { _, _, _ in }
+        store.books = books
+        return store
+    }
+
+    private func bookmark(_ id: UUID, page: Int) -> BookBookmark {
+        BookBookmark(
+            id: id, locator: "page:\(page)", page: page,
+            label: "bm", createdAt: Date(timeIntervalSince1970: 500)
+        )
+    }
+
+    private func coordinator(full: TimeInterval = 0.15, manual: TimeInterval = 0.15) -> ReaderSyncCoordinator {
+        ReaderSyncCoordinator(fullSyncTimeout: full, manualSyncTimeout: manual)
+    }
+
+    // MARK: - P0-1 手动同步不得用旧 baseline 覆盖领先的本机进度
+
+    func testManualSyncPushesLeadingLibraryProgressInsteadOfRollingBackToBaseline() async {
+        let book = serverBook("伦敦蒙难记", progress: 0.7149)
+        let library = makeLibrary([book])
+        let baseline = record(progress: 0.6554)
+        let remote = FakeRemote(current: baseline)
+        let meta = MemMeta()
+        meta.bases["key"] = baseline
+
+        let local = BookRecordSyncPlanner.manualSyncLocal(
+            pending: nil,
+            baseline: baseline,
+            libraryProgress: book.progress,
+            libraryIsFinished: book.isFinished
+        )
+        XCTAssertEqual(local?.progress ?? -1, 0.7149, accuracy: 1e-9,
+                       "手动同步底稿必须并入领先的书库进度，不能原样拿旧 baseline 0.6554 当底稿")
+
+        guard let local else { return XCTFail("有 baseline 时必须能构造手动同步底稿") }
+        switch BookRecordSyncPlanner.plan(local: local, remote: baseline, base: baseline) {
+        case .push(let toPush):
+            XCTAssertEqual(toPush.progress, 0.7149, accuracy: 1e-9,
+                           "领先的本机进度必须成为 push 内容")
+        case .upToDate:
+            XCTFail("服务器未变时不能判 .upToDate(baseline)，否则后续 applySynced 会把 71% 改回 66%")
+        default:
+            XCTFail("预期 .push，实际 planner 走了其他分支")
+        }
+
+        let syncer = BookRecordSyncer(
+            remote: remote,
+            meta: meta,
+            now: { Date(timeIntervalSince1970: 2_000) },
+            deviceName: { "test-device" }
+        )
+        let outcome = await syncer.sync(bookKey: "key", local: local)
+        guard case .synchronized(let synced, let wroteRemote) = outcome else {
+            return XCTFail("预期同步成功，实际：\(outcome)")
+        }
+        XCTAssertTrue(wroteRemote, "领先的本机进度必须真正推到服务器，不能只是丢弃不推")
+        XCTAssertEqual(synced.progress, 0.7149, accuracy: 1e-9)
+        let remoteProgress = await remote.snapshot()?.progress ?? -1
+        XCTAssertEqual(remoteProgress, 0.7149, accuracy: 1e-9,
+                       "服务器记录必须更新为领先的本机进度 0.7149，而不是停在 0.6554")
+
+        RecordSyncUI.applySynced(outcome, book: book, library: library)
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0.7149, accuracy: 1e-9,
+                       "手动同步后卡片进度不得被旧 baseline 0.6554 改回去")
+    }
+
+    func testManualSyncDoesNotOverrideCancelPendingOrFinishedWithLibraryProgress() {
+        var cancelled = record(progress: 0, page: nil)
+        cancelled.cancelled = true
+        let kept = BookRecordSyncPlanner.adoptingLeadingLibraryProgress(
+            cancelled, libraryProgress: 0.8, libraryIsFinished: false
+        )
+        XCTAssertEqual(kept.progress, 0, "取消 pending 的 0 进度不能被旧书库进度覆盖")
+        XCTAssertTrue(kept.cancelled == true)
+
+        var baseline = record(progress: 0.4)
+        let finished = BookRecordSyncPlanner.adoptingLeadingLibraryProgress(
+            baseline, libraryProgress: 0.9, libraryIsFinished: true
+        )
+        XCTAssertEqual(finished.progress, 0.4, "已读完书不走手动进度抬升，完成状态由完成通道处理")
+
+        baseline.progress = 0.8
+        let lower = BookRecordSyncPlanner.adoptingLeadingLibraryProgress(
+            baseline, libraryProgress: 0.2, libraryIsFinished: false
+        )
+        XCTAssertEqual(lower.progress, 0.8, "书库进度落后时不能把底稿改低")
+    }
+
+    // MARK: - P1-3 全量拉取：远端只改集合时保留领先本机进度
+
+    func testPullWithCollectionOnlyChangePreservesLeadingLocalProgress() {
+        let book = serverBook("伦敦蒙难记", progress: 0.7149)
+        let library = makeLibrary([book])
+        let first = bookmark(UUID(), page: 10)
+        let second = bookmark(UUID(), page: 100)
+        let baseline = record(progress: 0.6554, bookmarks: [first])
+        var remote = baseline
+        remote.bookmarks = [first, second]
+        remote.updatedAt = Date(timeIntervalSince1970: 2_000)
+
+        XCTAssertTrue(
+            RecordPullGate.preservesLeadingLocalProgress(
+                remote: remote, baseline: baseline,
+                localProgress: book.progress, isFinished: book.isFinished
+            ),
+            "远端只加书签、标量仍等于 baseline 且本机 71% 领先 → 必须保留本机进度"
+        )
+        let result = RecordSyncUI.applyPulled(remote, baseline: baseline, book: book, library: library)
+        XCTAssertEqual(result, .preservedLocal,
+                       "纯集合更新不得把领先的 71% 写回旧 baseline 66%（P1-3）")
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0.7149, accuracy: 1e-9,
+                       "全量拉取后书库进度必须保持 0.7149")
+
+        // 远端标量真的变了：照常应用（不能把正常跨设备进度挡住）。
+        var advanced = remote
+        advanced.progress = 0.82
+        let secondPass = RecordSyncUI.applyPulled(
+            advanced, baseline: baseline, book: book, library: library
+        )
+        XCTAssertEqual(secondPass, .changed, "远端进度真的更新到 82% 时必须应用")
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0.82, accuracy: 1e-9)
+    }
+
+    func testPullStillCorrectsWhenLocalIsBehindBaseline() {
+        let book = serverBook("伦敦蒙难记", progress: 0.02)
+        let library = makeLibrary([book])
+        let baseline = record(progress: 0.6554, bookmarks: [bookmark(UUID(), page: 10)])
+        var remote = baseline
+        remote.bookmarks.append(bookmark(UUID(), page: 100))
+
+        XCTAssertFalse(
+            RecordPullGate.preservesLeadingLocalProgress(
+                remote: remote, baseline: baseline,
+                localProgress: book.progress, isFinished: book.isFinished
+            ),
+            "本机落后时不能触发领先保护"
+        )
+        let result = RecordSyncUI.applyPulled(remote, baseline: baseline, book: book, library: library)
+        XCTAssertEqual(result, .changed, "本机 2% 落后 baseline 66% 时仍要纠正")
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0.6554, accuracy: 1e-9)
+    }
+
+    // MARK: - P2-6 applyReporting 不把无变化 / 被拒绝记录算作已拉取
+
+    func testApplyReportingDistinguishesChangedGuardedAndMissingBook() {
+        var book = serverBook("已读完", progress: 1.0)
+        book.isFinished = true
+        let library = makeLibrary([book])
+        let stale = record(progress: 0.5, updatedAt: Date(timeIntervalSince1970: 1_500))
+
+        XCTAssertTrue(
+            RecordSyncUI.apply(stale, bookID: book.id, library: library),
+            "兼容语义：书仍在库即返回 true（基线可以推进）"
+        )
+        XCTAssertEqual(
+            RecordSyncUI.applyReporting(stale, bookID: book.id, library: library),
+            .unchanged,
+            "已读完书的 <1 记录被守卫拒绝，没有真实变化，不能计入 pulled（P2-6）"
+        )
+        XCTAssertEqual(library.books.first?.progress ?? -1, 1.0)
+        XCTAssertEqual(
+            RecordSyncUI.applyReporting(stale, bookID: UUID(), library: library),
+            .missingBook,
+            "书不在库必须与无变化 / 被拒绝区分"
+        )
+    }
+
+    // MARK: - P2-2 拉取循环使用书库当前进度而非 home 同步前快照
+
+    func testLiveBookForPullUsesCurrentLibraryProgress() {
+        let book = serverBook("伦敦蒙难记", progress: 0.2)
+        let library = makeLibrary([book])
+        let staleSnapshot = library.books
+        library.applyReadingRecord(bookID: book.id, progress: 0.6, page: nil)
+        XCTAssertEqual(staleSnapshot.first?.progress ?? -1, 0.2, accuracy: 1e-9,
+                       "前提：旧快照仍停在 0.2")
+        XCTAssertEqual(
+            ReaderSyncCoordinator.liveBookForPull(staleSnapshot[0], library: library).progress,
+            0.6,
+            accuracy: 1e-9,
+            "拉取循环必须读取 home 同步后的书库当前进度 0.6，不能用旧快照 0.2 做漂移判定"
+        )
+    }
+
+    // MARK: - 转圈：fullSync / syncNow 等待有明确上界且退出路径复位状态
+
+    func testFullSyncDeadlineShowsErrorAndResetsRunningState() async {
+        let defaults = UserDefaults.standard
+        let oldAt = defaults.object(forKey: "bookself.sync.lastFullSyncAt")
+        let oldSummary = defaults.string(forKey: "bookself.sync.lastFullSyncSummary")
+        defer {
+            if let oldAt { defaults.set(oldAt, forKey: "bookself.sync.lastFullSyncAt") }
+            else { defaults.removeObject(forKey: "bookself.sync.lastFullSyncAt") }
+            if let oldSummary { defaults.set(oldSummary, forKey: "bookself.sync.lastFullSyncSummary") }
+            else { defaults.removeObject(forKey: "bookself.sync.lastFullSyncSummary") }
+        }
+
+        let coordinator = coordinator()
+        let started = Date()
+        let report = await coordinator.runFullSyncWithDeadline(timeout: 0.15) {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            var report = FullSyncReport()
+            report.planSynced = true
+            report.homeSynced = true
+            return report
+        }
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertLessThan(elapsed, 2.0,
+                          "挂死的 fullSync 操作必须在超时后立刻返回，不能一直转圈")
+        XCTAssertFalse(coordinator.isFullSyncRunning,
+                       "超时退出后必须复位 isFullSyncRunning")
+        XCTAssertTrue(report.libraryError?.contains("同步超时") == true,
+                      "超时必须有可见错误，不能只藏 spinner：\(report.libraryError ?? "nil")")
+        XCTAssertFalse(report.succeeded)
+        XCTAssertTrue(coordinator.lastFullSyncSummary.contains("未完成"),
+                      "上次同步摘要必须如实显示未完成：\(coordinator.lastFullSyncSummary)")
+        XCTAssertTrue(coordinator.lastFullSyncSummary.contains("超时"),
+                      "上次同步摘要必须写明超时：\(coordinator.lastFullSyncSummary)")
+
+        // 复位后可以立刻再次发起（不会永久卡在「正在同步，请稍候」）。
+        let next = await coordinator.runFullSyncWithDeadline(timeout: 1.0) {
+            var report = FullSyncReport()
+            report.libraryCount = 1
+            report.planSynced = true
+            report.homeSynced = true
+            return report
+        }
+        XCTAssertNil(next.libraryError, "超时后必须能正常开始下一次全量同步")
+        XCTAssertFalse(coordinator.isFullSyncRunning)
+    }
+
+    func testManualSyncWaitTimeoutResetsStateAndShowsAlert() async {
+        let coordinator = coordinator()
+        let started = Date()
+        let outcome = await coordinator.awaitManualSyncWait(key: "key", timeout: 0.15) {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            return .synchronized(record: BookRecord(bookKey: "key", relativePath: "", title: ""), wroteRemote: false)
+        }
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertLessThan(elapsed, 2.0,
+                          "串行链挂死时手动同步必须在超时后返回，不能永远停在 inProgress")
+        XCTAssertNil(outcome)
+        XCTAssertEqual(coordinator.states["key"], .failed,
+                       "超时后 states[key] 必须复位为 .failed，不能留在 .inProgress")
+        XCTAssertEqual(coordinator.alert?.title, "同步超时",
+                       "超时必须给出用户可见错误，不能只藏 spinner")
+        XCTAssertTrue(coordinator.alert?.message.contains("秒") == true,
+                      "错误文案应说明等待了多久：\(coordinator.alert?.message ?? "nil")")
+    }
+
+    func testManualSyncWaitClearsInProgressWhenOperationReturnsNil() async {
+        let coordinator = coordinator()
+        let outcome = await coordinator.awaitManualSyncWait(key: "key2", timeout: 1.0) {
+            return nil
+        }
+        XCTAssertNil(outcome)
+        XCTAssertEqual(coordinator.states["key2"], .notSynced,
+                       "排队期间配置变化 / 无结果时也必须把 inProgress 复位为 notSynced")
+        XCTAssertNil(coordinator.alert)
+    }
+
+    /// 纯计时器契约：超时返回 timedOut，正常完成返回 finished。
+    func testMainActorTimeoutReturnsTimedOutAndFinished() async {
+        let timed = await MainActorTimeout.race(seconds: 0.05) { () -> Int in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            return 1
+        }
+        if case .finished = timed {
+            XCTFail("挂死操作必须返回 timedOut")
+        }
+
+        let fast = await MainActorTimeout.race(seconds: 1.0) { () -> Int in
+            return 7
+        }
+        switch fast {
+        case .finished(let value):
+            XCTAssertEqual(value, 7)
+        case .timedOut:
+            XCTFail("未超时的操作必须返回 finished")
+        }
+    }
+}
