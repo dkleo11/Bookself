@@ -611,6 +611,19 @@ final class SyncHangFixTests: XCTestCase {
                        "超时后晚到的 alert 不得覆盖超时提示（P1-3）")
     }
 
+    /// P1-5：默认全量超时必须覆盖实测首轮 2–3 分钟的 280 本同步。
+    func testFullSyncDefaultTimeoutCoversLargeFirstRound() {
+        XCTAssertGreaterThanOrEqual(
+            ReaderSyncCoordinator.defaultFullSyncTimeout, 240,
+            "首轮 274 本实测 2–3 分钟；45s 会把正常首轮稳定判成超时失败（P1-5）"
+        )
+        XCTAssertGreaterThan(
+            ReaderSyncCoordinator.defaultFullSyncTimeout,
+            ReaderSyncCoordinator.passivePullInterval + 60,
+            "全量预算必须明显大于增量路径加被动等待，不能把 waitForPassivePull 算进同一硬预算"
+        )
+    }
+
     func testManualSyncWaitClearsInProgressWhenOperationReturnsNil() async {
         let coordinator = coordinator()
         let outcome = await coordinator.awaitManualSyncWait(key: "key2", timeout: 1.0) {

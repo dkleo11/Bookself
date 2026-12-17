@@ -336,7 +336,12 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     /// 全量同步（「立即同步」/「刷新书库」）总等待上限：超时给出可见错误并复位状态，
     /// 不再等底层 SMB 逐个 60s 超时叠加。
-    static let defaultFullSyncTimeout: TimeInterval = 45
+    ///
+    /// P1-5 依据：仓库实测文档记录首轮无 baseline 逐本读 274 份记录需 2–3 分钟
+    ///（docs/AGENT-IOS-SYNC-P1-REPORT.md:118 等），后续增量约 18s。45s 会把正常首轮
+    /// 稳定判死，故放宽到 300s 覆盖真实首轮；`waitForPassivePull`（最多 30s）不计入
+    /// 该硬预算（见 `runFullSyncWithDeadline(waitForPassive:)`）。
+    static let defaultFullSyncTimeout: TimeInterval = 300
     /// 单本「同步阅读记录」等待上限（含串行链排队）。
     static let defaultManualSyncTimeout: TimeInterval = 30
 
@@ -1495,7 +1500,7 @@ final class ReaderSyncCoordinator: ObservableObject {
             return report
         }
 
-        return await runFullSyncWithDeadline(timeout: fullSyncTimeout) {
+        return await runFullSyncWithDeadline(timeout: fullSyncTimeout, waitForPassive: true) {
             await self.performFullSync(
                 library: library, userInitiated: userInitiated, settings: settings
             )
@@ -1508,8 +1513,10 @@ final class ReaderSyncCoordinator: ObservableObject {
     /// P1-3/P1-4：超时只取消工作任务的协作标志，底层 SMB 调用可能晚到收尾；此时用
     /// `activeFullSyncToken` 记录孤儿任务，`fullSyncOrphanActive` 阻止新的 fullSync /
     /// 被动拉取并发写状态，直到孤儿真正返回才清除。
+    /// P1-5：`waitForPassive` 在超时计时开始之前完成，不占用这次硬预算。
     func runFullSyncWithDeadline(
         timeout: TimeInterval,
+        waitForPassive: Bool = false,
         operation: @escaping @MainActor () async -> FullSyncReport
     ) async -> FullSyncReport {
         guard !isFullSyncRunning, !fullSyncOrphanActive else {
@@ -1526,6 +1533,18 @@ final class ReaderSyncCoordinator: ObservableObject {
             isFullSyncRunning = false
             if !timedOut, activeFullSyncToken == token {
                 activeFullSyncToken = nil
+            }
+        }
+
+        if waitForPassive {
+            await waitForPassivePull()
+            if Task.isCancelled {
+                var cancelled = FullSyncReport()
+                cancelled.startedAt = Date()
+                cancelled.finishedAt = Date()
+                cancelled.libraryError = "同步已取消"
+                finish(cancelled)
+                return cancelled
             }
         }
 
@@ -1574,8 +1593,7 @@ final class ReaderSyncCoordinator: ObservableObject {
         report.startedAt = Date()
         // 自动拉取正在读同一台服务器：等它收工再跑全量，避免两条 home.json
         // 「读 → 合并 → 写」交错（SMB 没有 CAS）。
-        await waitForPassivePull()
-        if Task.isCancelled { return report }
+        // P1-5：这段等待已移到 `runFullSyncWithDeadline` 计时之前，不计入硬超时预算。
 
         // 整条链路共用一条 target：`userInitiated` 一旦为真，后面五步的记录读写
         // （含 SidecarStore 内部的 write/回滚重试）都会继承用户准入路径。
