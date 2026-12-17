@@ -577,6 +577,36 @@ enum RecordPullGate {
         guard server - localProgress > tolerance else { return nil }
         return server
     }
+
+    /// 拉取到的服务器记录是否仍应保留本机领先的未读完进度（P1-2）。
+    ///
+    /// 服务器书在阅读中只写 `library.progress`、不落 pending，本机领先 baseline 是常态。
+    /// 旧实现只在「有 baseline 且远端标量逐字段等于 baseline」时才保护，导致三类回退：
+    /// 1. 升级后首次全量拉取 baseline 为空；
+    /// 2. 另一台设备只翻页 / 迁移 locator（progress 没动但 page/locator 变了）；
+    /// 3. 远端进度小幅前进但仍低于本机（baseline 66% → remote 70%，本机 71.49%）。
+    ///
+    /// 口径统一为：只要本机未读完且 `0 < local < 1`、远端不是取消事实也不是 100% 完成、
+    /// 远端有限进度仍低于本机，就保留本机进度（集合仍随 baseline 推进）。
+    /// 远端取消（`cancelled == true`）与远端 100% 必须正常应用，不能被保护挡住；
+    /// 本机落后（local <= remote）同样返回 false 走纠正路径。`baseline` 保留在签名里
+    /// 兼容调用方，不再要求非空。
+    static func preservesLeadingLocalProgress(
+        remote: BookRecord,
+        baseline: BookRecord?,
+        localProgress: Double,
+        isFinished: Bool = false
+    ) -> Bool {
+        _ = baseline
+        guard !isFinished, localProgress.isFinite else { return false }
+        let local = min(max(localProgress, 0), 1)
+        guard local > 0, local < 1 else { return false }
+        guard remote.progress.isFinite else { return false }
+        // 跨设备取消 / 读完是完成状态事件，必须照常应用。
+        guard remote.cancelled != true, remote.progress < 1 else { return false }
+        let remoteProgress = min(max(remote.progress, 0), 1)
+        return local > remoteProgress + 1e-9
+    }
 }
 
 /// 阅读计划写入的纯决策层：SMB 不可单测，把「写前合并 / 回读确认」抽出来锁定。
@@ -2420,6 +2450,80 @@ enum BookRecordSyncPlanner {
         baseline: BookRecord?
     ) -> BookRecord? {
         pending ?? baseline
+    }
+
+    /// 手动「同步阅读记录」的底稿：在 pending → baseline 快照之上并入**本机书库里
+    /// 已经领先的未读完进度**（P0-1）。
+    ///
+    /// 服务器书在阅读中只写 `library.progress`、通常没有 pending；若直接拿旧 baseline
+    /// 当底稿，planner 看到 `local == remote == base` 会返回 `.upToDate(base)`，随后
+    /// `RecordSyncUI.applySynced` 把书库进度改回旧 baseline（真实 71%→66%）。这里把
+    /// 领先的书库标量当作本机改动：planner 判 `localChanged` 并 push 上去，既不回退
+    /// 卡片，也让用户真正读到进度同步到服务器。
+    ///
+    /// 只抬未读完且未取消的记录；已读完（1.0）由完成状态通道处理，取消 pending 的
+    /// 0 进度不能被旧书库值覆盖。
+    static func manualSyncLocal(
+        pending: BookRecord?,
+        baseline: BookRecord?,
+        libraryProgress: Double,
+        libraryIsFinished: Bool,
+        libraryPage: Int? = nil,
+        libraryLocator: String? = nil,
+        now: Date = Date()
+    ) -> BookRecord? {
+        guard let snapshot = manualSyncLocal(pending: pending, baseline: baseline) else {
+            return nil
+        }
+        return adoptingLeadingLibraryProgress(
+            snapshot,
+            libraryProgress: libraryProgress,
+            libraryIsFinished: libraryIsFinished,
+            libraryPage: libraryPage,
+            libraryLocator: libraryLocator,
+            now: now
+        )
+    }
+
+    /// 把本机书库领先的未读完成进度并进记录底稿（P0-1 / P1-3 共用的方向保护）。
+    /// 取消事实（`cancelled`）与已读完状态绝不被旧书库进度覆盖。
+    ///
+    /// P1-1：抬 `progress` 时必须同步抬 `updatedAt`。无 pending / 无 baseline 的 seed
+    /// 分支走 `plan(local:remote:base:nil)`，该分支只按 `isBodyNewer`（仅比
+    /// `updatedAt`）选标量；时间相同会选中 remote → `.pull(remote)` → 领先进度回退。
+    ///
+    /// P1-2（口径）：进度抬到书库当前位置时，旧 `page` / `locator` 指向的是被抬升前
+    /// 的旧位置，不能一起留在记录里。调用方提供 `libraryPage` / `libraryLocator` 就
+    /// 晋升；提供不了就清空（`locator = nil`、`page = nil`），让其它设备按进度兜底
+    /// 恢复，而不是按旧锚点落回旧页。
+    static func adoptingLeadingLibraryProgress(
+        _ record: BookRecord,
+        libraryProgress: Double,
+        libraryIsFinished: Bool,
+        libraryPage: Int? = nil,
+        libraryLocator: String? = nil,
+        now: Date = Date()
+    ) -> BookRecord {
+        guard !libraryIsFinished, record.cancelled != true, libraryProgress.isFinite else { return record }
+        let clamped = min(max(libraryProgress, 0), 1)
+        guard clamped > 0, clamped < 1 else { return record }
+        let current = record.progress.isFinite ? min(max(record.progress, 0), 1) : 0
+        guard clamped > current + 1e-9 else { return record }
+        var updated = record
+        updated.progress = clamped
+        // 必须严格晚于记录原时间，保证 base == nil 时 isBodyNewer 选本机标量。
+        updated.updatedAt = max(now, record.updatedAt.addingTimeInterval(0.001))
+        if let libraryPage, libraryPage > 0 {
+            updated.page = libraryPage
+        } else {
+            updated.page = nil
+        }
+        if let libraryLocator, !libraryLocator.isEmpty {
+            updated.locator = libraryLocator
+        } else {
+            updated.locator = nil
+        }
+        return updated
     }
 
     /// 本机完全没有快照时读到的服务器记录，能不能当底稿？
