@@ -166,6 +166,13 @@ struct RecordSyncTarget {
     let userInitiated: Bool
 }
 
+/// 一轮拉取里已应用、等待批量写 baseline 的一条记录（含当次枚举到的服务器指纹）。
+struct AppliedPullRecord {
+    var key: String
+    var record: BookRecord
+    var stamp: RemoteFileStamp?
+}
+
 private enum SyncTrigger {
     case reader   // 阅读器日常保存（不打断阅读，失败不弹 alert）
     case manual   // 书库卡片手动同步（失败弹 alert，冲突弹面板）
@@ -1672,12 +1679,7 @@ final class ReaderSyncCoordinator: ObservableObject {
         var failed = 0
         var skipped = 0
         /// 应用成功、等批量落盘后再写基线的书。
-        struct AppliedPull {
-            var key: String
-            var record: BookRecord
-            var stamp: RemoteFileStamp?
-        }
-        var applied: [AppliedPull] = []
+        var applied: [AppliedPullRecord] = []
         /// 本次扫描的每本书的状态。最后一次性并入 `states`，只发一次 UI 刷新。
         var scanStates: [String: SyncState] = [:]
         // 逐本 `update` → `save()` 会对整库 JSON 重新 encode（12–13ms/本）：274 本
@@ -1801,27 +1803,14 @@ final class ReaderSyncCoordinator: ObservableObject {
                 scanStates[key] = .upToDate
                 pulled += 1
             }
-            applied.append(AppliedPull(key: key, record: record, stamp: serverStamp))
+            applied.append(AppliedPullRecord(key: key, record: record, stamp: serverStamp))
         }
 
         // 先一次落盘，再推进基线：基线一旦写早（落盘前崩溃），下一轮会因指纹相同
         // 跳过这本书，书架上的新进度就永久丢了。顺序反过来才安全。
         library.endBatchUpdate()
         batchOpen = false
-        for item in applied {
-            if !meta.writeBaseline(item.key, item.record) {
-                NSLog("Bookself: 拉取记录后写 baseline 失败（磁盘不可写？）：\(item.key)")
-            } else {
-                baselineKeys.insert(item.key)
-            }
-            // 基线指纹必须是**本次枚举**看到的那个值：回读后再 stat 会把枚举之后
-            // 别的设备新写的内容记成「已看过」，下一轮就漏掉。
-            if let stamp = item.stamp {
-                meta.writeServerStamp(item.key, stamp)
-            } else {
-                meta.clearServerStamp(item.key)
-            }
-        }
+        baselineKeys.formUnion(Self.persistPulledBaselines(applied, meta: meta))
 
         // 一次性发布：`states` 是 @Published，书库卡片（RecordSyncStatusIcon）随之刷新。
         // 冲突 / 本次正在手动同步中的书不能被扫描结果盖掉。
@@ -1840,6 +1829,31 @@ final class ReaderSyncCoordinator: ObservableObject {
     /// P2-2：拉取循环取书库当前状态（home 同步 / 并发应用后），同名书以书库为准。
     static func liveBookForPull(_ snapshot: Book, library: LibraryStore) -> Book {
         library.books.first { $0.id == snapshot.id } ?? snapshot
+    }
+
+    /// 把本轮确认过的服务器记录落成 baseline + 文件指纹（P1-2 含 `.preservedLocal`
+    /// 也要推进，否则同一份指纹下一轮还会逐本重读）。抽成静态方法便于单测验证落盘。
+    @discardableResult
+    static func persistPulledBaselines(
+        _ items: [AppliedPullRecord],
+        meta: FileSyncMetaStore
+    ) -> Set<String> {
+        var written: Set<String> = []
+        for item in items {
+            if !meta.writeBaseline(item.key, item.record) {
+                NSLog("Bookself: 拉取记录后写 baseline 失败（磁盘不可写？）：\(item.key)")
+            } else {
+                written.insert(item.key)
+            }
+            // 基线指纹必须是**本次枚举**看到的那个值：回读后再 stat 会把枚举之后
+            // 别的设备新写的内容记成「已看过」，下一轮就漏掉。
+            if let stamp = item.stamp {
+                meta.writeServerStamp(item.key, stamp)
+            } else {
+                meta.clearServerStamp(item.key)
+            }
+        }
+        return written
     }
 
     /// 按 home.json 找「另一台设备刚读过」的书，作为被动拉取候选。

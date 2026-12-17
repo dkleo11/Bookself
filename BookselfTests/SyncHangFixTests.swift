@@ -297,6 +297,145 @@ final class SyncHangFixTests: XCTestCase {
         XCTAssertEqual(library.books.first?.progress ?? -1, 0.6554, accuracy: 1e-9)
     }
 
+    /// P1-2：baseline 为空 / 远端只改 page-locator / 远端小幅前进仍低于本机，
+    /// 三种情况都必须保留领先的本地进度，不能写回远端旧值。
+    func testPullPreservesLeadingProgressWithoutBaselineAndForPageOnlyOrSmallAdvance() {
+        let book = serverBook("伦敦蒙难记", progress: 0.7149)
+        let library = makeLibrary([book])
+        let baseline = record(progress: 0.6554, page: 154)
+
+        // 1) baseline 为空（升级后首次全量拉取）。
+        XCTAssertTrue(
+            RecordPullGate.preservesLeadingLocalProgress(
+                remote: baseline, baseline: nil,
+                localProgress: book.progress, isFinished: book.isFinished
+            ),
+            "baseline 为空时本机 71% 仍领先远端 66%，必须保留本机进度"
+        )
+        XCTAssertEqual(
+            RecordSyncUI.applyPulled(baseline, baseline: nil, book: book, library: library),
+            .preservedLocal,
+            "首次全量拉取（无 baseline）不得把 0.7149 回退成 0.6554"
+        )
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0.7149, accuracy: 1e-9)
+
+        // 2) 远端只改 page / locator（progress 仍等于 baseline）。
+        var pageOnly = baseline
+        pageOnly.page = 170
+        pageOnly.locator = "ep:chapter5:120:10:quote"
+        pageOnly.updatedAt = Date(timeIntervalSince1970: 2_000)
+        XCTAssertTrue(
+            RecordPullGate.preservesLeadingLocalProgress(
+                remote: pageOnly, baseline: baseline,
+                localProgress: book.progress, isFinished: book.isFinished
+            ),
+            "远端只改 page/locator、progress 未变且仍低于本机，必须保留本机进度"
+        )
+        XCTAssertEqual(
+            RecordSyncUI.applyPulled(pageOnly, baseline: baseline, book: book, library: library),
+            .preservedLocal,
+            "远端只改页码/locator 不得把领先进度写回旧 baseline"
+        )
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0.7149, accuracy: 1e-9)
+
+        // 3) 远端进度小幅前进（66% → 70%）但仍低于本机 71.49%。
+        var smallAdvance = baseline
+        smallAdvance.progress = 0.70
+        smallAdvance.updatedAt = Date(timeIntervalSince1970: 2_000)
+        XCTAssertTrue(
+            RecordPullGate.preservesLeadingLocalProgress(
+                remote: smallAdvance, baseline: baseline,
+                localProgress: book.progress, isFinished: book.isFinished
+            ),
+            "远端只到 70%、本机 71.49% 领先，不能把卡片进度往回拉"
+        )
+        XCTAssertEqual(
+            RecordSyncUI.applyPulled(smallAdvance, baseline: baseline, book: book, library: library),
+            .preservedLocal,
+            "远端小幅前进但仍低于本机时必须保留本机进度"
+        )
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0.7149, accuracy: 1e-9)
+    }
+
+    /// P1-2：远端取消是完成状态事实，不能被领先保护挡住。
+    func testPullAppliesRemoteCancelInsteadOfPreservingLeadingProgress() {
+        let book = serverBook("伦敦蒙难记", progress: 0.7149)
+        let library = makeLibrary([book])
+        let baseline = record(progress: 0.6554)
+        var cancelled = record(progress: 0, page: nil, updatedAt: Date(timeIntervalSince1970: 3_000))
+        cancelled.cancelled = true
+        cancelled.finishedChangedAt = Date(timeIntervalSince1970: 3_000)
+
+        XCTAssertFalse(
+            RecordPullGate.preservesLeadingLocalProgress(
+                remote: cancelled, baseline: baseline,
+                localProgress: book.progress, isFinished: book.isFinished
+            ),
+            "远端取消是完成状态事件，必须走正常应用"
+        )
+        XCTAssertEqual(
+            RecordSyncUI.applyPulled(cancelled, baseline: baseline, book: book, library: library),
+            .changed,
+            "远端取消记录必须应用，不能被领先进度保护吞掉"
+        )
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0, accuracy: 1e-9,
+                       "远端取消后卡片进度必须落到 0")
+    }
+
+    /// P1-2：远端读到 100% 是完成事件，不能被领先保护挡住。
+    func testPullAppliesRemoteHundredPercentInsteadOfPreservingLeadingProgress() {
+        let book = serverBook("伦敦蒙难记", progress: 0.7149)
+        let library = makeLibrary([book])
+        let baseline = record(progress: 0.6554)
+        var finished = record(progress: 1.0, page: 300, updatedAt: Date(timeIntervalSince1970: 3_000))
+        finished.finishedChangedAt = Date(timeIntervalSince1970: 3_000)
+
+        XCTAssertFalse(
+            RecordPullGate.preservesLeadingLocalProgress(
+                remote: finished, baseline: baseline,
+                localProgress: book.progress, isFinished: book.isFinished
+            ),
+            "远端 100% 是完成事件，必须正常应用"
+        )
+        XCTAssertEqual(
+            RecordSyncUI.applyPulled(finished, baseline: baseline, book: book, library: library),
+            .changed,
+            "远端 100% 记录必须应用，不能被领先进度保护挡住"
+        )
+        XCTAssertEqual(library.books.first?.progress ?? -1, 1, accuracy: 1e-9)
+        XCTAssertTrue(library.books.first?.isFinished == true, "远端 100% 必须归一成已读完")
+    }
+
+    /// P1-2：`.preservedLocal` 也必须推进 baseline / 指纹，下一轮同指纹不再逐本重读。
+    func testPreservedLocalPullPersistsBaselineAndServerStamp() {
+        let book = serverBook("伦敦蒙难记", progress: 0.7149)
+        let library = makeLibrary([book])
+        let first = bookmark(UUID(), page: 10)
+        let baseline = record(progress: 0.6554, bookmarks: [first])
+        var remote = baseline
+        remote.bookmarks = [first, bookmark(UUID(), page: 100)]
+        remote.updatedAt = Date(timeIntervalSince1970: 2_000)
+
+        let result = RecordSyncUI.applyPulled(
+            remote, baseline: baseline, book: book, library: library
+        )
+        XCTAssertEqual(result, .preservedLocal)
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0.7149, accuracy: 1e-9)
+
+        let meta = FileSyncMetaStore(directory: tempDirectory.appendingPathComponent("pull-meta", isDirectory: true))
+        let stamp = RemoteFileStamp(modifiedAt: Date(timeIntervalSince1970: 2_000), byteCount: 321)
+        let written = ReaderSyncCoordinator.persistPulledBaselines(
+            [AppliedPullRecord(key: "key", record: remote, stamp: stamp)],
+            meta: meta
+        )
+        XCTAssertEqual(written, ["key"], "preservedLocal 确认过的记录必须落 baseline")
+        let stored = meta.readBaseline("key")
+        XCTAssertEqual(stored?.progress ?? -1, 0.6554, accuracy: 1e-9)
+        XCTAssertEqual(stored?.bookmarks.count, 2, "baseline 必须包含远端新集合")
+        XCTAssertEqual(meta.readServerStamp("key"), stamp,
+                       "preservedLocal 后必须同时推进服务器文件指纹")
+    }
+
     // MARK: - P2-6 applyReporting 不把无变化 / 被拒绝记录算作已拉取
 
     func testApplyReportingDistinguishesChangedGuardedAndMissingBook() {

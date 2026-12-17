@@ -578,26 +578,32 @@ enum RecordPullGate {
         return server
     }
 
-    /// 拉取到的服务器记录是否只有集合变化、标量仍等于 baseline（P1-3）。
+    /// 拉取到的服务器记录是否仍应保留本机领先的未读完进度（P1-2）。
     ///
     /// 服务器书在阅读中只写 `library.progress`、不落 pending，本机领先 baseline 是常态。
-    /// 另一台设备只改了书签 / 笔记 / 高亮时文件指纹变化 → `needsPull=true`，但记录里的
-    /// 进度仍是旧 baseline；此时把进度的旧值写回书库会让卡片百分比倒退。
+    /// 旧实现只在「有 baseline 且远端标量逐字段等于 baseline」时才保护，导致三类回退：
+    /// 1. 升级后首次全量拉取 baseline 为空；
+    /// 2. 另一台设备只翻页 / 迁移 locator（progress 没动但 page/locator 变了）；
+    /// 3. 远端进度小幅前进但仍低于本机（baseline 66% → remote 70%，本机 71.49%）。
     ///
-    /// 返回 true = 保留本机领先的未读完进度（只推进 baseline / 指纹，不改书库进度）。
-    /// 远端标量真的变了（或本机落后 / 已读完）时返回 false，照旧应用服务器记录。
+    /// 口径统一为：只要本机未读完且 `0 < local < 1`、远端不是取消事实也不是 100% 完成、
+    /// 远端有限进度仍低于本机，就保留本机进度（集合仍随 baseline 推进）。
+    /// 远端取消（`cancelled == true`）与远端 100% 必须正常应用，不能被保护挡住；
+    /// 本机落后（local <= remote）同样返回 false 走纠正路径。`baseline` 保留在签名里
+    /// 兼容调用方，不再要求非空。
     static func preservesLeadingLocalProgress(
         remote: BookRecord,
         baseline: BookRecord?,
         localProgress: Double,
         isFinished: Bool = false
     ) -> Bool {
+        _ = baseline
         guard !isFinished, localProgress.isFinite else { return false }
         let local = min(max(localProgress, 0), 1)
         guard local > 0, local < 1 else { return false }
-        guard let baseline, baseline.progress.isFinite, remote.progress.isFinite else { return false }
-        // 只有「远端标量相对 baseline 没变」才是纯集合更新；标量变化走正常拉取 / 冲突路径。
-        guard !BookRecordSyncPlanner.scalarDiffers(remote, baseline) else { return false }
+        guard remote.progress.isFinite else { return false }
+        // 跨设备取消 / 读完是完成状态事件，必须照常应用。
+        guard remote.cancelled != true, remote.progress < 1 else { return false }
         let remoteProgress = min(max(remote.progress, 0), 1)
         return local > remoteProgress + 1e-9
     }
