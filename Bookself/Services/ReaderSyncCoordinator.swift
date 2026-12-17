@@ -1927,7 +1927,9 @@ final class ReaderSyncCoordinator: ObservableObject {
                 pending: meta.readPending(key)?.record,
                 baseline: meta.readBaseline(key),
                 libraryProgress: book.progress,
-                libraryIsFinished: book.isFinished
+                libraryIsFinished: book.isFinished,
+                libraryPage: book.currentPage > 0 ? book.currentPage : nil,
+                libraryLocator: nil
             ) {
                 local = snapshot
             } else {
@@ -1964,7 +1966,9 @@ final class ReaderSyncCoordinator: ObservableObject {
                 local = BookRecordSyncPlanner.adoptingLeadingLibraryProgress(
                     anchor,
                     libraryProgress: book.progress,
-                    libraryIsFinished: book.isFinished
+                    libraryIsFinished: book.isFinished,
+                    libraryPage: book.currentPage > 0 ? book.currentPage : nil,
+                    libraryLocator: nil
                 )
             }
             if local.relativePath.isEmpty { local.relativePath = book.remotePath ?? "" }

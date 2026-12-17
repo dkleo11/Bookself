@@ -163,6 +163,64 @@ final class SyncHangFixTests: XCTestCase {
                        "手动同步后卡片进度不得被旧 baseline 0.6554 改回去")
     }
 
+    /// P1-1：无 pending / 无 baseline 的 seed 分支，服务器记录被抬成书库领先进度后
+    /// planner 不能再按相同 updatedAt 判远端新而回退。
+    func testManualSyncSeedWithoutBaselinePushesLeadingLibraryProgressAndPage() async {
+        var book = serverBook("伦敦蒙难记", progress: 0.7149)
+        book.currentPage = 200
+        let library = makeLibrary([book])
+        var remoteRecord = record(progress: 0.6554, page: 154)
+        remoteRecord.locator = "ep:old:10:5:old"
+        let remote = FakeRemote(current: remoteRecord)
+        let meta = MemMeta() // 既没有 baseline 也没有 pending
+
+        guard let anchor = BookRecordSyncPlanner.manualSyncRemoteSeed(remoteRecord) else {
+            return XCTFail("服务器有有效记录时必须能作为 seed")
+        }
+        let local = BookRecordSyncPlanner.adoptingLeadingLibraryProgress(
+            anchor,
+            libraryProgress: book.progress,
+            libraryIsFinished: book.isFinished,
+            libraryPage: book.currentPage
+        )
+        XCTAssertEqual(local.progress, 0.7149, accuracy: 1e-9,
+                       "seed 必须并入领先的书库进度")
+        XCTAssertGreaterThan(local.updatedAt, remoteRecord.updatedAt,
+                             "抬 progress 必须同步抬 updatedAt，否则 base==nil 时 isBodyNewer 仍判远端新（P1-1）")
+        XCTAssertEqual(local.page, 200, "页码必须随进度一起晋升，不能保留旧第 154 页")
+        XCTAssertNil(local.locator, "旧 locator 指向被抬升前的旧位置，抬进度后必须清掉")
+
+        switch BookRecordSyncPlanner.plan(local: local, remote: remoteRecord, base: nil) {
+        case .push(let toPush):
+            XCTAssertEqual(toPush.progress, 0.7149, accuracy: 1e-9)
+            XCTAssertEqual(toPush.page, 200)
+            XCTAssertNil(toPush.locator)
+        case .pull(let pulled):
+            XCTFail("无 baseline seed 分支不能判 .pull(remote \(pulled.progress))，否则会把 0.7149 回退成 0.6554")
+        default:
+            XCTFail("无 baseline 且本机领先时必须 .push，实际 \(BookRecordSyncPlanner.plan(local: local, remote: remoteRecord, base: nil))")
+        }
+
+        let syncer = BookRecordSyncer(
+            remote: remote,
+            meta: meta,
+            now: { Date(timeIntervalSince1970: 2_000) },
+            deviceName: { "test-device" }
+        )
+        let outcome = await syncer.sync(bookKey: "key", local: local)
+        guard case .synchronized(let synced, let wroteRemote) = outcome else {
+            return XCTFail("预期同步成功，实际：\(outcome)")
+        }
+        XCTAssertTrue(wroteRemote, "无 baseline 的领先本机进度必须推到服务器")
+        XCTAssertEqual(synced.progress, 0.7149, accuracy: 1e-9)
+        let remoteProgress = await remote.snapshot()?.progress ?? -1
+        XCTAssertEqual(remoteProgress, 0.7149, accuracy: 1e-9,
+                       "服务器记录必须更新为 0.7149，不能被 seed 分支回退")
+        RecordSyncUI.applySynced(outcome, book: book, library: library)
+        XCTAssertEqual(library.books.first?.progress ?? -1, 0.7149, accuracy: 1e-9,
+                       "手动同步后卡片进度必须保持 0.7149")
+    }
+
     func testManualSyncDoesNotOverrideCancelPendingOrFinishedWithLibraryProgress() {
         var cancelled = record(progress: 0, page: nil)
         cancelled.cancelled = true

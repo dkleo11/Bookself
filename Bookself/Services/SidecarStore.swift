@@ -2461,7 +2461,10 @@ enum BookRecordSyncPlanner {
         pending: BookRecord?,
         baseline: BookRecord?,
         libraryProgress: Double,
-        libraryIsFinished: Bool
+        libraryIsFinished: Bool,
+        libraryPage: Int? = nil,
+        libraryLocator: String? = nil,
+        now: Date = Date()
     ) -> BookRecord? {
         guard let snapshot = manualSyncLocal(pending: pending, baseline: baseline) else {
             return nil
@@ -2469,16 +2472,31 @@ enum BookRecordSyncPlanner {
         return adoptingLeadingLibraryProgress(
             snapshot,
             libraryProgress: libraryProgress,
-            libraryIsFinished: libraryIsFinished
+            libraryIsFinished: libraryIsFinished,
+            libraryPage: libraryPage,
+            libraryLocator: libraryLocator,
+            now: now
         )
     }
 
     /// 把本机书库领先的未读完成进度并进记录底稿（P0-1 / P1-3 共用的方向保护）。
     /// 取消事实（`cancelled`）与已读完状态绝不被旧书库进度覆盖。
+    ///
+    /// P1-1：抬 `progress` 时必须同步抬 `updatedAt`。无 pending / 无 baseline 的 seed
+    /// 分支走 `plan(local:remote:base:nil)`，该分支只按 `isBodyNewer`（仅比
+    /// `updatedAt`）选标量；时间相同会选中 remote → `.pull(remote)` → 领先进度回退。
+    ///
+    /// P1-2（口径）：进度抬到书库当前位置时，旧 `page` / `locator` 指向的是被抬升前
+    /// 的旧位置，不能一起留在记录里。调用方提供 `libraryPage` / `libraryLocator` 就
+    /// 晋升；提供不了就清空（`locator = nil`、`page = nil`），让其它设备按进度兜底
+    /// 恢复，而不是按旧锚点落回旧页。
     static func adoptingLeadingLibraryProgress(
         _ record: BookRecord,
         libraryProgress: Double,
-        libraryIsFinished: Bool
+        libraryIsFinished: Bool,
+        libraryPage: Int? = nil,
+        libraryLocator: String? = nil,
+        now: Date = Date()
     ) -> BookRecord {
         guard !libraryIsFinished, record.cancelled != true, libraryProgress.isFinite else { return record }
         let clamped = min(max(libraryProgress, 0), 1)
@@ -2487,6 +2505,18 @@ enum BookRecordSyncPlanner {
         guard clamped > current + 1e-9 else { return record }
         var updated = record
         updated.progress = clamped
+        // 必须严格晚于记录原时间，保证 base == nil 时 isBodyNewer 选本机标量。
+        updated.updatedAt = max(now, record.updatedAt.addingTimeInterval(0.001))
+        if let libraryPage, libraryPage > 0 {
+            updated.page = libraryPage
+        } else {
+            updated.page = nil
+        }
+        if let libraryLocator, !libraryLocator.isEmpty {
+            updated.locator = libraryLocator
+        } else {
+            updated.locator = nil
+        }
         return updated
     }
 
