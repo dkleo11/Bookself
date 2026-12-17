@@ -492,9 +492,13 @@ final class SyncHangFixTests: XCTestCase {
         }
 
         let coordinator = coordinator()
+        // 不可被 Task cancellation 打断的「底层 SMB 孤儿」：模拟超时后底层调用晚返回。
+        var resumeOrphan: CheckedContinuation<Void, Never>?
         let started = Date()
         let report = await coordinator.runFullSyncWithDeadline(timeout: 0.15) {
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                resumeOrphan = continuation
+            }
             var report = FullSyncReport()
             report.planSynced = true
             report.homeSynced = true
@@ -508,13 +512,38 @@ final class SyncHangFixTests: XCTestCase {
                        "超时退出后必须复位 isFullSyncRunning")
         XCTAssertTrue(report.libraryError?.contains("同步超时") == true,
                       "超时必须有可见错误，不能只藏 spinner：\(report.libraryError ?? "nil")")
+        XCTAssertTrue(report.libraryError?.contains("后台任务可能仍在收尾") == true,
+                      "超时文案必须如实说明后台任务可能仍在收尾，不能假装已取消：\(report.libraryError ?? "nil")")
         XCTAssertFalse(report.succeeded)
         XCTAssertTrue(coordinator.lastFullSyncSummary.contains("未完成"),
                       "上次同步摘要必须如实显示未完成：\(coordinator.lastFullSyncSummary)")
         XCTAssertTrue(coordinator.lastFullSyncSummary.contains("超时"),
                       "上次同步摘要必须写明超时：\(coordinator.lastFullSyncSummary)")
+        XCTAssertNotNil(resumeOrphan, "前提：孤儿操作已开始并卡住")
+        XCTAssertTrue(coordinator.hasOrphanedFullSync,
+                      "超时后孤儿尚未结束必须保持标记（P1-4）")
 
-        // 复位后可以立刻再次发起（不会永久卡在「正在同步，请稍候」）。
+        // P1-4：孤儿未结束前，不允许第二条 fullSync 并发写 home.json / states。
+        let blocked = await coordinator.runFullSyncWithDeadline(timeout: 1.0) {
+            var report = FullSyncReport()
+            report.libraryCount = 999
+            report.planSynced = true
+            report.homeSynced = true
+            return report
+        }
+        XCTAssertTrue(blocked.libraryError?.contains("收尾") == true,
+                      "孤儿未结束时新的全量同步必须被拒绝：\(blocked.libraryError ?? "nil")")
+        XCTAssertNil(blocked.libraryCount, "被拒绝的第二条全量同步不能真正执行")
+        XCTAssertFalse(coordinator.isFullSyncRunning)
+
+        // 孤儿返回后令牌清除，下一次全量同步可以正常开始。
+        resumeOrphan?.resume()
+        let waitDeadline = Date().addingTimeInterval(2)
+        while coordinator.hasOrphanedFullSync && Date() < waitDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(coordinator.hasOrphanedFullSync, "孤儿返回后必须清除运行令牌")
+
         let next = await coordinator.runFullSyncWithDeadline(timeout: 1.0) {
             var report = FullSyncReport()
             report.libraryCount = 1
@@ -522,8 +551,9 @@ final class SyncHangFixTests: XCTestCase {
             report.homeSynced = true
             return report
         }
-        XCTAssertNil(next.libraryError, "超时后必须能正常开始下一次全量同步")
+        XCTAssertNil(next.libraryError, "超时孤儿收尾后必须能正常开始下一次全量同步")
         XCTAssertFalse(coordinator.isFullSyncRunning)
+        XCTAssertFalse(coordinator.hasOrphanedFullSync)
     }
 
     func testManualSyncWaitTimeoutResetsStateAndShowsAlert() async {
@@ -544,6 +574,41 @@ final class SyncHangFixTests: XCTestCase {
                        "超时必须给出用户可见错误，不能只藏 spinner")
         XCTAssertTrue(coordinator.alert?.message.contains("秒") == true,
                       "错误文案应说明等待了多久：\(coordinator.alert?.message ?? "nil")")
+        XCTAssertFalse(coordinator.alert?.message.contains("没有改动服务器") == true,
+                       "超时只是放弃等待，不能声称没有改动服务器上的记录：\(coordinator.alert?.message ?? "nil")")
+        XCTAssertTrue(coordinator.alert?.message.contains("后台可能仍在完成") == true,
+                      "超时文案必须说明后台写入可能继续：\(coordinator.alert?.message ?? "nil")")
+    }
+
+    /// P1-3：超时后孤儿闭包晚到的 `.notSynced` / alert 不得覆盖 `.failed` / 超时提示。
+    func testLateManualSyncFailureAfterTimeoutDoesNotOverwriteFailedState() async {
+        let coordinator = coordinator()
+        let token = SyncAttemptToken()
+        var resumeLate: CheckedContinuation<Void, Never>?
+        let outcome = await coordinator.awaitManualSyncWait(key: "late", timeout: 0.1, token: token) {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                resumeLate = continuation
+            }
+            coordinator.applyManualSyncFailure(
+                key: "late",
+                token: token,
+                state: .notSynced,
+                alert: SyncAlert(title: "无法读取服务器上的阅读记录", message: "晚到失败")
+            )
+            return nil
+        }
+        XCTAssertNil(outcome)
+        XCTAssertEqual(coordinator.states["late"], .failed)
+        XCTAssertEqual(coordinator.alert?.title, "同步超时")
+        XCTAssertTrue(token.abandoned, "超时后本次尝试令牌必须标成 abandoned")
+        XCTAssertNotNil(resumeLate, "前提：孤儿闭包已开始并卡住")
+
+        resumeLate?.resume()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(coordinator.states["late"], .failed,
+                       "超时后晚到的 .notSynced 不得覆盖 .failed（P1-3）")
+        XCTAssertEqual(coordinator.alert?.title, "同步超时",
+                       "超时后晚到的 alert 不得覆盖超时提示（P1-3）")
     }
 
     func testManualSyncWaitClearsInProgressWhenOperationReturnsNil() async {

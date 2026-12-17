@@ -290,16 +290,17 @@ enum MainActorTimeout {
                 state.finish(.finished(value))
             }
             state.work = work
-            Task { @MainActor in
+            let clamped = seconds.isFinite ? max(seconds, 0) : (seconds > 0 ? 1e12 : 0)
+            let nanos = UInt64(min(clamped * 1_000_000_000, 1e18))
+            let timer = Task { @MainActor in
                 do {
-                    try await Task.sleep(
-                        nanoseconds: UInt64(max(seconds, 0) * 1_000_000_000)
-                    )
+                    try await Task.sleep(nanoseconds: nanos)
                 } catch {
                     return
                 }
                 state.finish(.timedOut)
             }
+            state.timer = timer
         }
     }
 }
@@ -308,15 +309,25 @@ enum MainActorTimeout {
 private final class RaceState<T> {
     var continuation: CheckedContinuation<MainActorTimeout.Result<T>, Never>?
     var work: Task<Void, Never>?
+    var timer: Task<Void, Never>?
     private var finished = false
 
     func finish(_ result: MainActorTimeout.Result<T>) {
         guard !finished else { return }
         finished = true
         if case .timedOut = result { work?.cancel() }
+        timer?.cancel()
         continuation?.resume(returning: result)
         continuation = nil
     }
+}
+
+/// 单次手动同步的尝试令牌（P1-3）：超时后只把令牌标成 abandoned，
+/// 串行链里的孤儿闭包晚到返回时据此拒绝再改 `states` / `alert`。
+@MainActor
+final class SyncAttemptToken {
+    private(set) var abandoned = false
+    func abandon() { abandoned = true }
 }
 
 @MainActor
@@ -400,6 +411,15 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     private var fullSyncTimeout: TimeInterval
     private var manualSyncTimeout: TimeInterval
+    /// 当前全量同步的运行令牌；超时后令牌仍留在 `activeFullSyncToken` 表示孤儿任务未收尾。
+    private var activeFullSyncToken: UUID?
+    /// 超时留下的孤儿 `performFullSync` 仍在跑：阻止新的 fullSync / 被动拉取并发写 home.json（P1-4）。
+    private var fullSyncOrphanActive = false
+    /// 手动同步尝试令牌（按 bookKey）：超时后晚到的 `.notSynced` / alert 不得覆盖 `.failed`（P1-3）。
+    private var manualSyncAttempts: [String: SyncAttemptToken] = [:]
+
+    /// 供单测断言：超时孤儿尚未结束时为 true。
+    var hasOrphanedFullSync: Bool { fullSyncOrphanActive }
 
     init(
         fullSyncTimeout: TimeInterval = ReaderSyncCoordinator.defaultFullSyncTimeout,
@@ -1417,7 +1437,7 @@ final class ReaderSyncCoordinator: ObservableObject {
     /// 再拉阅读计划 / home.json / 记录。
     /// 自动路径绝不弹冲突面板：失败落 pending，卡片状态图标提示（下一轮再试）。
     private func runPassivePull(library: LibraryStore) async {
-        guard !passiveRunning, !isFullSyncRunning else { return }
+        guard !passiveRunning, !isFullSyncRunning, !fullSyncOrphanActive else { return }
         // 自动路径：整轮共用一个自动 target（饱和后按自动预算限流，绝不借用用户豁免）。
         guard let target = makeTarget() else { return }
         passiveRunning = true
@@ -1484,30 +1504,48 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     /// 全量同步的有界执行器：维护 `isFullSyncRunning`，超时给出可见错误并保证复位。
     /// 抽成独立方法供单测注入挂死操作，防止以后又退回无界 `await`。
+    ///
+    /// P1-3/P1-4：超时只取消工作任务的协作标志，底层 SMB 调用可能晚到收尾；此时用
+    /// `activeFullSyncToken` 记录孤儿任务，`fullSyncOrphanActive` 阻止新的 fullSync /
+    /// 被动拉取并发写状态，直到孤儿真正返回才清除。
     func runFullSyncWithDeadline(
         timeout: TimeInterval,
         operation: @escaping @MainActor () async -> FullSyncReport
     ) async -> FullSyncReport {
-        guard !isFullSyncRunning else {
+        guard !isFullSyncRunning, !fullSyncOrphanActive else {
             var busy = FullSyncReport()
-            busy.libraryError = "正在同步，请稍候"
+            busy.libraryError = fullSyncOrphanActive ? "上一次同步仍在收尾，请稍候" : "正在同步，请稍候"
             busy.finishedAt = Date()
             return busy
         }
         isFullSyncRunning = true
-        defer { isFullSyncRunning = false }
+        let token = UUID()
+        activeFullSyncToken = token
+        var timedOut = false
+        defer {
+            isFullSyncRunning = false
+            if !timedOut, activeFullSyncToken == token {
+                activeFullSyncToken = nil
+            }
+        }
 
         let startedAt = Date()
-        let raced = await MainActorTimeout.race(seconds: timeout, operation: operation)
+        let raced = await MainActorTimeout.race(seconds: timeout) {
+            let report = await operation()
+            self.fullSyncOperationDidReturn(token: token)
+            return report
+        }
         let finishedReport: FullSyncReport
         switch raced {
         case .finished(let value):
             finishedReport = value
         case .timedOut:
+            timedOut = true
+            if activeFullSyncToken == token { fullSyncOrphanActive = true }
             var timeoutReport = FullSyncReport()
             timeoutReport.startedAt = startedAt
             timeoutReport.libraryError =
-                "同步超时：超过 \(Int(timeout.rounded(.up))) 秒仍未完成，已停止等待。请检查网络后重试。"
+                "同步超时：超过 \(Int(timeout.rounded(.up))) 秒仍未完成，已停止等待；后台任务可能仍在收尾，请检查网络后重试。"
             timeoutReport.finishedAt = Date()
             finishedReport = timeoutReport
         }
@@ -1515,6 +1553,14 @@ final class ReaderSyncCoordinator: ObservableObject {
         objectWillChange.send()
         if finishedReport.libraryError == nil { LibrarySyncChange.post() }
         return finishedReport
+    }
+
+    /// 孤儿 `performFullSync` 真正返回后清掉令牌，放开下一次全量 / 被动同步。
+    private func fullSyncOperationDidReturn(token: UUID) {
+        if activeFullSyncToken == token {
+            activeFullSyncToken = nil
+            fullSyncOrphanActive = false
+        }
     }
 
     /// 全量链路主体（不自行 finish / 不自行复位 isFullSyncRunning）。
@@ -1612,7 +1658,9 @@ final class ReaderSyncCoordinator: ObservableObject {
 
     private func waitForPassivePull() async {
         for _ in 0..<300 where passiveRunning {
+            if Task.isCancelled { return }
             try? await Task.sleep(nanoseconds: 100_000_000)
+            if Task.isCancelled { return }
         }
     }
 
@@ -1631,12 +1679,19 @@ final class ReaderSyncCoordinator: ObservableObject {
         var pushed = 0
         var conflicts = 0
         for key in keys {
+            if Task.isCancelled { break }
             guard matchesCurrentConfiguration(target.identity),
                   pendingKeys.contains(key) else { continue }
+            let previousState = states[key] ?? .notSynced
             states[key] = .inProgress
             let outcome = await serialized(key) {
                 guard self.matchesCurrentConfiguration(target.identity) else { return nil }
                 return await self.syncer(for: target).retryPending(bookKey: key)
+            }
+            // P1-3：超时取消后孤儿不得再改 UI 状态。
+            if Task.isCancelled {
+                if states[key] == .inProgress { states[key] = previousState }
+                break
             }
             guard let outcome else { continue }
             let bookID = books.first { self.bookKey(for: $0) == key }?.id
@@ -1685,10 +1740,13 @@ final class ReaderSyncCoordinator: ObservableObject {
         // 逐本 `update` → `save()` 会对整库 JSON 重新 encode（12–13ms/本）：274 本
         // 全是数秒主线程工作，分布在 await 之间 = 连续掉帧。这里只标脏，出循环后
         // 一次 encode；内存里的 `books` 仍然每本即时更新，卡片进度照旧立刻变。
+        if Task.isCancelled { return (pulled, failed, skipped) }
         library.beginBatchUpdate()
         var batchOpen = true
         defer { if batchOpen { library.endBatchUpdate() } }
         for book in books {
+            // P1-3：超时取消的孤儿任务不得继续逐本拉取 / 写书库 / 写 baseline。
+            if Task.isCancelled { break }
             guard let key = bookKey(for: book) else { continue }
             // P2-2：home 同步可能已在循环前抬高书库进度；始终以书库当前值为准，
             // 防止用旧快照做漂移 / 领先判定。
@@ -1767,7 +1825,8 @@ final class ReaderSyncCoordinator: ObservableObject {
                 }
             }
 
-            // 等链期间换了服务器：后面的结果都属于旧服务器，不再写状态 / 计数。
+            // 等链期间换了服务器或整轮已超时取消：后面的结果都作废，不再写状态 / 计数。
+            if Task.isCancelled { break }
             guard matchesCurrentConfiguration(target.identity) else {
                 batchOpen = false
                 library.endBatchUpdate()
@@ -1810,6 +1869,8 @@ final class ReaderSyncCoordinator: ObservableObject {
         // 跳过这本书，书架上的新进度就永久丢了。顺序反过来才安全。
         library.endBatchUpdate()
         batchOpen = false
+        // 取消后的孤儿不再推进 baseline / 指纹、也不发布 states（P1-3）。
+        if Task.isCancelled { return (pulled, failed, skipped) }
         baselineKeys.formUnion(Self.persistPulledBaselines(applied, meta: meta))
 
         // 一次性发布：`states` 是 @Published，书库卡片（RecordSyncStatusIcon）随之刷新。
@@ -1923,9 +1984,13 @@ final class ReaderSyncCoordinator: ObservableObject {
             return nil
         }
 
-        let outcome = await awaitManualSyncWait(key: key, timeout: manualSyncTimeout) {
+        let attempt = SyncAttemptToken()
+        let outcome = await awaitManualSyncWait(
+            key: key, timeout: manualSyncTimeout, token: attempt
+        ) {
             await self.serialized(key) {
             guard self.matchesCurrentConfiguration(target.identity) else { return nil }
+            if !self.manualSyncAttemptIsLive(attempt, key: key) { return nil }
             let syncer = self.syncer(for: target)
             let meta = self.metaStore(for: target)
 
@@ -1955,20 +2020,28 @@ final class ReaderSyncCoordinator: ObservableObject {
                 do {
                     remote = try await target.store.loadRecord(bookKey: key)
                 } catch {
-                    self.states[key] = .notSynced
-                    self.alert = SyncAlert(
-                        title: "无法读取服务器上的阅读记录",
-                        message: "本次没有同步，也没有改动服务器上的进度。请联网后重试。\n\(error.localizedDescription)"
+                    self.applyManualSyncFailure(
+                        key: key,
+                        token: attempt,
+                        state: .notSynced,
+                        alert: SyncAlert(
+                            title: "无法读取服务器上的阅读记录",
+                            message: "本次没有同步。请联网后重试。\n\(error.localizedDescription)"
+                        )
                     )
                     return nil
                 }
                 guard let anchor = BookRecordSyncPlanner.manualSyncRemoteSeed(remote) else {
                     // 本机没有快照，服务器上也只有 nil / 「无标量且无集合」的空记录：
                     // 这时才提示。服务器有书签 / 标注的记录同样能建 baseline（P2-2'）。
-                    self.states[key] = .notSynced
-                    self.alert = SyncAlert(
-                        title: "没有可同步的阅读记录",
-                        message: "本机没有待同步的记录，服务器上这本书也还没有有效记录。先打开书读一段，退出后再同步。"
+                    self.applyManualSyncFailure(
+                        key: key,
+                        token: attempt,
+                        state: .notSynced,
+                        alert: SyncAlert(
+                            title: "没有可同步的阅读记录",
+                            message: "本机没有待同步的记录，服务器上这本书也还没有有效记录。先打开书读一段，退出后再同步。"
+                        )
                     )
                     return nil
                 }
@@ -1992,11 +2065,14 @@ final class ReaderSyncCoordinator: ObservableObject {
             if let context = await self.footnoteMigration(for: local, book: book) {
                 local = context.apply(local)
             }
+            // P1-3：已超时放弃的尝试不再写服务器 / baseline；晚到的结果由 token 丢弃。
+            if !self.manualSyncAttemptIsLive(attempt, key: key) { return nil }
 
             // 上一轮写入时被别的设备抢先（stale）就再来一次：第二轮会带着新的
             // 远端快照重新决策，要么合并推送，要么给出冲突面板。
             var result = await syncer.sync(bookKey: key, local: local)
             if case .stale = result {
+                if !self.manualSyncAttemptIsLive(attempt, key: key) { return nil }
                 result = await syncer.sync(bookKey: key, local: local)
             }
             return result
@@ -2013,27 +2089,64 @@ final class ReaderSyncCoordinator: ObservableObject {
     /// 串行链前面若有挂死任务，`serialized(key).value` 会永久等待；这里给整段等待
     /// 一个硬超时，超时后把状态置为 `.failed` 并弹可见错误，任何退出路径都不会把
     /// `states[key]` 留在 `.inProgress`。
+    ///
+    /// P1-3：串行链里的孤儿闭包并不随外层 `cancel()` 停止；超时同时把本次
+    /// `SyncAttemptToken` 标成 abandoned，晚到的 `.notSynced` / alert 必须被
+    /// `applyManualSyncFailure` 拒绝，不能覆盖刚设置的 `.failed` / 超时提示。
     func awaitManualSyncWait(
         key: String,
         timeout: TimeInterval,
         operation: @escaping @MainActor () async -> SyncOutcome?
     ) async -> SyncOutcome? {
+        await awaitManualSyncWait(
+            key: key, timeout: timeout, token: SyncAttemptToken(), operation: operation
+        )
+    }
+
+    func awaitManualSyncWait(
+        key: String,
+        timeout: TimeInterval,
+        token: SyncAttemptToken,
+        operation: @escaping @MainActor () async -> SyncOutcome?
+    ) async -> SyncOutcome? {
+        manualSyncAttempts[key] = token
         states[key] = .inProgress
         switch await MainActorTimeout.race(seconds: timeout, operation: operation) {
         case .timedOut:
+            token.abandon()
             states[key] = .failed
             alert = SyncAlert(
                 title: "同步超时",
-                message: "超过 \(Int(timeout.rounded(.up))) 秒仍未完成，本次同步已放弃等待，没有改动服务器上的记录。请检查网络后重试。"
+                message: "超过 \(Int(timeout.rounded(.up))) 秒仍未完成，已停止等待；后台可能仍在完成当前写入，请稍后核对服务器记录后重试。"
             )
             return nil
         case .finished(let outcome):
+            let live = manualSyncAttemptIsLive(token, key: key)
+            if manualSyncAttempts[key] === token { manualSyncAttempts[key] = nil }
             guard let outcome else {
-                states[key] = .notSynced
+                if live { states[key] = .notSynced }
                 return nil
             }
             return outcome
         }
+    }
+
+    /// 该次手动同步尝试是否仍是当前、且未被超时放弃（P1-3）。
+    func manualSyncAttemptIsLive(_ token: SyncAttemptToken, key: String) -> Bool {
+        !token.abandoned && manualSyncAttempts[key] === token
+    }
+
+    /// 手动同步失败 / 无记录的落状态与弹窗：过期尝试（已超时）一律丢弃，
+    /// 不得覆盖超时后的 `.failed` 与超时 alert（P1-3）。
+    func applyManualSyncFailure(
+        key: String,
+        token: SyncAttemptToken,
+        state: SyncState,
+        alert: SyncAlert
+    ) {
+        guard manualSyncAttemptIsLive(token, key: key) else { return }
+        states[key] = state
+        self.alert = alert
     }
 
     // MARK: - 冲突选择
