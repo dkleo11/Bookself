@@ -213,9 +213,9 @@ struct BookDetailView: View {
         HStack {
             circleButton("chevron.left", label: "返回书库") { dismiss() }
             Spacer()
-            circleButton(current.isFinished ? "checkmark.circle.fill" : "checkmark.circle",
-                         label: current.isFinished ? "标记为未读" : "标记已读完",
-                         tint: current.isFinished ? BooksTheme.accent : .primary) {
+            circleButton(isFinishedResolved ? "checkmark.circle.fill" : "checkmark.circle",
+                         label: isFinishedResolved ? "标记为未读" : "标记已读完",
+                         tint: isFinishedResolved ? BooksTheme.accent : .primary) {
                 toggleFinished()
             }
         }
@@ -295,7 +295,19 @@ struct BookDetailView: View {
 
     /// 读到尾声（>85%）但还没标记完成时的入口：只差最后一步，替用户收尾。
     private var showsFinishPrompt: Bool {
-        !current.isFinished && current.progress > 0.85
+        !isFinishedResolved && current.progress > 0.85
+    }
+
+    /// IOS-P1-07：与首页分区同口径的「已读完」判断。
+    /// 原始 `current.isFinished` 只在用户显式点过标记时为真，读到 100% 的书仍是 false，
+    /// 顶部按钮会显示成「标记已读完」、操作按钮显示成「继续阅读」。
+    private var isFinishedResolved: Bool {
+        HomeShelfSections.normalizedFinished(
+            isFinished: current.isFinished,
+            progress: current.progress,
+            pageCount: current.pageCount,
+            lastOpened: current.lastOpened
+        )
     }
 
     /// 与「下载到本机」同节奏的官方玻璃胶囊；勾选图标用强调色点题，
@@ -333,7 +345,7 @@ struct BookDetailView: View {
 
     private var actionTitle: String {
         if isDownloading { return "正在下载…" }
-        if current.isFinished { return "重新阅读" }
+        if isFinishedResolved { return "重新阅读" }
         return current.progress > 0 ? "继续阅读" : "阅读"
     }
 
@@ -476,15 +488,26 @@ struct BookDetailView: View {
             didCheckCache = true
         }
         do {
-            try await SMBClient.shared.connect(settings, password: ServerSettingsStore.shared.password)
-            let entry = RemoteEntry(
-                path: remotePath,
-                name: (remotePath as NSString).lastPathComponent,
-                isDirectory: false,
-                size: snapshot.remoteSize ?? 0,
-                modified: nil
-            )
-            let url = try await RemoteLibrary(folderPath: settings.folderPath).download(entry)
+            // IOS-P1-03：用户点「下载到本机」是显式操作。建连 + 下载整段包进用户主动
+            // 作用域，饱和态下不会被熔断器当成后台同步拒绝（口令/回写重试同理）。
+            let download = await SMBClient.withUserInitiated { () async -> Result<URL, Error> in
+                do {
+                    try await SMBClient.shared.connect(settings, password: ServerSettingsStore.shared.password)
+                    let entry = RemoteEntry(
+                        path: remotePath,
+                        name: (remotePath as NSString).lastPathComponent,
+                        isDirectory: false,
+                        size: snapshot.remoteSize ?? 0,
+                        modified: nil
+                    )
+                    return .success(try await RemoteLibrary(folderPath: settings.folderPath).download(entry))
+                } catch {
+                    return .failure(error)
+                }
+            }
+            // `withUserInitiated` 不是 rethrows（SMBClient 的方法签名本线不动），
+            // 所以用 Result 把错误带出作用域，这里再抛进外层 catch 统一处理。
+            let url = try download.get()
             let coverName = await CoverStore.makeCover(
                 fromFileAt: url, bookID: snapshot.id, format: snapshot.format
             )

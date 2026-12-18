@@ -185,6 +185,9 @@ struct SettingsView: View {
                 store.activate(id)
                 ReaderSyncCoordinator.shared.configurationChanged()
                 library.activeServerChanged()
+                // IOS-P1-05：缓存上限是每台服务器自己的设置，切服务器后必须立刻重新
+                // 应用，否则新服务器沿用上一台的额度（可能远超/远低于用户选择）。
+                Task { await BookCache.shared.setLimit(store.settings.cacheLimitBytes) }
                 Task { await library.refreshRemoteLibrary() }
             }
         )
@@ -308,12 +311,18 @@ struct SettingsView: View {
         }
     }
 
-    private var lastSyncTimeText: String {
-        guard let date = sync.lastFullSyncAt else { return "还没有同步过" }
+    /// IOS-P2-03：`DateFormatter` 构造昂贵，旧实现每次重算这个文本都新建一个。
+    /// 表单格式化器线程安全问题在这里不存在（只在主线程渲染路径用）。
+    private static let syncTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "M月d日 HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private var lastSyncTimeText: String {
+        guard let date = sync.lastFullSyncAt else { return "还没有同步过" }
+        return Self.syncTimeFormatter.string(from: date)
     }
 
     // MARK: Reading plan
@@ -540,10 +549,22 @@ struct SettingsView: View {
         let probe = SMBClient(settings: store.settings, password: store.password)
         Task {
             do {
-                try await probe.connect(store.settings, password: store.password)
-                // 探测成功就主动断开；disconnectShare 失败会按退役策略保活，
-                // 不会把可能中毒的 manager 交给 deinit。
-                await probe.disconnect()
+                // IOS-P1-03：点「测试连接」是用户显式操作，必须包进用户主动作用域。
+                // 否则熔断器在连接槽位饱和时会把这次探测当成后台被动同步挡掉，
+                // 用户看到的是「自动同步已暂停」而不是真实的连接结果。
+                // `withUserInitiated` 不是 rethrows（SMBClient 签名本线不动），用 Result 带出错误。
+                let probeResult = await SMBClient.withUserInitiated { () async -> Result<Void, Error> in
+                    do {
+                        try await probe.connect(store.settings, password: store.password)
+                        // 探测成功就主动断开；disconnectShare 失败会按退役策略保活，
+                        // 不会把可能中毒的 manager 交给 deinit。
+                        await probe.disconnect()
+                        return .success(())
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+                try probeResult.get()
                 await MainActor.run {
                     isTesting = false
                     statusText = "已连接 \(store.settings.serverURLText)"
@@ -652,6 +673,8 @@ private struct ServerProfilesView: View {
     private func activateCurrent() {
         ReaderSyncCoordinator.shared.configurationChanged()
         library.activeServerChanged()
+        // IOS-P1-05：见 `activeProfileBinding`，切换/删除服务器都要重新应用缓存上限。
+        Task { await BookCache.shared.setLimit(store.settings.cacheLimitBytes) }
         Task { await library.refreshRemoteLibrary() }
     }
 }
