@@ -611,7 +611,7 @@ enum BookFileParser {
     /// 一次遍历 HTML：同时产出纯文本、链接 Range（UTF-16）、锚点、图片与图注。
     /// 偏移必须落在**解码 + 折叠空白后的文本**上，所以这里不做会改变整体偏移的全局替换。
     private static func linkedChapter(fromHTML html: String) -> (text: String, links: [RawLink], anchors: [String: Int], images: [RawImage]) {
-        var cleaned = Self.replacing(#"(?is)<(script|style|head)[^>]*>.*?</(script|style|head)>"#, in: html, with: " ")
+        var cleaned = Self.strippingNonContentBlocks(html)
         let figureCaptions = Self.figureCaptions(in: cleaned)
         // 图注已经跟着图片存了，原 `<figcaption>` 段落不能再当普通正文拼进去，
         // 否则同一段文字在图片下方出现两次（图注 + 正文）。
@@ -1041,8 +1041,7 @@ enum BookFileParser {
     /// 从 HTML 建一棵宽松的标签树。真实 EPUB 常带 `&nbsp;` 等 XML 未定义实体，
     /// Foundation 的 XMLParser 会直接失败；这里按标签流建树，只求注释抽取够稳。
     private static func noteTree(from html: String) -> NoteNode {
-        let cleaned = Self.replacing(#"(?is)<(head|script|style)[^>]*>.*?</(head|script|style)>"#,
-                                     in: html, with: " ")
+        let cleaned = Self.strippingNonContentBlocks(html)
         let root = NoteNode(tag: "#root")
         var stack: [NoteNode] = [root]
         guard let regex = try? NSRegularExpression(pattern: "<[^>]*>", options: []) else { return root }
@@ -1509,7 +1508,7 @@ enum BookFileParser {
     static func plainText(fromHTML html: String) -> String {
         var text = html
 
-        text = Self.replacing(#"(?is)<(script|style|head)[^>]*>.*?</(script|style|head)>"#, in: text, with: " ")
+        text = Self.strippingNonContentBlocks(text)
         text = Self.replacing(#"(?i)<br\s*/>"#, in: text, with: "\u{2028}")
         text = Self.replacing(#"(?i)<br\s*>"#, in: text, with: "\u{2028}")
         text = Self.replacing(
@@ -1529,6 +1528,21 @@ enum BookFileParser {
         text = text.replacingOccurrences(of: "\u{2029}", with: "\n\n")
         text = Self.replacing(#"\n{3,}"#, in: text, with: "\n\n")
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 剔除 `<script>` / `<style>` / `<head>` 三种非正文块。
+    ///
+    /// 不能写成一条 `<(script|style|head)[^>]*>.*?</(script|style|head)>`：结尾那个
+    /// `(script|style|head)` 是独立分组而不是反向引用，匹配可以在任意一个结束标签处收尾。
+    /// `<head>` 里含 `<style>` 时非贪婪匹配会停在 `</style>`，`<head>` 剩下的
+    /// `<title>` / `<meta name="description">` 文本就整段漏进正文（章节开头冒出书名、
+    /// 作者名与描述）。三段独立替换与 Android 侧 `stripNonContentBlocks` 一致。
+    static func strippingNonContentBlocks(_ html: String) -> String {
+        var text = html
+        for tag in ["script", "style", "head"] {
+            text = replacing(#"(?is)<\#(tag)\b[^>]*>.*?</\#(tag)\s*>"#, in: text, with: " ")
+        }
+        return text
     }
 
     private static func replacing(_ pattern: String, in text: String, with replacement: String) -> String {
