@@ -362,7 +362,7 @@ final class FinishedBadgeTests: XCTestCase {
         let store = store(with: [book])
 
         store.markFinished(book)
-        var finished = try storedBook(store, id: book.id)
+        let finished = try storedBook(store, id: book.id)
         XCTAssertEqual(finished.progressText, "已读完")
 
         store.toggleFinished(finished)
@@ -403,7 +403,7 @@ final class FinishedBadgeTests: XCTestCase {
         let store = store(with: [book])
 
         store.markFinished(book)
-        var finished = try storedBook(store, id: book.id)
+        let finished = try storedBook(store, id: book.id)
         store.toggleFinished(finished)
 
         let after = try storedBook(store, id: book.id)

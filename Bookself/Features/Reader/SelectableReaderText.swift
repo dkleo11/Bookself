@@ -1451,11 +1451,9 @@ private struct SelectableReaderTextView: UIViewRepresentable {
 
         // MARK: 内部链接（目录章节 / 脚注）
 
-        func textView(_ textView: UITextView, shouldInteractWith URL: URL,
-                      in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
-            parent.onOpenLink(URL)
-            return false
-        }
+        // IOS-P2-02：`textView(_:shouldInteractWith:in:interaction:)` 在 iOS 17 已弃用
+        // （`UITextItemInteraction` 被 text item 回调取代）。本工程最低支持 17.0，
+        // 下面 `primaryActionFor` 已经覆盖链接点击，旧回调删掉以清零 deprecation 警告。
 
         @available(iOS 17.0, *)
         func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem,

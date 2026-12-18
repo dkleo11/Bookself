@@ -43,7 +43,9 @@ struct SearchView: View {
 
     /// 折叠大小写、音调、全角/半角，并把中日韩字符转成拼音：
     /// 于是「ＡＢＣ」与「abc」、「zhongguo」与「中国」都能互搜。
-    private static func searchKey(_ text: String) -> String {
+    /// IOS-P2-01：`Task.detached` 里调用 → 必须是 nonisolated，
+    /// 否则 Swift 6 报「main actor-isolated static method in nonisolated context」。
+    nonisolated private static func searchKey(_ text: String) -> String {
         var key = text.folding(
             options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
             locale: Locale(identifier: "zh_Hans_CN")

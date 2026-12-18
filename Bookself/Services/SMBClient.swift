@@ -709,6 +709,11 @@ actor SMBClient {
     @TaskLocal private static var userInitiatedScope = false
 
     /// 在「用户显式操作」作用域里执行 `body`；见 `userInitiatedScope`。
+    /// IOS-P2-05（跨线契约留档，本线不动任何现有方法签名）：WS-D 会在自己的文件里
+    /// 用 `extension SMBClient` 加流式上传/下载。新增扩展请**只新增方法**、不要重载
+    /// 这里已有的名字（`list` / `removeFile` / `removeDirectory` / `exists` /
+    /// `createDirectoryIfAbsent` / `withUserInitiated` / `normalizedPath`），同名不同
+    /// 签名会让两侧调用点报 `ambiguous use`。
     static func withUserInitiated<T>(_ body: () async -> T) async -> T {
         await $userInitiatedScope.withValue(true) { await body() }
     }
