@@ -113,6 +113,13 @@ struct PDFReaderView: View {
             switch phase {
             case .active:
                 startReadingSession()
+            case .inactive:
+                // IOS-P1-08：通知中心下拉、来电、多任务切换都会先进 `.inactive`。
+                // 旧实现只在 `.background` 停表，从 inactive 直接回 active 时这段
+                // 「没在看书」的时间会被算进阅读时长，长期把阅读统计虚高。
+                // 这里在 inactive 就结账并落盘，回 active 再重新起表。
+                stopReadingSession()
+                controller.persistFinal()
             case .background:
                 stopReadingSession()
                 controller.persistFinal()
@@ -638,6 +645,8 @@ private struct PDFOutlineRow: View {
     let item: PDFOutlineItem
     let onSelect: (Int) -> Void
 
+    @State private var isExpanded = false
+
     var body: some View {
         if item.children.isEmpty {
             Button {
@@ -649,12 +658,39 @@ private struct PDFOutlineRow: View {
             }
             .disabled(item.pageIndex == nil)
         } else {
-            DisclosureGroup {
-                ForEach(item.children) { child in
-                    PDFOutlineRow(item: child, onSelect: onSelect)
+            // IOS-P1-08：带子项的父节点原本只有 DisclosureGroup，label 的点击被用来
+            // 展开/收起，章节本身「点不动」——用户点章节名没反应。拆成「点标题=跳转、
+            // 点独立箭头=展开」，两个动作都保留。
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 4) {
+                    Button {
+                        if let pageIndex = item.pageIndex {
+                            onSelect(pageIndex)
+                        }
+                    } label: {
+                        row
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(item.pageIndex == nil)
+
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) { isExpanded.toggle() }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "收起子目录" : "展开子目录")
                 }
-            } label: {
-                row
+                if isExpanded {
+                    ForEach(item.children) { child in
+                        PDFOutlineRow(item: child, onSelect: onSelect)
+                            .padding(.leading, 14)
+                    }
+                }
             }
         }
     }
