@@ -151,7 +151,9 @@ enum ServerImportService {
         let target = remotePath(folderPath: folder, fileName: remoteName)
         let shelfIdentity = ReaderSyncCoordinator.identity(for: settings)
 
-        let client = SMBClient(settings: settings, password: password)
+        // 上传是用户点出来的显式操作：放行饱和恢复闸（与 RemoteLibrary 同口径），
+        // 否则一次传输失败后进了退避窗口，用户重试按钮会直接被 `attemptSuppressed` 挡掉。
+        let client = SMBClient(settings: settings, password: password, userInitiatedByDefault: true)
         do {
             let result = try await performUpload(
                 book: book,
