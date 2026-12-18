@@ -137,13 +137,12 @@ enum ServerImportService {
             throw ServerImportError.localFileMissing(book.title)
         }
 
-        let data: Data
-        do {
-            data = try Data(contentsOf: localURL)
-        } catch {
-            throw ServerImportError.localFileMissing(book.title)
-        }
-        guard !data.isEmpty else {
+        // 只取大小，不把整本书读进内存：200 MB 的 PDF 在这里直接 `Data(contentsOf:)`
+        // 会让「上传」在真机上被 jetsam 杀掉（P0-01 的上传侧）。实际传输走流式接口。
+        let byteCount = Int64(
+            (try? localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        )
+        guard byteCount > 0 else {
             throw ServerImportError.emptyFile(originalFileName)
         }
 
@@ -156,7 +155,8 @@ enum ServerImportService {
         do {
             let result = try await performUpload(
                 book: book,
-                data: data,
+                localURL: localURL,
+                byteCount: byteCount,
                 target: target,
                 folder: folder,
                 shelfIdentity: shelfIdentity,
@@ -180,7 +180,8 @@ enum ServerImportService {
 
     private static func performUpload(
         book: Book,
-        data: Data,
+        localURL: URL,
+        byteCount: Int64,
         target: String,
         folder: String,
         shelfIdentity: String,
@@ -197,11 +198,19 @@ enum ServerImportService {
             throw ServerImportError.nameConflict((target as NSString).lastPathComponent)
         }
 
-        try await client.write(data, to: target)
+        // 流式上传（磁盘 → SMB，内存峰值与文件大小无关）。
+        // 失败时把半截文件删掉：留在服务器上会让下次上传报「同名冲突」，
+        // 而用户看到的是一个打不开的文件。
+        do {
+            try await client.streamUpload(localURL: localURL, toPath: target)
+        } catch {
+            try? await client.removeFile(target)
+            throw error
+        }
 
         // 回读校验：写成功但大小不对（半文件 / 服务端异常）一律按失败处理。
         let attributes = try await client.fileAttributes(target)
-        let expected = Int64(data.count)
+        let expected = byteCount
         guard attributes.byteCount == expected else {
             throw ServerImportError.uploadSizeMismatch(
                 (target as NSString).lastPathComponent,
@@ -219,11 +228,17 @@ enum ServerImportService {
         let bookKey = SidecarStore.bookKey(forRelativePath: target)
 
         // 立即缓存上传内容：书库卡片/详情页不用先下载就能打开。
+        // 本机文件仍在书库目录里，缓存要的是另一份副本，所以先复制到临时文件再交给
+        // `storeFromFile`（它会 rename 走，不会动到书库里的原件）。
+        let cacheStaging = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bookself-upload-\(UUID().uuidString).\(book.format.rawValue)")
         do {
-            _ = try await BookCache.shared.store(
-                data, key: target, fileExtension: book.format.rawValue
+            try FileManager.default.copyItem(at: localURL, to: cacheStaging)
+            _ = try await BookCache.shared.storeFromFile(
+                cacheStaging, key: target, fileExtension: book.format.rawValue
             )
         } catch {
+            try? FileManager.default.removeItem(at: cacheStaging)
             NSLog("Bookself: 导入上传后写缓存失败（打开时会重新下载）：\(error.localizedDescription)")
         }
 

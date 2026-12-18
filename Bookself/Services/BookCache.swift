@@ -193,6 +193,47 @@ actor BookCache {
         refreshModificationDate(of: url)
     }
 
+    /// 把已经落盘的临时文件**搬进**缓存（流式下载的落点），全程不读进内存。
+    ///
+    /// 以前下载先 `Data(contentsOf:)` / 整包 `Data` 再写缓存，一本 200 MB 的 PDF
+    /// 在 iPhone 上就是「读一半被系统杀掉」。调用方先把 SMB 内容流式写进临时文件，
+    /// 这里只做「同卷 rename + 原子替换」，峰值内存与文件大小无关。
+    ///
+    /// - Important: 成功后源文件已被移走（rename 语义），调用方不要再访问 `sourceURL`。
+    func storeFromFile(_ sourceURL: URL, key: String, fileExtension: String) async throws -> URL {
+        let sourceSize = (try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard sourceSize > 0 else { throw BookCacheError.writeFailed("空文件不能写入缓存") }
+        let url = fileURL(forKey: key, fileExtension: fileExtension)
+        try ensureDirectories()
+        let staging = url.deletingLastPathComponent()
+            .appendingPathComponent(".incoming-\(UUID().uuidString)", isDirectory: false)
+        do {
+            do {
+                try fileManager.moveItem(at: sourceURL, to: staging)
+            } catch {
+                // 跨卷（临时目录在别的 volume 上）时 rename 会失败，退回「复制 + 删源」。
+                try fileManager.copyItem(at: sourceURL, to: staging)
+                try? fileManager.removeItem(at: sourceURL)
+            }
+            if fileManager.fileExists(atPath: url.path) {
+                do {
+                    _ = try fileManager.replaceItemAt(url, withItemAt: staging)
+                } catch {
+                    try? fileManager.removeItem(at: url)
+                    try fileManager.moveItem(at: staging, to: url)
+                }
+            } else {
+                try fileManager.moveItem(at: staging, to: url)
+            }
+        } catch {
+            // 失败时目标位置的旧缓存原样保留，只清掉这次写入的半成品。
+            try? fileManager.removeItem(at: staging)
+            throw BookCacheError.writeFailed(error.localizedDescription)
+        }
+        evict(preserving: [url])
+        return url
+    }
+
     // MARK: - Usage
 
     func usage() async -> Usage {
