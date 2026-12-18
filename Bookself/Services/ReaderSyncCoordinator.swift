@@ -798,7 +798,7 @@ final class ReaderSyncCoordinator: ObservableObject {
             settings: settings,
             password: password,
             folderPath: folder,
-            store: SidecarStore(client: client, folderPath: folder),
+            store: SidecarStore(client: client, folderPath: folder, serverIdentity: identity),
             directoryName: Self.directoryName(for: identity),
             userInitiated: userInitiated
         )

@@ -831,6 +831,196 @@ enum ReadingPlanLockPolicy {
     }
 }
 
+/// 阅读计划锁的「持续观察」记录（IOS-P0-03）。
+///
+/// 陈旧锁回收依赖「持续观察到同一指纹超过 120 / 300 秒」，而单次拿锁最多只等
+/// `waitSeconds`（15 秒）。旧实现把计时放在 `SidecarStore` 的实例字段里：
+///  - 自动同步与手动「立即同步」各是一个 `SidecarStore` 实例 → 各自从 0 开始计时；
+///  - App 重启直接清零（进程崩溃留下的锁本来正要靠这个时长回收）。
+/// 于是同一把陈旧锁永远攒不到阈值：每次都在 15 秒超时后失败，用户只能去 NAS 上手动删目录。
+///
+/// 现在按 `(serverIdentity, readingPlanLockPath)` + 指纹持久化**累计**观察时长：
+/// 再点一次同步、杀进程重开都接着算。只有 `removeReadingPlanLockArtifacts()`
+/// **确认目录已不存在**时才清空 —— 删锁失败就清空的话，刚攒到的时长又归零，
+/// 会回到「永远攒不够」的老毛病。
+enum ReadingPlanLockObservationStore {
+    /// 单个指纹的观察状态。
+    struct Record: Codable, Equatable, Sendable {
+        var observedSeconds: TimeInterval
+        var lastSeenUptime: TimeInterval
+        var lastSeenWallClock: TimeInterval
+        /// 上次采样时的开机时刻（`wall - uptime`），用来判断是否同一次开机。
+        var bootWallClock: TimeInterval
+    }
+
+    static let storagePrefix = "bookself.readingPlanLockObservation.v1."
+    /// 每个锁最多保留几条指纹（主文件反复改写会不断产生新指纹）。
+    static let maxRecordsPerLock = 4
+    /// 累计时长上限，避免坏时钟把数字堆到荒谬值。
+    static let maxObservedSeconds: TimeInterval = 7 * 24 * 3600
+
+    static func storageKey(identity: String, lockPath: String) -> String {
+        identity.isEmpty ? storagePrefix + lockPath : storagePrefix + identity + "|" + lockPath
+    }
+
+    static func load(
+        identity: String,
+        lockPath: String,
+        defaults: UserDefaults = .standard
+    ) -> [String: Record] {
+        guard let data = defaults.data(forKey: storageKey(identity: identity, lockPath: lockPath)),
+              let records = try? JSONDecoder().decode([String: Record].self, from: data)
+        else { return [:] }
+        return records
+    }
+
+    static func save(
+        _ records: [String: Record],
+        identity: String,
+        lockPath: String,
+        defaults: UserDefaults = .standard
+    ) {
+        let key = storageKey(identity: identity, lockPath: lockPath)
+        guard !records.isEmpty else {
+            defaults.removeObject(forKey: key)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(records) else { return }
+        defaults.set(data, forKey: key)
+    }
+
+    /// 采样一次并返回**累计**观察时长（秒）。
+    ///
+    /// `now` / `uptime` 可注入：单测里模拟「跨重启」「时钟回拨」不用真的等。
+    static func observe(
+        identity: String,
+        lockPath: String,
+        fingerprint: String,
+        now: Date = Date(),
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        defaults: UserDefaults = .standard
+    ) -> TimeInterval {
+        var records = load(identity: identity, lockPath: lockPath, defaults: defaults)
+        let bootWallClock = now.timeIntervalSince1970 - uptime
+        var observed: TimeInterval = 0
+        if let previous = records[fingerprint] {
+            // 同一次开机用单调时钟（用户改时钟也不受影响）；跨重启只能退化成墙上时钟差。
+            let sameBoot = abs(previous.bootWallClock - bootWallClock) <= 2
+            let delta = sameBoot
+                ? uptime - previous.lastSeenUptime
+                : now.timeIntervalSince1970 - previous.lastSeenWallClock
+            // 时钟回拨 / 跨重启时间倒退：不累加。宁可晚一点回收，也不误删活锁。
+            observed = previous.observedSeconds + max(0, delta)
+        }
+        records[fingerprint] = Record(
+            observedSeconds: min(observed, maxObservedSeconds),
+            lastSeenUptime: uptime,
+            lastSeenWallClock: now.timeIntervalSince1970,
+            bootWallClock: bootWallClock
+        )
+        if records.count > maxRecordsPerLock {
+            let kept = records
+                .sorted { $0.value.lastSeenWallClock > $1.value.lastSeenWallClock }
+                .prefix(maxRecordsPerLock)
+            records = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        save(records, identity: identity, lockPath: lockPath, defaults: defaults)
+        return observed
+    }
+
+    /// 只在该锁目录**确认已不存在**之后调用。
+    static func clear(identity: String, lockPath: String, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: storageKey(identity: identity, lockPath: lockPath))
+    }
+}
+
+/// 拿锁等待循环的外部依赖：生产实现走 SMB，单测注入假实现
+/// （要能在不接 NAS 的前提下断言「删锁失败不许紧循环」）。
+protocol ReadingPlanLockEnvironment: Sendable {
+    func now() -> TimeInterval
+    /// true = 本次调用创建了锁目录（拿到了锁）。
+    func createDirectory() async throws -> Bool
+    func isStale() async -> Bool
+    /// 返回 true **只在确认锁目录已不存在**时。
+    func removeArtifacts() async -> Bool
+    /// 只允许在 `removeArtifacts()` 返回 true 之后调用。
+    func clearObservation() async
+    func sleep(_ seconds: TimeInterval) async
+}
+
+enum ReadingPlanLockAcquireOutcome: Equatable {
+    case acquired
+    case timedOut
+}
+
+/// 拿锁的等待 / 回收循环（IOS-P0-03）。
+///
+/// 关键不变量：**删锁失败也必须走 deadline 检查与退避 sleep**。旧实现在
+/// 「判定陈旧 → 删锁 → `continue`」里无条件重来：删锁失败（Samba 拒绝删目录、
+/// 目录里残留 `.DS_Store`）时就成了零延时紧循环，一路把 SMB 连接刷到退避 / 断连，
+/// 本该 15 秒结束的等待变成几十秒的 CPU 空转 + 连接风暴。
+enum ReadingPlanLockAcquireLoop {
+    static func run(
+        _ environment: any ReadingPlanLockEnvironment,
+        waitSeconds: TimeInterval = ReadingPlanLockPolicy.waitSeconds
+    ) async throws -> ReadingPlanLockAcquireOutcome {
+        let deadline = environment.now() + waitSeconds
+        var backoff = ReadingPlanLockPolicy.initialBackoffSeconds
+
+        while true {
+            if try await environment.createDirectory() {
+                return .acquired
+            }
+            if await environment.isStale(), await environment.removeArtifacts() {
+                // 目录确认已删除：观察记录作废（不清的话下次换锁指纹还带着旧账），
+                // 然后立刻重建（正常路径要快，不 sleep）。
+                await environment.clearObservation()
+                continue
+            }
+            // 走到这里是「锁还活着」或「脏锁删不掉」：两种都必须退避，绝不 continue。
+            let remaining = deadline - environment.now()
+            if remaining <= 0 { return .timedOut }
+            await environment.sleep(min(backoff, remaining))
+            backoff = ReadingPlanLockPolicy.backoff(after: backoff)
+        }
+    }
+}
+
+/// `SidecarStore` 的锁环境实现：把 SMB 调用与持久化观察记录接起来。
+final class SMBReadingPlanLockEnvironment: ReadingPlanLockEnvironment, @unchecked Sendable {
+    private let store: SidecarStore
+
+    init(store: SidecarStore) {
+        self.store = store
+    }
+
+    func now() -> TimeInterval {
+        ProcessInfo.processInfo.systemUptime
+    }
+
+    func createDirectory() async throws -> Bool {
+        try await store.client.createDirectoryIfAbsent(store.readingPlanLockPath)
+    }
+
+    func isStale() async -> Bool {
+        await store.isReadingPlanLockStale()
+    }
+
+    func removeArtifacts() async -> Bool {
+        await store.removeReadingPlanLockArtifacts()
+    }
+
+    func clearObservation() async {
+        await store.clearLockObservation()
+    }
+
+    func sleep(_ seconds: TimeInterval) async {
+        let nanoseconds = UInt64(max(0, seconds) * 1_000_000_000)
+        try? await Task.sleep(nanoseconds: nanoseconds)
+    }
+}
+
+
 /// 锁等待超时：不是「无锁继续」的信号，调用方必须保留本机 pending 并稍后重试。
 struct ReadingPlanLockTimeoutError: LocalizedError, Equatable {
     let waitedSeconds: TimeInterval
@@ -891,6 +1081,98 @@ struct CorruptSidecarError: LocalizedError, Equatable {
     }
 }
 
+// MARK: - 锁目录清理（IOS-P0-03）
+
+/// 锁目录清理需要的文件操作：生产走 SMB，单测注入内存假文件系统。
+///
+/// 存在的理由：`removeDirectory` 是非递归的，锁目录里只要还剩一个子项就删不掉；
+/// 而 SMB 列举会过滤 `.DS_Store` 这类 dot 文件，光靠列举永远看不见挡路的那个子项。
+protocol ReadingPlanLockFileSweeper: Sendable {
+    /// 目录内**可见**子项（隐藏的由 `ReadingPlanLockCleanup.knownHiddenLeftoverNames` 兜底）。
+    func visibleChildren(of path: String) async -> [(name: String, isDirectory: Bool)]
+    func removeFile(_ path: String) async
+    func removeDirectory(_ path: String) async
+    func exists(_ path: String) async -> Bool
+}
+
+/// 删锁目录：先清空目录内全部子项，再删目录；返回 true **只在确认目录已不存在**时。
+///
+/// 旧实现只删 `owner.json` 就 `removeDirectory`：NAS 上只要有 `.DS_Store` /
+/// `._owner.json` / Samba 残留，删目录就永远失败，而 `exists` 也不复核，于是
+/// 「判定陈旧 → 删不掉 → 无条件 continue」变成零延时紧循环，同时观察时长被清零，
+/// 下次启动又从 0 开始 —— 用户表现为「同步永远卡在等待锁」。
+enum ReadingPlanLockCleanup {
+    /// 已知会被 SMB 列举过滤、又确实会挡住删目录的 dot 残留。
+    static let knownHiddenLeftoverNames = [
+        ".DS_Store", "._.DS_Store", "._owner.json",
+        ".AppleDouble", ".TemporaryItems", ".apdisk",
+    ]
+    static let maxAttempts = 3
+    static let retryDelaySeconds: TimeInterval = 0.15
+
+    static func removeAll(
+        lockPath: String,
+        ownerPath: String,
+        using sweeper: any ReadingPlanLockFileSweeper,
+        attempts: Int = maxAttempts,
+        retryDelaySeconds: TimeInterval = retryDelaySeconds
+    ) async -> Bool {
+        for attempt in 0..<attempts {
+            await sweeper.removeFile(ownerPath)
+            for child in await sweeper.visibleChildren(of: lockPath) {
+                let childPath = join(lockPath, child.name)
+                if child.isDirectory {
+                    await sweeper.removeDirectory(childPath)
+                } else {
+                    await sweeper.removeFile(childPath)
+                }
+            }
+            for name in knownHiddenLeftoverNames {
+                await sweeper.removeFile(join(lockPath, name))
+            }
+            await sweeper.removeDirectory(lockPath)
+            // Samba 可能「报错但已删掉」：一律以 exists 复核为准。
+            if await sweeper.exists(lockPath) == false { return true }
+            if attempt < attempts - 1, retryDelaySeconds > 0 {
+                let nanoseconds = UInt64(retryDelaySeconds * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanoseconds)
+            }
+        }
+        NSLog("Bookself: 阅读计划锁目录删除失败：\(lockPath) 仍存在")
+        return await sweeper.exists(lockPath) == false
+    }
+
+    static func join(_ base: String, _ name: String) -> String {
+        base.hasSuffix("/") ? base + name : base + "/" + name
+    }
+}
+
+/// `SidecarStore` 上的锁目录清理实现。
+final class SMBReadingPlanLockSweeper: ReadingPlanLockFileSweeper, @unchecked Sendable {
+    private let store: SidecarStore
+
+    init(store: SidecarStore) {
+        self.store = store
+    }
+
+    func visibleChildren(of path: String) async -> [(name: String, isDirectory: Bool)] {
+        let entries = (try? await store.client.list(path)) ?? []
+        return entries.map { (name: $0.name, isDirectory: $0.isDirectory) }
+    }
+
+    func removeFile(_ path: String) async {
+        try? await store.client.removeFile(path)
+    }
+
+    func removeDirectory(_ path: String) async {
+        try? await store.client.removeDirectory(path)
+    }
+
+    func exists(_ path: String) async -> Bool {
+        ((try? await store.client.exists(path)) ?? false)
+    }
+}
+
 /// 远端整记录文件的三态探测结果。
 ///
 /// `SidecarStore.loadRecord` 对「文件不存在」与「空文件墓碑」都返回 nil，两者语义却完全
@@ -924,10 +1206,15 @@ actor SidecarStore: SidecarRemote {
 
     let client: SMBClient
     let folderPath: String
+    /// 服务器身份（host/port/share/folder 归一化后的字符串）。阅读计划锁的
+    /// 「持续观察时长」按它在本地存储分区累计（IOS-P0-03）；旧版本没区分服务器，
+    /// 换服务器/换目录后缓存的热度会串到另一把锁上。为空时退回锁路径当键。
+    let serverIdentity: String
 
-    init(client: SMBClient = .shared, folderPath: String) {
+    init(client: SMBClient = .shared, folderPath: String, serverIdentity: String = "") {
         self.client = client
         self.folderPath = folderPath
+        self.serverIdentity = serverIdentity
     }
 
     /// 写进记录里的设备名，方便用户看出某条进度是从哪台设备同步来的。
@@ -1750,9 +2037,8 @@ actor SidecarStore: SidecarRemote {
     /// 重读重合并后第二次就能确认；留第三次覆盖极端交错。
     static let readingPlanWriteAttempts = 3
 
-    /// 本机单调时钟观察到的锁指纹（指纹 = token + PID + 心跳 + 阶段）。
-    /// 陈旧判定只看这个时长，**不拿本机 `Date()` 和 NAS mtime 相减**。
-    private var lockObservation: (fingerprint: String, firstSeen: TimeInterval)?
+    /// 本机单调时钟的锁指纹观察已迁到 `ReadingPlanLockObservationStore`（IOS-P0-03）：
+    /// 按 `(serverIdentity, readingPlanLockPath)` 落盘累计，跨实例 / 跨重启连续。
     /// 持有锁期间写 owner.json 的心跳序号（每次阶段切换 +1）。
     private var lockHeartbeat = 0
 
@@ -1910,53 +2196,37 @@ actor SidecarStore: SidecarRemote {
 
     /// 拿写锁：独占创建目录 + 写 owner.json（PID + 心跳）。最多等 15 秒，指数退避。
     /// 拿不到就抛错，**绝不在无锁状态写服务器**。
+    ///
+    /// 等待 / 陈旧锁回收的循环在 `ReadingPlanLockAcquireLoop`（IOS-P0-03）里，
+    /// 这里只负责「拿到锁之后」的 owner.json 与进程内活跃登记。
     private func acquireReadingPlanLock() async throws -> ReadingPlanLockLease {
         let token = UUID().uuidString
         let deviceID = ReadingPlanLocal.deviceID()
         let processID = ProcessInfo.processInfo.processIdentifier
-        let deadline = ProcessInfo.processInfo.systemUptime + ReadingPlanLockPolicy.waitSeconds
-        var backoff = ReadingPlanLockPolicy.initialBackoffSeconds
 
-        while true {
-            let created: Bool
-            do {
-                created = try await client.createDirectoryIfAbsent(readingPlanLockPath)
-            } catch {
-                NSLog("Bookself: 阅读计划锁目录创建失败，放弃本次写入：\(error.localizedDescription)")
-                throw error
-            }
+        let outcome: ReadingPlanLockAcquireOutcome
+        do {
+            outcome = try await ReadingPlanLockAcquireLoop.run(SMBReadingPlanLockEnvironment(store: self))
+        } catch {
+            NSLog("Bookself: 阅读计划锁目录创建失败，放弃本次写入：\(error.localizedDescription)")
+            throw error
+        }
+        guard outcome == .acquired else {
+            throw ReadingPlanLockTimeoutError(waitedSeconds: ReadingPlanLockPolicy.waitSeconds)
+        }
 
-            if created {
-                let lease = ReadingPlanLockLease(
-                    token: token, deviceID: deviceID, processID: processID
-                )
-                do {
-                    lockHeartbeat = 0
-                    try await writeReadingPlanLockOwner(lease, phase: "acquired")
-                    ReadingPlanLockRegistry.activate(token)
-                    lockObservation = nil
-                    return lease
-                } catch {
-                    NSLog("Bookself: 阅读计划锁元数据写入失败，释放本次锁：\(error.localizedDescription)")
-                    await removeReadingPlanLockArtifacts()
-                    throw error
-                }
-            }
-
-            // 锁已存在：只有确认为陈旧锁才回收；否则继续等待 / 超时失败。
-            if await readingPlanLockIsStale(localDeviceID: deviceID, localProcessID: processID) {
-                NSLog("Bookself: 清理陈旧的阅读计划锁：\(readingPlanLockPath)")
-                await removeReadingPlanLockArtifacts()
-                lockObservation = nil
-                continue
-            }
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            if remaining <= 0 {
-                throw ReadingPlanLockTimeoutError(waitedSeconds: ReadingPlanLockPolicy.waitSeconds)
-            }
-            let sleepSeconds = min(backoff, remaining)
-            try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
-            backoff = ReadingPlanLockPolicy.backoff(after: backoff)
+        let lease = ReadingPlanLockLease(token: token, deviceID: deviceID, processID: processID)
+        do {
+            lockHeartbeat = 0
+            try await writeReadingPlanLockOwner(lease, phase: "acquired")
+            ReadingPlanLockRegistry.activate(token)
+            // 锁已归本进程：观察记录作废（否则下一次拿锁会继承陈旧时长）。
+            clearLockObservation()
+            return lease
+        } catch {
+            NSLog("Bookself: 阅读计划锁元数据写入失败，释放本次锁：\(error.localizedDescription)")
+            _ = await removeReadingPlanLockArtifacts()
+            throw error
         }
     }
 
@@ -2020,15 +2290,34 @@ actor SidecarStore: SidecarRemote {
         )
     }
 
+    /// 供 `SMBReadingPlanLockEnvironment` 调用（同一环境内设备 / PID 固定）。
+    fileprivate func isReadingPlanLockStale() async -> Bool {
+        await readingPlanLockIsStale(
+            localDeviceID: ReadingPlanLocal.deviceID(),
+            localProcessID: ProcessInfo.processInfo.processIdentifier
+        )
+    }
+
     /// 单调时钟（`systemUptime`）观察时长：同一指纹持续不变多久。
     /// 用系统运行时间而不是 `Date()`，用户改时钟 / 设备与 NAS 有时钟偏差都不影响。
-    private func observedLockSeconds(fingerprint: String) -> TimeInterval {
-        let now = ProcessInfo.processInfo.systemUptime
-        if let current = lockObservation, current.fingerprint == fingerprint {
-            return max(0, now - current.firstSeen)
-        }
-        lockObservation = (fingerprint, now)
-        return 0
+    ///
+    /// 记录按 `(serverIdentity, readingPlanLockPath)` 落盘（IOS-P0-03）：自动同步、
+    /// 手动「立即同步」（各自一个 `SidecarStore` 实例）和 App 重启之后的观察时长
+    /// **连续累计**。旧实现放在实例字段里，重启就归零，陈旧锁永远攒不到回收阈值。
+    fileprivate func observedLockSeconds(fingerprint: String) -> TimeInterval {
+        ReadingPlanLockObservationStore.observe(
+            identity: serverIdentity,
+            lockPath: readingPlanLockPath,
+            fingerprint: fingerprint
+        )
+    }
+
+    /// 只在锁目录**确认已不存在**后清空观察记录（IOS-P0-03）。
+    fileprivate func clearLockObservation() {
+        ReadingPlanLockObservationStore.clear(
+            identity: serverIdentity,
+            lockPath: readingPlanLockPath
+        )
     }
 
     /// 写持有者元数据：token + 设备 ID + PID + 递增心跳 + 当前阶段。
@@ -2064,24 +2353,20 @@ actor SidecarStore: SidecarRemote {
         }
     }
 
-    /// 删除锁目录及 owner.json；`removeDirectory` 是非递归的，必须先删文件。
-    private func removeReadingPlanLockArtifacts() async {
-        for attempt in 0..<3 {
-            try? await client.removeFile(readingPlanLockOwnerPath)
-            do {
-                try await client.removeDirectory(readingPlanLockPath)
-                return
-            } catch {
-                // Samba 可能「报错但已删掉」：先确认目录是否还在，避免重试时
-                // 删掉另一台设备刚接手的新锁。
-                if (try? await client.exists(readingPlanLockPath)) == false { return }
-                if attempt < 2 {
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                } else {
-                    NSLog("Bookself: 阅读计划锁目录删除失败：\(error.localizedDescription)")
-                }
-            }
-        }
+    /// 删除锁目录及目录内**全部**子项；返回 true **只在确认目录已不存在**时。
+    ///
+    /// 具体清理顺序在 `ReadingPlanLockCleanup.removeAll`（可注入假文件系统单测）：
+    /// `removeDirectory` 是非递归的，只删 `owner.json` 时 NAS 上的 `.DS_Store` /
+    /// `._owner.json` / Samba 残留会让删目录永远失败，而这些 dot 文件又被
+    /// `client.list` 过滤掉、列举根本看不到。返回 false 时调用方必须保留观察记录
+    /// 并退避重试，不能当「已释放」继续（IOS-P0-03）。
+    @discardableResult
+    fileprivate func removeReadingPlanLockArtifacts() async -> Bool {
+        await ReadingPlanLockCleanup.removeAll(
+            lockPath: readingPlanLockPath,
+            ownerPath: readingPlanLockOwnerPath,
+            using: SMBReadingPlanLockSweeper(store: self)
+        )
     }
 
     private func releaseReadingPlanLock(_ lease: ReadingPlanLockLease) async {

@@ -149,7 +149,9 @@ struct ServerRecordStore: RecordBackend {
         if let settings {
             return SidecarStore(
                 client: SMBClient(settings: settings, password: password),
-                folderPath: folderPath
+                folderPath: folderPath,
+                // 阅读计划锁的观察时长按服务器分区（IOS-P0-03），否则换服务器会串键。
+                serverIdentity: ReaderSyncCoordinator.identity(for: settings)
             )
         }
         return SidecarStore(folderPath: folderPath)
