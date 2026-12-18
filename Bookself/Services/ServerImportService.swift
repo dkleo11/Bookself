@@ -97,19 +97,27 @@ enum ServerImportService {
     ///
     /// 新上传的书必须马上有一条「本机刚建档」的记录，另一台设备拉到后才不会
     /// 把它当成「没有记录的新书」。page 用 0（0-based 第一页），progress 0。
+    /// 服务器书的**初始**阅读记录。
+    ///
+    /// `page` 是 **1-based** 页号（与 `LocalRecordStore` 迁移出的 `page:<n>` locator、
+    /// PDF 阅读器的页码一致），`0` 只表示「未知 / 没读过」，不是「第 0 页」。
+    /// 上传路径必须传入本机已有进度（见 `performUpload`），否则用户在本机读了一半的书
+    /// 上传后会以 0 进度写进服务器记录 —— 另一端同步下来就从头开始。
     static func initialRecord(
         bookKey: String,
         relativePath: String,
         title: String,
         deviceName: String = SidecarStore.deviceName,
-        now: Date = Date()
+        now: Date = Date(),
+        progress: Double = 0,
+        page: Int = 0
     ) -> BookRecord {
         var record = BookRecord(
             bookKey: bookKey,
             relativePath: relativePath,
             title: title,
-            progress: 0,
-            page: 0
+            progress: progress,
+            page: page
         )
         record.updatedAt = now
         record.deviceName = deviceName
@@ -247,10 +255,14 @@ enum ServerImportService {
         // 阅读记录：复用 SidecarStore 的原子写 + 合并策略，不另造格式。
         var recordWriteFailure: String?
         do {
+            // 本机已经读过的书：把本机进度带进服务器记录，否则上传即归零。
+            let localProgress = book.progress.isFinite ? min(max(book.progress, 0), 1) : 0
             let record = initialRecord(
                 bookKey: bookKey,
                 relativePath: target,
-                title: book.title
+                title: book.title,
+                progress: localProgress,
+                page: book.currentPage > 0 ? book.currentPage : 1
             )
             try await SidecarStore(client: client, folderPath: folder).saveRecord(record)
         } catch {
