@@ -216,7 +216,20 @@ struct HomeIndex: Codable, Equatable {
         if entry.relativePath.isEmpty { entry.relativePath = other.relativePath }
         if entry.title.isEmpty { entry.title = other.title }
         if entry.bookKey.isEmpty { entry.bookKey = other.bookKey }
-        entry.progress = entry.progress.isFinite ? min(max(entry.progress, 0), 1) : 0
+        let positionProgress = entry.progress.isFinite ? min(max(entry.progress, 0), 1) : 0
+        let stateProgress = state.progress.isFinite ? min(max(state.progress, 0), 1) : 0
+        // P1-01：位置块可能来自一条陈旧完成条目（`isFinished = true, progress = 1.0`），
+        // 状态块却是另一条「取消已读完」（`isFinished = false`）。两者的完成态或完成时间
+        // 不一致时，位置块的 100% 不能拼进合并结果 —— 否则界面/另一端按「progress >= 1.0
+        // 即已读完」重新归一会把取消操作弹回已读完，而且新设备没有本机状态时间时尤其明显。
+        // 与 Android `SidecarStore.combine` 完全同口径：取状态胜者的 <1 进度，没有合法值兜底 0。
+        let stateDiffers = position.isFinished != entry.isFinished
+            || date(position.updatedAt) != date(entry.updatedAt)
+        if !entry.isFinished, positionProgress >= 1.0, stateDiffers {
+            entry.progress = stateProgress < 1.0 ? stateProgress : 0
+        } else {
+            entry.progress = positionProgress
+        }
         return entry
     }
 
@@ -1645,7 +1658,7 @@ actor SidecarStore: SidecarRemote {
         // 那条旧范围继续沿用「服务器还停在已完成」的门槛。
         if !local.isCancelFact {
             guard remote.progress >= 1,
-                  let localCancelledAt, local.progress > 0, local.progress < 1 else {
+                  localCancelledAt != nil, local.progress > 0, local.progress < 1 else {
                 return false
             }
         }
