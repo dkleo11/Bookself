@@ -673,13 +673,35 @@ final class ReaderSyncCoordinator: ObservableObject {
     /// 扫一遍当前身份的 pending 目录，重建内存里的待重试集合。
     private static func scanPending(identity: String) -> Set<String> {
         guard !identity.isEmpty else { return [] }
-        let directory = metaRoot
+        let serverDirectory = metaRoot
             .appendingPathComponent(directoryName(for: identity), isDirectory: true)
-            .appendingPathComponent("pending", isDirectory: true)
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        return Set(names.compactMap { name in
+        // 先迁移旧布局：`base/reading-plan.json`、`pending/reading-plan.json` 必须搬进
+        // `plan/`（P0-04），否则下面的列举会把计划当成书，留下永远删不掉的待重试。
+        FileSyncMetaStore.migrateLegacyReadingPlanFiles(in: serverDirectory)
+        return bookKeys(
+            fromPendingNames: pendingFileNames(
+                in: serverDirectory.appendingPathComponent("pending", isDirectory: true)
+            )
+        )
+    }
+
+    /// 阅读计划的元数据不是书：旧布局曾把它写进书籍 `pending/`，被 scanPending 当书，
+    /// 于是全量同步永久多一条「仍待重试 1 本」，`retryPending("reading-plan")` 又用
+    /// 书籍记录格式解码（必然失败），文件永远删不掉（P0-04）。新布局已挪走，这里保留
+    /// 过滤以兼容老版本残留文件。
+    nonisolated static let nonBookPendingKeys: Set<String> = ["reading-plan"]
+
+    /// `pending/` 目录里的文件名（测试可注入临时目录）。
+    nonisolated static func pendingFileNames(in directory: URL) -> [String] {
+        (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+    }
+
+    /// 文件名 → 书籍 key 集合；排除阅读计划等非书籍键（P0-04）。
+    nonisolated static func bookKeys(fromPendingNames names: [String]) -> Set<String> {
+        Set(names.compactMap { name -> String? in
             guard name.hasSuffix(".json") else { return nil }
-            return String(name.dropLast(5))
+            let key = String(name.dropLast(5))
+            return nonBookPendingKeys.contains(key) ? nil : key
         })
     }
 
