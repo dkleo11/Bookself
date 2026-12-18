@@ -214,4 +214,21 @@ final class PlanMetaStoreMigrationTests: XCTestCase {
             "扫描结果必须是空集合（不是 1 本）"
         )
     }
+
+    /// IOS-P1-11：基线落盘失败时不能再无条件清掉待重试副本 —— 否则下一轮会当成
+    /// 「从没同步过」，把服务器目标压过来，并丢掉这次没落盘的时长。
+    func testBaselineWriteFailureKeepsPendingForRetry() throws {
+        let store = FileSyncMetaStore(directory: serverDirectory)
+        let plan = record()
+        XCTAssertTrue(store.writeReadingPlanPending(plan), "前置：待重试副本必须写成功")
+
+        let planDirectory = serverDirectory.appendingPathComponent("plan", isDirectory: true)
+        try fileManager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: planDirectory.path)
+        defer {
+            try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: planDirectory.path)
+        }
+
+        XCTAssertFalse(store.writeReadingPlanBaseline(plan), "plan/ 不可写时基线写入必须报失败")
+        XCTAssertNotNil(store.readReadingPlanPending(), "基线写失败时必须保留待重试副本，等下一轮重放")
+    }
 }

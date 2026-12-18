@@ -341,9 +341,11 @@ final class ReaderSyncCoordinator: ObservableObject {
     ///（docs/AGENT-IOS-SYNC-P1-REPORT.md:118 等），后续增量约 18s。45s 会把正常首轮
     /// 稳定判死，故放宽到 300s 覆盖真实首轮；`waitForPassivePull`（最多 30s）不计入
     /// 该硬预算（见 `runFullSyncWithDeadline(waitForPassive:)`）。
-    static let defaultFullSyncTimeout: TimeInterval = 300
+    /// IOS-P2-01：`init` 的默认参数在 nonisolated 上下文求值，MainActor 隔离的
+    /// static 属性会报 Swift 6 错误，故显式 `nonisolated`（纯常量，无状态）。
+    nonisolated static let defaultFullSyncTimeout: TimeInterval = 300
     /// 单本「同步阅读记录」等待上限（含串行链排队）。
-    static let defaultManualSyncTimeout: TimeInterval = 30
+    nonisolated static let defaultManualSyncTimeout: TimeInterval = 30
 
     /// bookKey → 当前状态。未登记 / 从未同步过的服务器书默认 `.notSynced`。
     /// 冷启动会先从 `SyncStateLedger` hydrate 上次拉取结果，见 `refreshConfiguration`。
@@ -491,7 +493,9 @@ final class ReaderSyncCoordinator: ObservableObject {
             }
 
             // 先落本机待重试副本：SMB 写入途中 App 被挂起 / 杀掉，这份快照还在。
-            meta.writeReadingPlanPending(local)
+            if !meta.writeReadingPlanPending(local) {
+                NSLog("Bookself: 阅读计划待重试副本写入失败（磁盘不可写？），本次同步可能无法续接")
+            }
 
             do {
                 // 吸收旧版阅读时长快照（混合版本期间旧客户端只写这个目录）。
@@ -502,7 +506,9 @@ final class ReaderSyncCoordinator: ObservableObject {
                     var legacyPlan = ReadingPlanRecord()
                     legacyPlan.days = ReadingPlanRecord.daysFromDeviceSegments(legacy)
                     local = ReadingPlanRecord.merged(local: local, remote: legacyPlan)
-                    meta.writeReadingPlanPending(local)
+                    if !meta.writeReadingPlanPending(local) {
+                        NSLog("Bookself: 吸收旧版阅读时长后待重试副本写入失败")
+                    }
                 }
                 let remoteSnapshot = try await target.store.loadReadingPlanSnapshot()
                 let remote = remoteSnapshot.record
@@ -545,8 +551,14 @@ final class ReaderSyncCoordinator: ObservableObject {
                     settings: target.settings,
                     goalOverride: goalGuard.goalOverride
                 )
-                meta.writeReadingPlanBaseline(final)
-                meta.clearReadingPlanPending()
+                // IOS-P1-11：基线落盘失败不能再无条件清掉待重试副本 —— 否则下一轮
+                // 读到「从没同步过」，会把服务器上的目标当默认值压过来、并且丢掉本机
+                // 这次没来得及落盘的时长。写成功才清；失败就留着让下一轮重放。
+                if meta.writeReadingPlanBaseline(final) {
+                    meta.clearReadingPlanPending()
+                } else {
+                    NSLog("Bookself: 阅读计划基线写入失败，保留待重试副本等下一轮重放")
+                }
                 // 把本机时长写回旧目录，旧客户端也能看到这台设备的进度（尽力而为）。
                 try? await target.store.writeLegacyReadingTimeSnapshot(
                     deviceID: deviceID,
