@@ -1047,6 +1047,9 @@ final class LibraryStore: ObservableObject {
         var replayed = 0
         for name in names where name.hasSuffix(".json") {
             let key = String(name.dropLast(5))
+            // 阅读计划已迁到 `plan/`（P0-04），此处双保险：旧版本残留 / 异常路径写下的
+            // `pending/reading-plan.json` 不是书，不能当成「待补写的取消记录」重放。
+            guard !ReaderSyncCoordinator.nonBookPendingKeys.contains(key) else { continue }
             guard let edit = store.readPending(key),
                   edit.reason == ReaderSyncCoordinator.cancelPendingReason else { continue }
             do {
