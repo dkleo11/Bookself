@@ -149,7 +149,9 @@ struct ServerRecordStore: RecordBackend {
         if let settings {
             return SidecarStore(
                 client: SMBClient(settings: settings, password: password),
-                folderPath: folderPath
+                folderPath: folderPath,
+                // 阅读计划锁的观察时长按服务器分区（IOS-P0-03），否则换服务器会串键。
+                serverIdentity: ReaderSyncCoordinator.identity(for: settings)
             )
         }
         return SidecarStore(folderPath: folderPath)
@@ -755,6 +757,9 @@ final class FileSyncMetaStore: SyncMetaStore, @unchecked Sendable {
         decoder.dateDecodingStrategy = .iso8601
     }
 
+    /// 进程内只跑一次旧布局迁移（P0-04）；并发下重复跑也只是幂等的存在性检查。
+    private var didMigrateReadingPlanFiles = false
+
     /// 与 LocalRecordStore 相同的本机目录布局（`Documents/Records/SyncMeta`）。
     static var localDirectory: URL {
         CoverStore.documentsDirectory
@@ -816,12 +821,72 @@ final class FileSyncMetaStore: SyncMetaStore, @unchecked Sendable {
     /// 与服务器身份分区（`SyncMeta/<server-xxx>/plan/`），换服务器不会串目标 / 串待重试。
     private static let readingPlanFileName = "reading-plan"
 
-    func readReadingPlanBaseline() -> ReadingPlanRecord? {
-        decode(ReadingPlanRecord.self, at: planURL("base"))
+    /// 阅读计划专用的元数据子目录名（P0-04）。
+    ///
+    /// 旧实现把计划文件写进书籍共用的 `base/`、`pending/`（`pending/reading-plan.json`），
+    /// `ReaderSyncCoordinator.scanPending` 把 `pending/*.json` 一律当书，于是计划同步失败
+    /// 一次就永久多出「仍待重试 1 本」，而 `retryPending("reading-plan")` 用书籍记录格式
+    /// 解码计划文件必然失败、文件永远删不掉。现在固定 `<server>/plan/{base,pending}.json`。
+    private static let readingPlanDirectoryName = "plan"
+
+    /// 旧布局迁移：`<server>/base/reading-plan.json` 与 `<server>/pending/reading-plan.json`
+    /// 搬到 `<server>/plan/base.json` / `plan/pending.json`，并删掉遗留文件。
+    ///
+    /// - 新文件已存在 → 旧文件只删不留（新布局是唯一事实源，避免旧快照回灌）；
+    /// - 新文件不存在 → 先 `moveItem`，跨卷 / 权限失败再退化成「复制 + 删」；
+    /// - 全都失败 → 保留原文件，下一轮再试（不会静默丢用户待重试的计划）。
+    static func migrateLegacyReadingPlanFiles(in serverDirectory: URL) {
+        let fileManager = FileManager.default
+        let planDirectory = serverDirectory.appendingPathComponent(
+            readingPlanDirectoryName, isDirectory: true
+        )
+        for kind in ["base", "pending"] {
+            let legacy = serverDirectory
+                .appendingPathComponent(kind, isDirectory: true)
+                .appendingPathComponent(readingPlanFileName + ".json", isDirectory: false)
+            guard fileManager.fileExists(atPath: legacy.path) else { continue }
+            let destination = planDirectory.appendingPathComponent(kind + ".json", isDirectory: false)
+            do {
+                if fileManager.fileExists(atPath: destination.path) {
+                    try fileManager.removeItem(at: legacy)
+                } else {
+                    try fileManager.createDirectory(
+                        at: planDirectory, withIntermediateDirectories: true
+                    )
+                    do {
+                        try fileManager.moveItem(at: legacy, to: destination)
+                    } catch {
+                        let data = try Data(contentsOf: legacy)
+                        try data.write(to: destination, options: [.atomic])
+                        try fileManager.removeItem(at: legacy)
+                    }
+                }
+            } catch {
+                NSLog(
+                    "Bookself: 阅读计划同步元数据迁移失败（\(legacy.lastPathComponent)）：\(error.localizedDescription)"
+                )
+            }
+        }
     }
 
-    func writeReadingPlanBaseline(_ record: ReadingPlanRecord) {
-        encode(record, to: planURL("base"))
+    /// 迁移只做一次：进程内第一次读到计划元数据时执行（幂等、只是两次存在性检查）。
+    private func migrateLegacyReadingPlanFilesIfNeeded() {
+        guard !didMigrateReadingPlanFiles else { return }
+        didMigrateReadingPlanFiles = true
+        Self.migrateLegacyReadingPlanFiles(in: root)
+    }
+
+    func readReadingPlanBaseline() -> ReadingPlanRecord? {
+        migrateLegacyReadingPlanFilesIfNeeded()
+        return decode(ReadingPlanRecord.self, at: planURL("base"))
+    }
+
+    /// 返回是否真的落盘（P1-11）：基线写失败会让下一轮误判「从未同步过」，
+    /// 调用方必须能看到这个 Bool，不能静默当成功。
+    @discardableResult
+    func writeReadingPlanBaseline(_ record: ReadingPlanRecord) -> Bool {
+        migrateLegacyReadingPlanFilesIfNeeded()
+        return encode(record, to: planURL("base"))
     }
 
     func clearReadingPlanBaseline() {
@@ -829,21 +894,25 @@ final class FileSyncMetaStore: SyncMetaStore, @unchecked Sendable {
     }
 
     func readReadingPlanPending() -> ReadingPlanRecord? {
-        decode(ReadingPlanRecord.self, at: planURL("pending"))
+        migrateLegacyReadingPlanFilesIfNeeded()
+        return decode(ReadingPlanRecord.self, at: planURL("pending"))
     }
 
     @discardableResult
     func writeReadingPlanPending(_ record: ReadingPlanRecord) -> Bool {
-        encode(record, to: planURL("pending"))
+        migrateLegacyReadingPlanFilesIfNeeded()
+        return encode(record, to: planURL("pending"))
     }
 
     func clearReadingPlanPending() {
         try? fileManager.removeItem(at: planURL("pending"))
     }
 
+    /// 阅读计划元数据路径（P0-04）：`<server>/plan/base.json` 与 `<server>/plan/pending.json`，
+    /// 与书籍的 `base/<bookKey>.json` / `pending/<bookKey>.json` 彻底隔离。
     private func planURL(_ kind: String) -> URL {
-        root.appendingPathComponent(kind, isDirectory: true)
-            .appendingPathComponent(Self.readingPlanFileName + ".json", isDirectory: false)
+        root.appendingPathComponent(Self.readingPlanDirectoryName, isDirectory: true)
+            .appendingPathComponent(kind + ".json", isDirectory: false)
     }
 
     // MARK: - Files

@@ -311,28 +311,74 @@ final class ReadingPlan: ObservableObject {
         let prefix = "bookself.readingPlan."
         let days = defaults.dictionaryRepresentation().reduce(into: [String: Double]()) { days, entry in
             let day = String(entry.key.dropFirst(prefix.count))
-            guard entry.key.hasPrefix(prefix), day.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil,
+            guard entry.key.hasPrefix(prefix), Self.isDayKey(day),
                   let seconds = (entry.value as? NSNumber)?.doubleValue, seconds.isFinite, seconds > 0 else { return }
             days[day] = min(seconds, 86400)
         }
         let peers = try await ReadingTimeSync.run(settings: settings, password: password, id: id, days: days)
         guard ServerSettingsStore.shared.settings == settings else { return }
-        defaults.set(peers, forKey: Self.readingTimePeersKey + "." + settings.serverURLText + "|" + SMBClient.normalizedPath(settings.folderPath))
+        // IOS-P1-12：读写两侧都用同一个归一化服务器键（`ReaderSyncCoordinator.identity`），
+        // 旧代码读路径自己拼 `serverURLText|path`，同一台 NAS 换个写法（大小写、尾斜杠、
+        // `smb://` 前缀）就会写到 A 键、读 B 键，今日进度永远少算服务器那部分。
+        defaults.set(peers, forKey: Self.peersKey(for: settings))
+        cachedSettingsRaw = nil
         refreshForToday()
+    }
+
+    /// IOS-P1-12：`totalToday()` 在每次阅读计时回调（`addReading`）里都会跑。
+    /// 旧实现每次都把 `bookself.serverSettings` 的 JSON 再解码一遍再拼键 ——
+    /// 阅读计时是高频路径，等于每几秒一次 JSON 解码。这里把「原始 Data → 服务器键」
+    /// 缓存起来，只在设置真的变了（Data 不等）时重算。
+    private var cachedSettingsRaw: Data?
+    private var cachedPeersKey: String?
+    private static let writtenSettingsKey = "bookself.serverSettings"
+
+    /// 归一化后的服务器身份（与同步、锁观察共用一套口径）。
+    private static func peersKey(for settings: ServerSettings) -> String {
+        readingTimePeersKey + "." + ReaderSyncCoordinator.identity(for: settings)
+    }
+
+    /// 旧版本本线用过的键，仅用于兼容读取（写完新键后老数据仍能算进来）。
+    private static func legacyPeersKey(for settings: ServerSettings) -> String {
+        readingTimePeersKey + "." + settings.serverURLText + "|" + SMBClient.normalizedPath(settings.folderPath)
+    }
+
+    private func peersStorageKey() -> String? {
+        let raw = defaults.data(forKey: Self.writtenSettingsKey)
+        if raw != cachedSettingsRaw {
+            cachedSettingsRaw = raw
+            cachedPeersKey = raw
+                .flatMap { try? JSONDecoder().decode(ServerSettings.self, from: $0) }
+                .flatMap { $0.isConfigured ? Self.peersKey(for: $0) : nil }
+        }
+        return cachedPeersKey
+    }
+
+    /// 今日服务器侧总秒数。新键优先，空时回落到旧键（升级当天不丢今日数据）。
+    private func peerTodaySeconds(_ day: String, settings: ServerSettings?) -> Double {
+        if let key = peersStorageKey(), let value = (defaults.dictionary(forKey: key) as? [String: Double])?[day] {
+            return value
+        }
+        guard let settings else { return 0 }
+        let legacy = Self.legacyPeersKey(for: settings)
+        return (defaults.dictionary(forKey: legacy) as? [String: Double])?[day] ?? 0
+    }
+
+    /// IOS-P2-03：原来用 `range(of:options:.regularExpression)` 判日期，
+    /// 每次阅读计时回调都要编译一次正则。这里换成等价的定长数字检查。
+    private static func isDayKey(_ value: String) -> Bool {
+        guard value.count == 10 else { return false }
+        let parts = value.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2 else { return false }
+        return parts.allSatisfy { part in part.allSatisfy { $0.isASCII && $0.isNumber } }
     }
 
     private func totalToday() -> Double {
         let day = Self.dayKey()
         let local = defaults.double(forKey: StorageKey.day(day))
-        let settings = defaults.data(forKey: "bookself.serverSettings").flatMap {
-            try? JSONDecoder().decode(ServerSettings.self, from: $0)
-        }
-        let peers = settings.flatMap { config -> [String: Double]? in
-            guard config.isConfigured else { return nil }
-            let key = Self.readingTimePeersKey + "." + config.serverURLText + "|" + SMBClient.normalizedPath(config.folderPath)
-            return defaults.dictionary(forKey: key) as? [String: Double]
-        } ?? [:]
-        return ReadingTimeSync.sanitizedSeconds(ReadingTimeSync.sanitizedSeconds(local) + ReadingTimeSync.sanitizedSeconds(peers[day] ?? 0))
+        let settings = cachedSettingsRaw.flatMap { try? JSONDecoder().decode(ServerSettings.self, from: $0) }
+        let peers = peerTodaySeconds(day, settings: settings)
+        return ReadingTimeSync.sanitizedSeconds(ReadingTimeSync.sanitizedSeconds(local) + ReadingTimeSync.sanitizedSeconds(peers))
     }
     private var dayChangeObserver: NSObjectProtocol?
 

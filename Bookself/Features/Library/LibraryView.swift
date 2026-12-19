@@ -16,12 +16,21 @@ private enum LibraryShelfFilter: String, CaseIterable, Identifiable {
     }
 
     func matches(_ book: Book) -> Bool {
+        // IOS-P1-07：筛选口径必须与首页分区（`HomeShelfSections.normalizedFinished`）
+        // 一致 —— 直接读 `isFinished` 会让「读到 100% 但没点标记」的书同时不出现在
+        // 「已读完」里，还赖在「未读完」里，和首页「已读完」自相矛盾。
+        let finished = HomeShelfSections.normalizedFinished(
+            isFinished: book.isFinished,
+            progress: book.progress,
+            pageCount: book.pageCount,
+            lastOpened: book.lastOpened
+        )
         switch self {
-        case .all: true
-        case .finished: book.isFinished
-        case .unfinished: !book.isFinished
-        case .pdf: book.format == .pdf
-        case .epub: book.format == .epub
+        case .all: return true
+        case .finished: return finished
+        case .unfinished: return !finished
+        case .pdf: return book.format == .pdf
+        case .epub: return book.format == .epub
         }
     }
 }
@@ -401,7 +410,9 @@ struct LibraryView: View {
             }
 
             Button {
-                Task { await library.refreshRemoteLibrary() }
+                // IOS-P1-06：与设置页、首页重开、Android 书库页统一走 `fullSync` ——
+                // 只刷文件列表的话，阅读进度、书签、首页记录与收藏夹都不会跟着更新。
+                Task { await ReaderSyncCoordinator.shared.fullSync(library: library, userInitiated: true) }
             } label: {
                 Label("从服务器刷新书库", systemImage: "arrow.triangle.2.circlepath")
             }

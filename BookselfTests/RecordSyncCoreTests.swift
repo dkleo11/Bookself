@@ -160,8 +160,10 @@ final class RecordSyncCoreTests: XCTestCase {
             meta: meta,
             now: { Date(timeIntervalSince1970: box.next()) },
             deviceName: { "test-device" },
+            // IOS-P2-01：`onState` 是 `@Sendable` 回调，闭包捕获的 recorder 必须自己
+            // 保证线程安全（Recorder 内部有锁），这里显式标注避免非 Sendable 函数值告警。
             onState: recorder.map { rec in
-                { _, state in rec.states.append(state) }
+                { @Sendable _, state in rec.states.append(state) }
             }
         )
     }
@@ -1187,7 +1189,7 @@ final class RecordSyncCoreTests: XCTestCase {
         var local = record(progress: 0, page: nil, locator: nil, updatedAt: cancelAt)
         local.cancelled = true
         local.finishedChangedAt = cancelAt
-        var remote = record(progress: 1.0, page: 100, locator: "ep:last",
+        let remote = record(progress: 1.0, page: 100, locator: "ep:last",
                             updatedAt: cancelAt.addingTimeInterval(600))
         let saved = SidecarStore.recordForSave(local: local, remote: remote)
         XCTAssertEqual(saved.progress, 0, accuracy: 1e-9,
@@ -2920,7 +2922,7 @@ final class LondonTitleColorRegressionTests: XCTestCase {
     private func renderChapterFiveFirstPage(
         book: ParsedBook, style: BookPaginator.Style, width: CGFloat, height: CGFloat
     ) throws -> (pageText: String, attributed: NSAttributedString, titleRange: NSRange, links: [ReaderPageLink]) {
-        guard let (chapter, title) = chapterFive(book) else {
+        guard let (_, title) = chapterFive(book) else {
             throw XCTSkip("第五章不存在")
         }
         let result = BookPaginator.paginate(book: book, width: width, height: height, style: style)
