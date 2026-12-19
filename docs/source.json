@@ -11,6 +11,15 @@
   ],
   "news": [
     {
+      "title": "Bookself 1.2.1",
+      "identifier": "bookself-1-2-1-release",
+      "caption": "修复大书库冷启动闪空态：书很多时启动在后台解码，以前这段时间会先显示「这里还没有图书」，现在显示「正在载入书库…」；扫描待补写记录时明确跳过阅读计划文件（双保险），不会再把它当成一本没同步完的书。",
+      "date": "2026-12-19",
+      "notify": true,
+      "appID": "com.leo.bookself",
+      "url": "https://github.com/dkleo11/Bookself/releases/tag/v1.2.1"
+    },
+    {
       "title": "Bookself 1.2.0",
       "identifier": "bookself-1-2-0-release",
       "caption": "大文件下载与上传改为边读边写、内存不随体积增长；EPUB 正文清洗更稳，GB18030 老书与改过扩展名的文件都能导入。同步统一到单一全量入口，完成态不再被旧进度翻回，手动刷新即可看到其它设备更新；阅读计划锁、PDF 目录跳转、切服务器缓存上限等问题一并修复。",
@@ -73,6 +82,15 @@
         }
       },
       "versions": [
+        {
+          "version": "1.2.1",
+          "buildVersion": "9",
+          "date": "2026-12-19",
+          "downloadURL": "https://github.com/dkleo11/Bookself/releases/download/v1.2.1/Bookself-1.2.1.ipa",
+          "size": 44795214,
+          "localizedDescription": "修复大书库冷启动闪空态：书很多时启动在后台解码，以前这段时间会先显示「这里还没有图书」，现在显示「正在载入书库…」；扫描待补写记录时明确跳过阅读计划文件（双保险），不会再把它当成一本没同步完的书。",
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.2.0",
           "buildVersion": "8",

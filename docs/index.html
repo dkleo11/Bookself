@@ -35,7 +35,7 @@
   <img src="icon.png" alt="Bookself 图标">
   <div>
     <h1>Bookself</h1>
-    <p class="subtitle">本地书库 · 家庭服务器 · EPUB / PDF 阅读 · 1.2.0</p>
+    <p class="subtitle">本地书库 · 家庭服务器 · EPUB / PDF 阅读 · 1.2.1</p>
   </div>
 </header>
 
@@ -52,15 +52,10 @@
   <p>也可以直接下载 IPA：<a href="https://github.com/dkleo11/Bookself/releases">GitHub Releases</a></p>
 </div>
 
-<h2>本次更新 · 1.2.0</h2>
+<h2>本次更新 · 1.2.1</h2>
 <ul>
-  <li><strong>大文件不再闪退</strong>：从服务器下载或上传几百兆的书，以前整个文件先塞进内存再落盘，书大一点就可能被系统杀掉；现在边读边写、实时计算校验值，内存占用和文件大小脱钩</li>
-  <li><strong>打开书的正文更干净</strong>：EPUB 清洗按标签名成对匹配，<code>&lt;head&gt;</code>、<code>&lt;style&gt;</code>、<code>&lt;script&gt;</code> 不会因为嵌套顺序不同而把书名、meta 描述漏进正文开头</li>
-  <li><strong>老书和怪文件名也能打开</strong>：编码按 UTF-8 → GB18030 → Latin-1 依次尝试，GB18030 老书不再整章乱码；格式先看文件头魔数，没有扩展名或改过扩展名的文件也能导入</li>
-  <li><strong>阅读计划不再卡死</strong>：阅读计划元数据搬到自己的 <code>plan/</code> 子目录，待同步扫描明确排除它；删锁会把子项（含隐藏文件）一起清掉，删不掉就退避重试，不再提示「写锁等待超时」</li>
-  <li><strong>同步收敛到一个入口</strong>：手动刷新、进入书库、切回前台都走统一的同步；「已完成」优先于陈旧的进度记录，书库页刷新和后台同步不再互相覆盖、同一时间只跑一份</li>
-  <li><strong>上传失败不留残片</strong>：上传走临时文件再改名，失败会清掉半截文件；重试时初始记录带上本机已有进度，不会从 0 开始把进度冲掉</li>
-  <li><strong>阅读与设置的一批修复</strong>：PDF 目录父节点可直接跳到该章开头、进后台停表并上报时长；主动触发的请求走 user-initiated 不被限流；切服务器同步更新缓存上限；大书库冷启动改为后台解码不再白屏</li>
+  <li><strong>大书库冷启动不再闪空书架</strong>：书很多时启动会先在后台解码，以前这段时间会先显示一下「这里还没有图书」，现在显示「正在载入书库…」，解码完直接出书</li>
+  <li><strong>待补写扫描更稳</strong>：扫描待补写记录时明确跳过阅读计划文件（它早就搬到自己的目录了，这是双保险），不会再把它当成一本没同步完的书</li>
 </ul>
 
 <h2>截图</h2>
