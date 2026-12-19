@@ -3,10 +3,11 @@ import XCTest
 
 /// IOS-P0-02 / IOS-P1-02 的导入回归用例。
 ///
-/// **依赖**：本文件引用 `ImportService.strippingNonContentBlocks` / `decodeText` /
-/// `resolvedFormat`，这三个 API 由 WS-D 在 `Bookself/Services/ImportService.swift`
-/// 引入。合并顺序必须 **WS-D 先、本线后**，否则本文件编译失败。
-/// 用例文本来自 WS-D 报告 `docs/AGENT-IOS-WS-D-FIX-REPORT.md` 的 IOS-P0-02 / P1-02 章节。
+/// **依赖**：本文件引用 `BookFileParser.strippingNonContentBlocks` 与
+/// `ImportService.decodeText` / `ImportService.resolvedFormat`，这些 API 由 WS-D 在
+/// `Bookself/Services/ImportService.swift` 引入。合并顺序必须 **WS-D 先、本线后**，
+/// 否则本文件编译失败。用例文本来自 WS-D 报告
+/// `docs/AGENT-IOS-WS-D-FIX-REPORT.md` 的 IOS-P0-02 / P1-02 章节。
 final class ImportServiceCompatTests: XCTestCase {
 
     /// 旧实现用 `(a|b|c)…</(a|b|c)>` 的分组替代反向引用：script 先闭合就让整段正则
@@ -17,7 +18,7 @@ final class ImportServiceCompatTests: XCTestCase {
         <meta name="description" content="钱钟书"><style>p{color:red}</style></head>\
         <body><p>第一章 方鸿渐回国</p></body></html>
         """
-        let stripped = ImportService.strippingNonContentBlocks(html)
+        let stripped = BookFileParser.strippingNonContentBlocks(html)
         XCTAssertFalse(stripped.contains("围城"), "书名不能漏进正文")
         XCTAssertFalse(stripped.contains("钱钟书"))
         XCTAssertFalse(stripped.contains("color:red"))
