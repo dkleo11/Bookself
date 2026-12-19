@@ -11,6 +11,15 @@
   ],
   "news": [
     {
+      "title": "Bookself 1.2.0",
+      "identifier": "bookself-1-2-0-release",
+      "caption": "大文件下载与上传改为边读边写、内存不随体积增长；EPUB 正文清洗更稳，GB18030 老书与改过扩展名的文件都能导入。同步统一到单一全量入口，完成态不再被旧进度翻回，手动刷新即可看到其它设备更新；阅读计划锁、PDF 目录跳转、切服务器缓存上限等问题一并修复。",
+      "date": "2026-12-19",
+      "notify": true,
+      "appID": "com.leo.bookself",
+      "url": "https://github.com/dkleo11/Bookself/releases/tag/v1.2.0"
+    },
+    {
       "title": "Bookself 1.1.3",
       "identifier": "bookself-1-1-3-release",
       "caption": "同步后进度不再被旧记录改回；点同步不再无限转圈（有超时与明确提示）；取消「已读完」同秒也生效；同步失败提示更准确。",
@@ -64,6 +73,15 @@
         }
       },
       "versions": [
+        {
+          "version": "1.2.0",
+          "buildVersion": "8",
+          "date": "2026-12-19",
+          "downloadURL": "https://github.com/dkleo11/Bookself/releases/download/v1.2.0/Bookself-1.2.0.ipa",
+          "size": 44794942,
+          "localizedDescription": "大文件下载与上传改为边读边写、实时校验，内存占用和文件大小脱钩，几百兆的书也不会因整本缓冲而闪退；EPUB 正文清洗按标签成对匹配，GB18030 老书与没有/改过扩展名的文件都能正确打开。同步统一到一个全量入口，同一时间只跑一份，已完成状态优先于陈旧进度、上传先写临时文件，手动刷新就能看到其它设备的更新；阅读计划的锁与元数据分离不再卡死，阅读时长跨设备跨重启正确累计，PDF 目录父节点可跳转、后台时长正常上报、切服务器同步更新缓存上限、大书库冷启动不再白屏。",
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.1.3",
           "buildVersion": "7",
