@@ -16,6 +16,7 @@
 		C1F1100300000000000000A1 /* FinishStateGapTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F1100200000000000000A1 /* FinishStateGapTests.swift */; };
 		C1F1100300000000000000B1 /* SyncHangFixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F1100200000000000000B1 /* SyncHangFixTests.swift */; };
 		C1F1100300000000000000C1 /* PlanMetaStoreMigrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F1100200000000000000C1 /* PlanMetaStoreMigrationTests.swift */; };
+		C1F1100300000000000000D1 /* LibraryLoadingAndPendingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F1100200000000000000D1 /* LibraryLoadingAndPendingTests.swift */; };
 		C1F1100500000000000000C1 /* ReadingPlanLockRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F1100400000000000000C1 /* ReadingPlanLockRecoveryTests.swift */; };
 		C1F1100700000000000000C1 /* HomeIndexMergeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F1100600000000000000C1 /* HomeIndexMergeTests.swift */; };
 		C1F1100900000000000000C1 /* ImportServiceCompatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1F1100800000000000000C1 /* ImportServiceCompatTests.swift */; };
@@ -145,6 +146,7 @@
 		C1F1100200000000000000A1 /* FinishStateGapTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FinishStateGapTests.swift; sourceTree = "<group>"; };
 		C1F1100200000000000000B1 /* SyncHangFixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncHangFixTests.swift; sourceTree = "<group>"; };
 		C1F1100200000000000000C1 /* PlanMetaStoreMigrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanMetaStoreMigrationTests.swift; sourceTree = "<group>"; };
+		C1F1100200000000000000D1 /* LibraryLoadingAndPendingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryLoadingAndPendingTests.swift; sourceTree = "<group>"; };
 		C1F1100400000000000000C1 /* ReadingPlanLockRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingPlanLockRecoveryTests.swift; sourceTree = "<group>"; };
 		C1F1100600000000000000C1 /* HomeIndexMergeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeIndexMergeTests.swift; sourceTree = "<group>"; };
 		C1F1100800000000000000C1 /* ImportServiceCompatTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportServiceCompatTests.swift; sourceTree = "<group>"; };
@@ -459,6 +461,7 @@
 				C1F1100200000000000000A1 /* FinishStateGapTests.swift */,
 				C1F1100200000000000000B1 /* SyncHangFixTests.swift */,
 				C1F1100200000000000000C1 /* PlanMetaStoreMigrationTests.swift */,
+				C1F1100200000000000000D1 /* LibraryLoadingAndPendingTests.swift */,
 				C1F1100400000000000000C1 /* ReadingPlanLockRecoveryTests.swift */,
 				C1F1100600000000000000C1 /* HomeIndexMergeTests.swift */,
 				C1F1100800000000000000C1 /* ImportServiceCompatTests.swift */,
@@ -672,6 +675,7 @@
 				C1F1100300000000000000A1 /* FinishStateGapTests.swift in Sources */,
 				C1F1100300000000000000B1 /* SyncHangFixTests.swift in Sources */,
 				C1F1100300000000000000C1 /* PlanMetaStoreMigrationTests.swift in Sources */,
+				C1F1100300000000000000D1 /* LibraryLoadingAndPendingTests.swift in Sources */,
 				C1F1100500000000000000C1 /* ReadingPlanLockRecoveryTests.swift in Sources */,
 				C1F1100700000000000000C1 /* HomeIndexMergeTests.swift in Sources */,
 				C1F1100900000000000000C1 /* ImportServiceCompatTests.swift in Sources */,
