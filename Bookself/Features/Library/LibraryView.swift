@@ -193,11 +193,20 @@ struct LibraryView: View {
 
                     if visibleBooks.isEmpty {
                         // 先判「加载中」：服务器第一次列目录要几秒，这段时间 sourceBooks
-                        // 还是空的，直接走空态会让人以为服务器书库没有书。
-                        if isLoadingRemoteShelf {
-                            LibraryLoadingShelf()
+                        // 还是空的，直接走空态会让人以为服务器书库没有书。大书库冷启动
+                        // 把读盘 / 解码挪到后台（`isLoadingLibrary`）时同理：这时「空」
+                        // 也不代表没有书，同样不能显示「这里还没有图书」。
+                        switch LibraryShelfPlaceholder.resolve(
+                            isLoadingRemoteShelf: isLoadingRemoteShelf,
+                            isLoadingLibrary: library.isLoadingLibrary
+                        ) {
+                        case .remoteLoading:
+                            LibraryLoadingShelf(message: "正在读取服务器书库…")
                                 .padding(.top, 64)
-                        } else {
+                        case .localLoading:
+                            LibraryLoadingShelf(message: "正在载入书库…")
+                                .padding(.top, 64)
+                        case .empty:
                             LibraryEmptyShelf(
                                 failureMessage: showServer ? remoteFailureMessage : nil,
                                 // 失败空态要能就地重试：只有一段「到设置里检查…」的文案，
@@ -1040,12 +1049,43 @@ private struct LibraryListRow: View {
 
 // MARK: - Empty / loading state
 
-/// 服务器书库正在列目录时的占位：只显示进度，不宣称「这里还没有图书」。
+/// 空书架时该显示哪一种占位。
+///
+/// 两种「空」都不是真的没有书：服务器第一次列目录要几秒（`remoteState == .loading`），
+/// 大书库冷启动把读盘 / 解码挪到后台（`isLoadingLibrary`）。任一成立都必须只显示进度，
+/// 不能显示「这里还没有图书」——否则超大书库会先闪一下空态。
+///
+/// 抽成纯判定（视图只负责画）是为了让「哪个占位优先」可以被单测直接覆盖。
+enum LibraryShelfPlaceholder: Equatable {
+    /// 服务器书库正在列目录。
+    case remoteLoading
+    /// 本机书库冷启动后台解码中（`LibraryStore.isLoadingLibrary`）。
+    case localLoading
+    /// 真的没有书（或筛选后为空）。
+    case empty
+
+    /// 判定顺序：服务器列目录 > 本机后台解码 > 真空态。
+    /// 服务器路径也读 `library.books`（`serverBooks(for:)` 是它的派生），本机还没加载完时
+    /// 两条同时成立，先说是「服务器还在读」更贴近用户此刻看到的东西。
+    static func resolve(
+        isLoadingRemoteShelf: Bool,
+        isLoadingLibrary: Bool
+    ) -> LibraryShelfPlaceholder {
+        if isLoadingRemoteShelf { return .remoteLoading }
+        if isLoadingLibrary { return .localLoading }
+        return .empty
+    }
+}
+
+/// 书库正在载入时的占位：只显示进度，不宣称「这里还没有图书」。
 private struct LibraryLoadingShelf: View {
+    /// 来源文案：服务器列目录 / 本机大书库后台解码。
+    let message: String
+
     var body: some View {
         VStack(spacing: 14) {
             ProgressView()
-            Text("正在读取服务器书库…")
+            Text(message)
                 .font(.system(size: 15))
                 .foregroundStyle(.secondary)
         }
