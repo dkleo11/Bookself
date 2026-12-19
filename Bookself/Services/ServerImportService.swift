@@ -97,19 +97,27 @@ enum ServerImportService {
     ///
     /// 新上传的书必须马上有一条「本机刚建档」的记录，另一台设备拉到后才不会
     /// 把它当成「没有记录的新书」。page 用 0（0-based 第一页），progress 0。
+    /// 服务器书的**初始**阅读记录。
+    ///
+    /// `page` 是 **1-based** 页号（与 `LocalRecordStore` 迁移出的 `page:<n>` locator、
+    /// PDF 阅读器的页码一致），`0` 只表示「未知 / 没读过」，不是「第 0 页」。
+    /// 上传路径必须传入本机已有进度（见 `performUpload`），否则用户在本机读了一半的书
+    /// 上传后会以 0 进度写进服务器记录 —— 另一端同步下来就从头开始。
     static func initialRecord(
         bookKey: String,
         relativePath: String,
         title: String,
         deviceName: String = SidecarStore.deviceName,
-        now: Date = Date()
+        now: Date = Date(),
+        progress: Double = 0,
+        page: Int = 0
     ) -> BookRecord {
         var record = BookRecord(
             bookKey: bookKey,
             relativePath: relativePath,
             title: title,
-            progress: 0,
-            page: 0
+            progress: progress,
+            page: page
         )
         record.updatedAt = now
         record.deviceName = deviceName
@@ -137,13 +145,12 @@ enum ServerImportService {
             throw ServerImportError.localFileMissing(book.title)
         }
 
-        let data: Data
-        do {
-            data = try Data(contentsOf: localURL)
-        } catch {
-            throw ServerImportError.localFileMissing(book.title)
-        }
-        guard !data.isEmpty else {
+        // 只取大小，不把整本书读进内存：200 MB 的 PDF 在这里直接 `Data(contentsOf:)`
+        // 会让「上传」在真机上被 jetsam 杀掉（P0-01 的上传侧）。实际传输走流式接口。
+        let byteCount = Int64(
+            (try? localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        )
+        guard byteCount > 0 else {
             throw ServerImportError.emptyFile(originalFileName)
         }
 
@@ -152,11 +159,14 @@ enum ServerImportService {
         let target = remotePath(folderPath: folder, fileName: remoteName)
         let shelfIdentity = ReaderSyncCoordinator.identity(for: settings)
 
-        let client = SMBClient(settings: settings, password: password)
+        // 上传是用户点出来的显式操作：放行饱和恢复闸（与 RemoteLibrary 同口径），
+        // 否则一次传输失败后进了退避窗口，用户重试按钮会直接被 `attemptSuppressed` 挡掉。
+        let client = SMBClient(settings: settings, password: password, userInitiatedByDefault: true)
         do {
             let result = try await performUpload(
                 book: book,
-                data: data,
+                localURL: localURL,
+                byteCount: byteCount,
                 target: target,
                 folder: folder,
                 shelfIdentity: shelfIdentity,
@@ -180,7 +190,8 @@ enum ServerImportService {
 
     private static func performUpload(
         book: Book,
-        data: Data,
+        localURL: URL,
+        byteCount: Int64,
         target: String,
         folder: String,
         shelfIdentity: String,
@@ -197,11 +208,19 @@ enum ServerImportService {
             throw ServerImportError.nameConflict((target as NSString).lastPathComponent)
         }
 
-        try await client.write(data, to: target)
+        // 流式上传（磁盘 → SMB，内存峰值与文件大小无关）。
+        // 失败时把半截文件删掉：留在服务器上会让下次上传报「同名冲突」，
+        // 而用户看到的是一个打不开的文件。
+        do {
+            try await client.streamUpload(localURL: localURL, toPath: target)
+        } catch {
+            try? await client.removeFile(target)
+            throw error
+        }
 
         // 回读校验：写成功但大小不对（半文件 / 服务端异常）一律按失败处理。
         let attributes = try await client.fileAttributes(target)
-        let expected = Int64(data.count)
+        let expected = byteCount
         guard attributes.byteCount == expected else {
             throw ServerImportError.uploadSizeMismatch(
                 (target as NSString).lastPathComponent,
@@ -219,21 +238,31 @@ enum ServerImportService {
         let bookKey = SidecarStore.bookKey(forRelativePath: target)
 
         // 立即缓存上传内容：书库卡片/详情页不用先下载就能打开。
+        // 本机文件仍在书库目录里，缓存要的是另一份副本，所以先复制到临时文件再交给
+        // `storeFromFile`（它会 rename 走，不会动到书库里的原件）。
+        let cacheStaging = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bookself-upload-\(UUID().uuidString).\(book.format.rawValue)")
         do {
-            _ = try await BookCache.shared.store(
-                data, key: target, fileExtension: book.format.rawValue
+            try FileManager.default.copyItem(at: localURL, to: cacheStaging)
+            _ = try await BookCache.shared.storeFromFile(
+                cacheStaging, key: target, fileExtension: book.format.rawValue
             )
         } catch {
+            try? FileManager.default.removeItem(at: cacheStaging)
             NSLog("Bookself: 导入上传后写缓存失败（打开时会重新下载）：\(error.localizedDescription)")
         }
 
         // 阅读记录：复用 SidecarStore 的原子写 + 合并策略，不另造格式。
         var recordWriteFailure: String?
         do {
+            // 本机已经读过的书：把本机进度带进服务器记录，否则上传即归零。
+            let localProgress = book.progress.isFinite ? min(max(book.progress, 0), 1) : 0
             let record = initialRecord(
                 bookKey: bookKey,
                 relativePath: target,
-                title: book.title
+                title: book.title,
+                progress: localProgress,
+                page: book.currentPage > 0 ? book.currentPage : 1
             )
             try await SidecarStore(client: client, folderPath: folder).saveRecord(record)
         } catch {

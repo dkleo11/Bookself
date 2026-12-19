@@ -333,18 +333,39 @@ final class ServerSettingsStore: ObservableObject {
 
 /// Minimal Keychain wrapper for the SMB password.
 enum KeychainStore {
-    static func set(_ value: String, for key: String) {
-        let query: [String: Any] = [
+    private static func baseQuery(for key: String) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: key,
             kSecAttrService as String: "com.leo.bookself",
         ]
-        SecItemDelete(query as CFDictionary)
-        guard !value.isEmpty else { return }
-        var add = query
-        add[kSecValueData as String] = value.data(using: .utf8)!
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let status = SecItemAdd(add as CFDictionary, nil)
+    }
+
+    /// 写入 / 清除一项。空值 = 删除。
+    ///
+    /// 旧实现「先 `SecItemDelete` 再 `SecItemAdd`」：`SecItemAdd` 失败（设备未解锁、
+    /// 钥匙串暂时不可用、配额满）时旧密码已经被删掉，用户既连不上服务器、也找不回密码，
+    /// 而日志里只有一行警告。现在先原地 `SecItemUpdate`，只有「条目不存在」才 `Add`；
+    /// 更新失败时原值保持不变。
+    static func set(_ value: String, for key: String) {
+        let query = baseQuery(for: key)
+        guard !value.isEmpty else {
+            let status = SecItemDelete(query as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound {
+                NSLog("Bookself: Keychain 删除失败（\(key)），OSStatus=\(status)")
+            }
+            return
+        }
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(value.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = query
+            add.merge(attributes) { _, new in new }
+            status = SecItemAdd(add as CFDictionary, nil)
+        }
         if status != errSecSuccess {
             // 写失败会让「密码看起来保存了，下次连服务器却报登录失败」，必须留痕。
             NSLog("Bookself: Keychain 写入失败（\(key)），OSStatus=\(status)")

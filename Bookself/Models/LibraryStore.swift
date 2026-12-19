@@ -392,6 +392,10 @@ final class LibraryStore: ObservableObject {
     private var isRefreshing = false
     private var pendingRefresh = false
     /// 被挡下的那次刷新是不是用户操作（决定重跑走哪条准入路径，见 `RefreshIntent`）。
+    /// 超过这个大小就把冷启动解码挪到后台（512 KB 的 library.json 约合 600 本书）。
+    nonisolated static let asyncLoadThreshold = 512 * 1024
+    /// 后台加载窗口：界面据此显示占位，`save()` 据此拒绝落盘。
+    @Published private(set) var isLoadingLibrary = false
     private var pendingRefreshUserInitiated = false
     /// 封面提取任务（一次只跑一条，避免重复读同一个 EPUB）。
     private var coverTask: Task<Void, Never>?
@@ -2245,7 +2249,9 @@ final class LibraryStore: ObservableObject {
 
     /// 逐条解码本机书库：整份 `[Book]` 解析失败时不能让整个书架消失——先用
     /// `JSONSerialization` 取出数组，再逐条单独解码，坏的条目跳过并计数（保留其余书）。
-    static func decodeBooks(from data: Data) -> (books: [Book], skipped: Int) {
+    /// 纯解码（不碰任何实例 / UI 状态），显式 `nonisolated`：后台加载路径要在
+    /// 非主线程调用它，主线程同步路径也照旧可用。
+    nonisolated static func decodeBooks(from data: Data) -> (books: [Book], skipped: Int) {
         let decoder = JSONDecoder()
         if let books = try? decoder.decode([Book].self, from: data) { return (books, 0) }
         guard let object = try? JSONSerialization.jsonObject(with: data),
@@ -2267,39 +2273,77 @@ final class LibraryStore: ObservableObject {
         fileURL.deletingLastPathComponent().appendingPathComponent("library.json.bak")
     }
 
+    /// 冷启动加载。
+    ///
+    /// 小书库（≤ `asyncLoadThreshold`）同步解码，保证第一帧就有书、行为与旧版一致；
+    /// 大书库把「读盘 + 解码 + 逐条容错」整段挪到后台线程（审计 IOS-P1-12：以前
+    /// `Data(contentsOf:)` + 解码 + 迁移全在 `@MainActor` 的 `init` 里，书一多就拉长
+    /// 冷启动首帧，首帧空白久了 iOS 还可能直接杀掉启动）。后台期间 `books` 为空，
+    /// `isLoadingLibrary == true`，界面可以据此显示占位而不是「书库空了」。
     private func load() {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        let data: Data
-        do {
-            data = try Data(contentsOf: fileURL)
-        } catch {
-            NSLog("Bookself: 本地书库读取失败：\(error.localizedDescription)")
+        let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        if size > Self.asyncLoadThreshold {
+            isLoadingLibrary = true
+            let primary = fileURL
+            let backup = backupURL
+            Task.detached(priority: .userInitiated) {
+                let payload = Self.readPayload(primaryURL: primary, backupURL: backup)
+                await MainActor.run { [weak self] in self?.applyLoad(payload) }
+            }
             return
         }
-        let decoded = Self.decodeBooks(from: data)
-        if decoded.skipped == 0 {
-            books = decoded.books
+        applyLoad(Self.readPayload(primaryURL: fileURL, backupURL: backupURL))
+    }
+
+    /// 后台读盘 / 解码的产物；只带 `Sendable` 数据回主线程。
+    private struct LoadPayload {
+        /// `nil` = 主文件不存在或读不出来。
+        var books: [Book]?
+        var skipped: Int = 0
+        /// 上一份良好副本（`library.json.bak`）里能解出来的书；解不出来就不填。
+        var backupBooks: [Book]?
+    }
+
+    /// 读盘与解码都在后台执行（`nonisolated`）。落盘 / 归档这类副作用留给主线程。
+    nonisolated private static func readPayload(primaryURL: URL, backupURL: URL) -> LoadPayload {
+        var payload = LoadPayload()
+        if let data = try? Data(contentsOf: primaryURL) {
+            let decoded = decodeBooks(from: data)
+            payload.books = decoded.books
+            payload.skipped = decoded.skipped
+        }
+        if let data = try? Data(contentsOf: backupURL), !data.isEmpty {
+            let restored = decodeBooks(from: data)
+            if !restored.books.isEmpty { payload.backupBooks = restored.books }
+        }
+        return payload
+    }
+
+    @MainActor
+    private func applyLoad(_ payload: LoadPayload) {
+        isLoadingLibrary = false
+        guard let decoded = payload.books else { return }   // 读不出来：保持空书架（与旧行为一致）
+        if payload.skipped == 0 {
+            books = decoded
             return
         }
-        if !decoded.books.isEmpty {
+        if !decoded.isEmpty {
             // 部分条目损坏：保留能解出来的书，原始文件另存一份便于事后找回，
             // 再把这批好条目写回主文件（否则每次启动都要重新跳一遍坏条目）。
             archiveBrokenLibrary()
-            books = decoded.books
-            NSLog("Bookself: 本地书库有 \(decoded.skipped) 条无法解析，已跳过并归档原文件")
+            books = decoded
+            NSLog("Bookself: 本地书库有 \(payload.skipped) 条无法解析，已跳过并归档原文件")
             save()
             return
         }
         // 整份都解不出来：先试上一份良好副本，再不行才归档成空书架。
-        if let backup = try? Data(contentsOf: backupURL) {
-            let restored = Self.decodeBooks(from: backup)
-            if !restored.books.isEmpty {
-                archiveBrokenLibrary()
-                books = restored.books
-                NSLog("Bookself: 本地书库已从 library.json.bak 恢复 \(restored.books.count) 本")
-                save()
-                return
-            }
+        if let restored = payload.backupBooks {
+            archiveBrokenLibrary()
+            books = restored
+            NSLog("Bookself: 本地书库已从 library.json.bak 恢复 \(restored.count) 本")
+            save()
+            return
         }
         archiveBrokenLibrary()
         NSLog("Bookself: 本地书库解析失败（已归档，书架为空）")
@@ -2314,6 +2358,12 @@ final class LibraryStore: ObservableObject {
     }
 
     private func save() {
+        // 后台加载没结束前绝不落盘：此刻 `books` 还是空数组，写下去等于用空书架
+        // 覆盖真实 library.json（用户会看到「升级后书全没了」）。
+        if isLoadingLibrary {
+            NSLog("Bookself: 书库仍在后台加载，跳过本次保存")
+            return
+        }
         // 批量写回期间只记「脏」：出批后整库只 encode / 落盘一次（见 endBatchUpdate）。
         if batchUpdateDepth > 0 {
             batchSavePending = true

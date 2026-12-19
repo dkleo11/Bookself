@@ -78,11 +78,11 @@ enum ImportService {
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
         let originalName = url.lastPathComponent
-        let ext = (originalName as NSString).pathExtension.lowercased()
-        guard ext == "epub" || ext == "pdf" else {
+        // 格式判定先看魔数（`%PDF-`）再看扩展名，见 `resolvedFormat`。
+        let header = headerBytes(at: url, count: 8)
+        guard let format = resolvedFormat(fileName: originalName, header: header) else {
             throw ImportServiceError.unsupportedFormat(originalName)
         }
-        let format: BookFormat = ext == "pdf" ? .pdf : .epub
 
         let byteCount = fileSize(at: url)
         guard byteCount > 0 else { throw ImportServiceError.emptyFile(originalName) }
@@ -94,7 +94,7 @@ enum ImportService {
         let id = Book.localFileID(
             fileName: originalName, byteCount: byteCount, contentFingerprint: fingerprint
         )
-        let storedName = "\(id.uuidString.prefix(12))-\(storableName(originalName))"
+        let storedName = "\(id.uuidString.prefix(12))-\(storableName(fileName(originalName, matching: format)))"
         let destination = CoverStore.booksDirectory.appendingPathComponent(storedName, isDirectory: false)
 
         try ensureBooksDirectory()
@@ -143,6 +143,69 @@ enum ImportService {
             return number.int64Value
         }
         return 0
+    }
+
+    // MARK: 文本解码 / 格式探测
+
+    /// `GB18030`（GBK / GB2312 的超集）的 `String.Encoding` 包装。
+    ///
+    /// 老中文 EPUB 的 XHTML 常常**没有** `encoding=` 声明，或者是 `gb2312` / `gbk`；
+    /// 以前只试 UTF-8 再退回 Latin-1，中文整章会解成乱码（Latin-1 永远“成功”，
+    /// 所以退路把错误藏起来了）。对不上 GB18030 的字节序列解码会返回 nil，
+    /// 因此它排在 Latin-1 前面是安全的。
+    private static let gb18030Encoding: String.Encoding? = {
+        let raw = CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        )
+        guard raw != kCFStringEncodingInvalidId else { return nil }
+        return String.Encoding(rawValue: raw)
+    }()
+
+    /// 文本解码：UTF-8 → GB18030 → Latin-1。解不出来返回 nil。
+    static func decodeText(_ data: Data) -> String? {
+        if data.isEmpty { return "" }
+        if let text = String(data: data, encoding: .utf8) { return text }
+        if let gb = gb18030Encoding, let text = String(data: data, encoding: gb) { return text }
+        return String(data: data, encoding: .isoLatin1)
+    }
+
+    /// 文件头若干字节，用来做魔数探测；读不到返回空 `Data`。
+    static func headerBytes(at url: URL, count: Int = 8) -> Data {
+        guard count > 0, let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
+        defer { try? handle.close() }
+        return (try? handle.read(upToCount: count)) ?? Data()
+    }
+
+    /// 导入格式判定：先看魔数（`%PDF-`），再退回扩展名。
+    ///
+    /// 只信扩展名会漏掉两类真实文件：没有扩展名的 PDF（AirDrop、部分网盘下载），
+    /// 以及被误命名成 `.epub` 的 PDF —— 以前这两种都直接抛 `unsupportedFormat`。
+    /// 单独的 ZIP（`PK\x03\x04`）不足以认 EPUB：docx / xlsx 也是 ZIP，且导入路径拿不到
+    /// MIME（Android 侧同样把「只有 zip 头」判为不支持），所以只在「完全没有扩展名」
+    /// 时才用它兜底。
+    static func resolvedFormat(fileName: String, header: Data) -> BookFormat? {
+        if header.count >= 5, header.starts(with: Array("%PDF-".utf8)) { return .pdf }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if ext == "pdf" { return .pdf }
+        if ext == "epub" { return .epub }
+        if ext.isEmpty, header.count >= 4,
+           header[header.startIndex] == 0x50, header[header.startIndex + 1] == 0x4B,
+           header[header.startIndex + 2] == 0x03, header[header.startIndex + 3] == 0x04 {
+            return .epub
+        }
+        return nil
+    }
+
+    /// 让存储名带上判定出来的真实扩展名（`book.epub` 实为 PDF → `book.pdf`）。
+    ///
+    /// 阅读器按 `book.format` 解析，但 `fileName` 也会出现在「分享 / 导出」里；
+    /// 扩展名与内容不符会让系统预览与第三方应用都认错格式。
+    static func fileName(_ originalName: String, matching format: BookFormat) -> String {
+        let ns = originalName as NSString
+        if ns.pathExtension.lowercased() == format.rawValue { return originalName }
+        let base = ns.deletingPathExtension
+        let stem = base.isEmpty ? originalName : base
+        return "\(stem).\(format.rawValue)"
     }
 
     /// 本机已存储书的身份：字节数 + 内容抽样指纹。
@@ -402,7 +465,7 @@ enum BookFileParser {
         var drafts: [Draft] = []
         for (spineIndex, path) in package.spine.enumerated() {
             guard let data = package.data(forPath: path),
-                  let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                  let html = ImportService.decodeText(data) else {
                 continue
             }
             let parsed = linkedChapter(fromHTML: html)
@@ -426,7 +489,7 @@ enum BookFileParser {
             let key = normalizedEntryPath(path)
             guard auxiliaryByPath[key] == nil,
                   let data = package.data(forPath: path),
-                  let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                  let html = ImportService.decodeText(data) else {
                 continue
             }
             let parsed = linkedChapter(fromHTML: html)
@@ -548,7 +611,7 @@ enum BookFileParser {
         if chapters.isEmpty {
             for path in package.htmlItems.sorted() {
                 guard let data = package.data(forPath: path),
-                      let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                      let html = ImportService.decodeText(data) else {
                     continue
                 }
                 let parsed = linkedChapter(fromHTML: html)
@@ -611,7 +674,7 @@ enum BookFileParser {
     /// 一次遍历 HTML：同时产出纯文本、链接 Range（UTF-16）、锚点、图片与图注。
     /// 偏移必须落在**解码 + 折叠空白后的文本**上，所以这里不做会改变整体偏移的全局替换。
     private static func linkedChapter(fromHTML html: String) -> (text: String, links: [RawLink], anchors: [String: Int], images: [RawImage]) {
-        var cleaned = Self.replacing(#"(?is)<(script|style|head)[^>]*>.*?</(script|style|head)>"#, in: html, with: " ")
+        var cleaned = Self.strippingNonContentBlocks(html)
         let figureCaptions = Self.figureCaptions(in: cleaned)
         // 图注已经跟着图片存了，原 `<figcaption>` 段落不能再当普通正文拼进去，
         // 否则同一段文字在图片下方出现两次（图注 + 正文）。
@@ -1041,8 +1104,7 @@ enum BookFileParser {
     /// 从 HTML 建一棵宽松的标签树。真实 EPUB 常带 `&nbsp;` 等 XML 未定义实体，
     /// Foundation 的 XMLParser 会直接失败；这里按标签流建树，只求注释抽取够稳。
     private static func noteTree(from html: String) -> NoteNode {
-        let cleaned = Self.replacing(#"(?is)<(head|script|style)[^>]*>.*?</(head|script|style)>"#,
-                                     in: html, with: " ")
+        let cleaned = Self.strippingNonContentBlocks(html)
         let root = NoteNode(tag: "#root")
         var stack: [NoteNode] = [root]
         guard let regex = try? NSRegularExpression(pattern: "<[^>]*>", options: []) else { return root }
@@ -1455,7 +1517,7 @@ enum BookFileParser {
         var chapters: [String] = []
         for href in package.spine {
             guard let data = package.data(forPath: href),
-                  let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                  let html = ImportService.decodeText(data) else {
                 continue
             }
             let text = Self.plainText(fromHTML: html)
@@ -1466,7 +1528,7 @@ enum BookFileParser {
         if chapters.isEmpty {
             for href in package.htmlItems.sorted() {
                 guard let data = package.data(forPath: href),
-                      let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                      let html = ImportService.decodeText(data) else {
                     continue
                 }
                 let text = Self.plainText(fromHTML: html)
@@ -1509,7 +1571,7 @@ enum BookFileParser {
     static func plainText(fromHTML html: String) -> String {
         var text = html
 
-        text = Self.replacing(#"(?is)<(script|style|head)[^>]*>.*?</(script|style|head)>"#, in: text, with: " ")
+        text = Self.strippingNonContentBlocks(text)
         text = Self.replacing(#"(?i)<br\s*/>"#, in: text, with: "\u{2028}")
         text = Self.replacing(#"(?i)<br\s*>"#, in: text, with: "\u{2028}")
         text = Self.replacing(
@@ -1529,6 +1591,21 @@ enum BookFileParser {
         text = text.replacingOccurrences(of: "\u{2029}", with: "\n\n")
         text = Self.replacing(#"\n{3,}"#, in: text, with: "\n\n")
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 剔除 `<script>` / `<style>` / `<head>` 三种非正文块。
+    ///
+    /// 不能写成一条 `<(script|style|head)[^>]*>.*?</(script|style|head)>`：结尾那个
+    /// `(script|style|head)` 是独立分组而不是反向引用，匹配可以在任意一个结束标签处收尾。
+    /// `<head>` 里含 `<style>` 时非贪婪匹配会停在 `</style>`，`<head>` 剩下的
+    /// `<title>` / `<meta name="description">` 文本就整段漏进正文（章节开头冒出书名、
+    /// 作者名与描述）。三段独立替换与 Android 侧 `stripNonContentBlocks` 一致。
+    static func strippingNonContentBlocks(_ html: String) -> String {
+        var text = html
+        for tag in ["script", "style", "head"] {
+            text = replacing(#"(?is)<\#(tag)\b[^>]*>.*?</\#(tag)\s*>"#, in: text, with: " ")
+        }
+        return text
     }
 
     private static func replacing(_ pattern: String, in text: String, with replacement: String) -> String {
@@ -1691,7 +1768,7 @@ private struct EPUBPackage {
         let anchorPattern = try? NSRegularExpression(pattern: #"(?is)<a\s*([^>]*)>(.*?)</a>"#, options: [])
         for path in htmlItems {
             guard let fileData = data(forPath: path, in: zip),
-                  let text = String(data: fileData, encoding: .utf8) ?? String(data: fileData, encoding: .isoLatin1) else { continue }
+                  let text = ImportService.decodeText(fileData) else { continue }
             let lower = text.lowercased()
             guard lower.contains("epub:type=\"toc\"") || lower.contains("epub:type='toc'")
                 || (lower.contains("<nav") && lower.contains("toc")) else { continue }
@@ -1713,7 +1790,7 @@ private struct EPUBPackage {
 
         if let ncxPath,
            let ncxData = data(forPath: ncxPath, in: zip),
-           let text = String(data: ncxData, encoding: .utf8) ?? String(data: ncxData, encoding: .isoLatin1) {
+           let text = ImportService.decodeText(ncxData) {
             let base = (ncxPath as NSString).deletingLastPathComponent
             let ns = text as NSString
             if let pointRegex = try? NSRegularExpression(pattern: #"(?is)<navPoint[^>]*>(.*?)</navPoint>"#, options: []) {

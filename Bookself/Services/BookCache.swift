@@ -103,32 +103,67 @@ actor BookCache {
     }
 
     private func fileURL(forKey key: String, fileExtension: String) -> URL {
+        let identities = Self.persistedIdentities()
+        return fileURL(forKey: key, identity: identities.current, fileExtension: fileExtension)
+    }
+
+    private func fileURL(forKey key: String, identity: String, fileExtension: String) -> URL {
         let ext = normalizedExtension(fileExtension)
         let directory = Self.coverExtensions.contains(ext) ? coversURL : booksURL
-        return directory.appendingPathComponent(Self.fileName(forKey: scopedKey(key), ext: ext), isDirectory: false)
+        return directory.appendingPathComponent(Self.fileName(forKey: scopedKey(key, identity: identity), ext: ext), isDirectory: false)
+    }
+
+    /// 旧口径算出来的缓存位置；口径没变时返回 nil。
+    private func legacyFileURL(forKey key: String, fileExtension: String) -> URL? {
+        let identities = Self.persistedIdentities()
+        guard !identities.legacy.isEmpty, identities.legacy != identities.current else { return nil }
+        return fileURL(forKey: key, identity: identities.legacy, fileExtension: fileExtension)
     }
 
     /// 缓存 key 必须带服务端身份：只按「共享内相对路径」做 key 时，
     /// 两台服务器的同名同路径书会共用一份缓存 —— 换服务器后详情页显示「已下载」，
     /// 打开却是另一台服务器的内容。缓存按设备隔离，不带身份的老文件只会退化成
     /// 「没下载过」，重新下载即可。
-    private func scopedKey(_ key: String) -> String {
-        let identity = Self.persistedServerIdentity()
-        return identity.isEmpty ? key : identity + "\u{0}" + key
+    private func scopedKey(_ key: String, identity: String) -> String {
+        identity.isEmpty ? key : identity + "\u{0}" + key
     }
 
-    private static func persistedServerIdentity() -> String {
+    /// 当前口径与旧口径的服务器身份。
+    ///
+    /// 新口径直接复用 `ReaderSyncCoordinator.identity(for:)`：host 小写、port 0 → 445、
+    /// folder 走 `SMBClient.normalizedPath`。以前这里自己拼字符串（host 保持原大小写、
+    /// port 原样保留 0、folder 只 trim `/`），用户把地址从 `NAS` 改成 `nas` 或把端口
+    /// 留空填成 445，同一台服务器就被当成两台，缓存整库失效、要重新下载。
+    private static func persistedIdentities() -> (current: String, legacy: String) {
         guard let data = UserDefaults.standard.data(forKey: "bookself.serverSettings"),
               let stored = try? JSONDecoder().decode(ServerSettings.self, from: data) else {
-            return ""
+            return ("", "")
         }
-        return serverIdentity(
-            host: stored.host, port: stored.port, share: stored.share, folderPath: stored.folderPath
+        return (
+            current: serverIdentity(
+                host: stored.host, port: stored.port, share: stored.share, folderPath: stored.folderPath
+            ),
+            legacy: legacyServerIdentity(
+                host: stored.host, port: stored.port, share: stored.share, folderPath: stored.folderPath
+            )
         )
     }
 
     /// `smb://host:port/share/folder`；不含用户名 / 密码，换密码不该让整库缓存失效。
+    /// 归一化口径必须与 `ReaderSyncCoordinator.identity(for:)` 完全一致，否则同一台服务器
+    /// 在「同步记录」与「文件缓存」两处会得到两个不同的身份。
     static func serverIdentity(host: String, port: Int, share: String, folderPath: String) -> String {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedShare = share.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty, !trimmedShare.isEmpty else { return "" }
+        let resolvedPort = port == 0 ? 445 : port
+        let folder = SMBClient.normalizedPath(folderPath)
+        return "smb://\(trimmedHost):\(resolvedPort)/\(trimmedShare)\(folder)"
+    }
+
+    /// v1.1.3 及以前的旧口径（未小写 host、未归一 port 0、folder 只 trim `/`）。
+    /// 只用于把老缓存文件迁移到新文件名，不要在新代码里使用。
+    static func legacyServerIdentity(host: String, port: Int, share: String, folderPath: String) -> String {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedShare = share.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty, !trimmedShare.isEmpty else { return "" }
@@ -151,12 +186,34 @@ actor BookCache {
     /// 命中即刷新修改时间（见类型注释里的 LRU 口径）。
     func cachedFile(forKey key: String, fileExtension: String, touch: Bool = true) -> URL? {
         let url = fileURL(forKey: key, fileExtension: fileExtension)
-        guard fileManager.fileExists(atPath: url.path) else { return nil }
+        guard fileManager.fileExists(atPath: url.path) else {
+            return migrateLegacyCacheFile(forKey: key, fileExtension: fileExtension, touch: touch)
+        }
         // 0 字节 = 上次写入中断留下的残骸：当成未缓存并清掉，
         // 否则阅读器只会拿到空文件报「解析失败」，用户这边看起来是「已下载但打不开」。
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         if size <= 0 {
             try? fileManager.removeItem(at: url)
+            return migrateLegacyCacheFile(forKey: key, fileExtension: fileExtension, touch: touch)
+        }
+        if touch { refreshModificationDate(of: url) }
+        return url
+    }
+
+    /// 把旧口径命名的缓存文件改名成新口径（只 rename，不复制），命中即迁移。
+    /// 迁移失败（权限 / 被占用）就当没缓存：缓存永远不是数据源，重新下载即可。
+    private func migrateLegacyCacheFile(forKey key: String, fileExtension: String, touch: Bool) -> URL? {
+        guard let legacy = legacyFileURL(forKey: key, fileExtension: fileExtension),
+              fileManager.fileExists(atPath: legacy.path) else { return nil }
+        let size = (try? legacy.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size > 0 else {
+            try? fileManager.removeItem(at: legacy)
+            return nil
+        }
+        let url = fileURL(forKey: key, fileExtension: fileExtension)
+        do {
+            try fileManager.moveItem(at: legacy, to: url)
+        } catch {
             return nil
         }
         if touch { refreshModificationDate(of: url) }
@@ -191,6 +248,47 @@ actor BookCache {
         let url = fileURL(forKey: key, fileExtension: fileExtension)
         guard fileManager.fileExists(atPath: url.path) else { return }
         refreshModificationDate(of: url)
+    }
+
+    /// 把已经落盘的临时文件**搬进**缓存（流式下载的落点），全程不读进内存。
+    ///
+    /// 以前下载先 `Data(contentsOf:)` / 整包 `Data` 再写缓存，一本 200 MB 的 PDF
+    /// 在 iPhone 上就是「读一半被系统杀掉」。调用方先把 SMB 内容流式写进临时文件，
+    /// 这里只做「同卷 rename + 原子替换」，峰值内存与文件大小无关。
+    ///
+    /// - Important: 成功后源文件已被移走（rename 语义），调用方不要再访问 `sourceURL`。
+    func storeFromFile(_ sourceURL: URL, key: String, fileExtension: String) async throws -> URL {
+        let sourceSize = (try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard sourceSize > 0 else { throw BookCacheError.writeFailed("空文件不能写入缓存") }
+        let url = fileURL(forKey: key, fileExtension: fileExtension)
+        try ensureDirectories()
+        let staging = url.deletingLastPathComponent()
+            .appendingPathComponent(".incoming-\(UUID().uuidString)", isDirectory: false)
+        do {
+            do {
+                try fileManager.moveItem(at: sourceURL, to: staging)
+            } catch {
+                // 跨卷（临时目录在别的 volume 上）时 rename 会失败，退回「复制 + 删源」。
+                try fileManager.copyItem(at: sourceURL, to: staging)
+                try? fileManager.removeItem(at: sourceURL)
+            }
+            if fileManager.fileExists(atPath: url.path) {
+                do {
+                    _ = try fileManager.replaceItemAt(url, withItemAt: staging)
+                } catch {
+                    try? fileManager.removeItem(at: url)
+                    try fileManager.moveItem(at: staging, to: url)
+                }
+            } else {
+                try fileManager.moveItem(at: staging, to: url)
+            }
+        } catch {
+            // 失败时目标位置的旧缓存原样保留，只清掉这次写入的半成品。
+            try? fileManager.removeItem(at: staging)
+            throw BookCacheError.writeFailed(error.localizedDescription)
+        }
+        evict(preserving: [url])
+        return url
     }
 
     // MARK: - Usage

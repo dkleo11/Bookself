@@ -117,19 +117,31 @@ enum ShelfCollectionMerge {
 /// 保证任何调用方都不会让两次整份写交错。
 actor ShelfCollectionWriteGate {
     static let shared = ShelfCollectionWriteGate()
-    private var tails: [String: Task<Void, Never>] = [:]
+
+    /// 用引用类型包一层，才能判断「字典里那一条还是不是我自己」。
+    /// `Task` 是 struct 且不是 `Equatable`，没法直接比对。
+    private final class TailBox {
+        let task: Task<Void, Never>
+        init(_ task: Task<Void, Never>) { self.task = task }
+    }
+
+    private var tails: [String: TailBox] = [:]
 
     func run(
         key: String,
         _ work: @escaping @Sendable () async throws -> [ShelfCollection]
     ) async throws -> [ShelfCollection] {
-        let previous = tails[key]
+        let previous = tails[key]?.task
         let task = Task { () -> Result<[ShelfCollection], Error> in
             _ = await previous?.value
             do { return .success(try await work()) } catch { return .failure(error) }
         }
-        tails[key] = Task { _ = await task.value }
+        let box = TailBox(Task { _ = await task.value })
+        tails[key] = box
         let result = await task.value
+        // 完成后只有「字典尾部仍是我」时才清：否则每本书 / 每个服务器目录的 key
+        // 都会留一个已完成的 Task 在长驻进程中永不释放（字典只增不减）。
+        if tails[key] === box { tails[key] = nil }
         return try result.get()
     }
 }
@@ -152,6 +164,15 @@ struct ShelfCollectionStore {
             )
         }
         self.defaultsKey = defaultsKey
+        if let settings {
+            let host = settings.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let share = settings.share.trimmingCharacters(in: .whitespacesAndNewlines)
+            let port = settings.port == 0 ? 445 : settings.port
+            let folder = SMBClient.normalizedPath(settings.folderPath)
+            self.gateKey = "smb://\(host):\(port)/\(share)\(folder)/.bookself/collections-v1.json"
+        } else {
+            self.gateKey = "local:" + defaultsKey
+        }
     }
 
     private var directory: String {
@@ -161,8 +182,11 @@ struct ShelfCollectionStore {
     private var filePath: String { directory + "/collections-v1.json" }
 
     /// 串行闸门的 key：按文件身份而不是对象实例（每次调用方都可能新建 store）。
+    /// 必须带上完整服务器身份（host / port / share）：只用 `filePath` 时，两台 NAS
+    /// 恰好有同名目录（`/books/.bookself/collections-v1.json` 非常常见）就会串门排队，
+    /// 一台服务器卡住时另一台的收藏夹保存被无故串行化。
     /// 本机书库把 defaults key 也算进身份：单测用独立 key 时不会和 App 的写入互相排队。
-    private var gateKey: String { client == nil ? "local:" + defaultsKey : filePath }
+    private let gateKey: String
 
     func load() async throws -> [ShelfCollection] {
         let data: Data
@@ -170,14 +194,33 @@ struct ShelfCollectionStore {
             do {
                 data = try await client.data(at: filePath)
             } catch SMBClientError.notFound {
+                // 主文件不在时也看一眼 `.bak`：rename 覆盖失败被回滚的窗口里，
+                // 服务器上可能只剩 `writeAtomically` 留的那一份。
+                if let recovered = try await backupCollections() { return recovered }
                 return []
             }
-        } else {
-            guard let stored = UserDefaults.standard.data(forKey: defaultsKey) else { return [] }
-            data = stored
+            do {
+                return try JSONDecoder().decode([ShelfCollection].self, from: data)
+            } catch {
+                // 主文件损坏：`writeAtomically` 每次写前都会把上一版留在 `.bak`，
+                // 有就恢复（并把恢复结果写回主文件），否则收藏夹整份打不开。
+                guard let recovered = try await backupCollections() else { throw error }
+                try? await client.writeAtomically(try JSONEncoder().encode(recovered), to: filePath)
+                return recovered
+            }
         }
+        guard let stored = UserDefaults.standard.data(forKey: defaultsKey) else { return [] }
         // 损坏就抛错：不能当成「没有收藏夹」再写一份空的覆盖掉服务器上的列表。
-        return try JSONDecoder().decode([ShelfCollection].self, from: data)
+        return try JSONDecoder().decode([ShelfCollection].self, from: stored)
+    }
+
+    /// 读取 `.bak`；没有或同样解不开就返回 nil（由调用方决定是空列表还是抛错）。
+    private func backupCollections() async throws -> [ShelfCollection]? {
+        guard let client else { return nil }
+        guard let backup = try? await client.data(at: filePath + ".bak"), !backup.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode([ShelfCollection].self, from: backup)
     }
 
     func create(_ name: String, bookKey: String? = nil) async throws -> [ShelfCollection] {
