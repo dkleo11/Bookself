@@ -35,7 +35,7 @@
   <img src="icon.png" alt="Bookself 图标">
   <div>
     <h1>Bookself</h1>
-    <p class="subtitle">本地书库 · 家庭服务器 · EPUB / PDF 阅读 · 1.2.1</p>
+    <p class="subtitle">本地书库 · 家庭服务器 · EPUB / PDF 阅读 · 1.2.2</p>
   </div>
 </header>
 
@@ -52,10 +52,11 @@
   <p>也可以直接下载 IPA：<a href="https://github.com/dkleo11/Bookself/releases">GitHub Releases</a></p>
 </div>
 
-<h2>本次更新 · 1.2.1</h2>
+<h2>本次更新 · 1.2.2</h2>
 <ul>
-  <li><strong>大书库冷启动不再闪空书架</strong>：书很多时启动会先在后台解码，以前这段时间会先显示一下「这里还没有图书」，现在显示「正在载入书库…」，解码完直接出书</li>
-  <li><strong>待补写扫描更稳</strong>：扫描待补写记录时明确跳过阅读计划文件（它早就搬到自己的目录了，这是双保险），不会再把它当成一本没同步完的书</li>
+  <li><strong>修复导入后排序闪退</strong>：批量导入多本书后点击书库排序菜单不再闪退（菜单改为稳定分组按钮、导入封面串行提取、ID 去重与严格弱序保护）</li>
+  <li><strong>修复同步后进度停留在 99%</strong>：双端手动同步时允许远端明确回退（如 13%）和更晚进度正常拉取，陈旧本机进度不再反推覆盖服务器，并同步收敛内存首页索引</li>
+  <li><strong>其他稳定性修复</strong>：极端 PDF 页框缩略图尺寸保护、阅读计划冷启动旧键回退、搜索结果去重与确定性排序</li>
 </ul>
 
 <h2>截图</h2>

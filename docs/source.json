@@ -11,6 +11,15 @@
   ],
   "news": [
     {
+      "title": "Bookself 1.2.2",
+      "identifier": "bookself-1-2-2-release",
+      "caption": "修复导入多本书后点击书库排序闪退；修复双端手动同步后低进度（如 13%）仍停留在旧 99% 的问题，同步收敛内存首页索引；补充极端 PDF 页框缩略图尺寸保护、阅读计划冷启动旧键回退与搜索结果去重。",
+      "date": "2026-12-29",
+      "notify": true,
+      "appID": "com.leo.bookself",
+      "url": "https://github.com/dkleo11/Bookself/releases/tag/v1.2.2"
+    },
+    {
       "title": "Bookself 1.2.1",
       "identifier": "bookself-1-2-1-release",
       "caption": "修复大书库冷启动闪空态：书很多时启动在后台解码，以前这段时间会先显示「这里还没有图书」，现在显示「正在载入书库…」；扫描待补写记录时明确跳过阅读计划文件（双保险），不会再把它当成一本没同步完的书。",
@@ -82,6 +91,15 @@
         }
       },
       "versions": [
+        {
+          "version": "1.2.2",
+          "buildVersion": "10",
+          "date": "2026-12-29",
+          "downloadURL": "https://github.com/dkleo11/Bookself/releases/download/v1.2.2/Bookself-1.2.2.ipa",
+          "size": 44801206,
+          "localizedDescription": "修复导入多本书后点击书库排序闪退（排序菜单改用稳定分组按钮、导入封面串行提取、ID 去重与严格弱序保护）；修复双端手动同步后低进度（如 13%）仍停留在旧 99% 的问题并同步收敛内存首页索引；补充极端 PDF 页框缩略图尺寸保护、阅读计划冷启动旧键回退与搜索结果去重。",
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.2.1",
           "buildVersion": "9",
