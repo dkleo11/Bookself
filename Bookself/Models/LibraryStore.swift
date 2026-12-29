@@ -173,8 +173,8 @@ struct HomeShelfSections: Equatable {
         let continueReading = classified
             .filter { $0.progress > 0 && !$0.isFinished }
             .sorted { lhs, rhs in
-                let l = lhs.openedAt ?? .distantPast
-                let r = rhs.openedAt ?? .distantPast
+                let l = LibraryStore.finiteTimestamp(lhs.openedAt)
+                let r = LibraryStore.finiteTimestamp(rhs.openedAt)
                 if l != r { return l > r }
                 return lhs.book.id.uuidString < rhs.book.id.uuidString
             }
@@ -182,11 +182,11 @@ struct HomeShelfSections: Equatable {
         let finished = classified
             .filter(\.isFinished)
             .sorted { lhs, rhs in
-                let l = lhs.stateAt ?? .distantPast
-                let r = rhs.stateAt ?? .distantPast
+                let l = LibraryStore.finiteTimestamp(lhs.stateAt)
+                let r = LibraryStore.finiteTimestamp(rhs.stateAt)
                 if l != r { return l > r }
-                let lo = lhs.openedAt ?? .distantPast
-                let ro = rhs.openedAt ?? .distantPast
+                let lo = LibraryStore.finiteTimestamp(lhs.openedAt)
+                let ro = LibraryStore.finiteTimestamp(rhs.openedAt)
                 if lo != ro { return lo > ro }
                 return lhs.book.id.uuidString < rhs.book.id.uuidString
             }
@@ -399,6 +399,10 @@ final class LibraryStore: ObservableObject {
     private var pendingRefreshUserInitiated = false
     /// 封面提取任务（一次只跑一条，避免重复读同一个 EPUB）。
     private var coverTask: Task<Void, Never>?
+    /// 导入后的封面提取串行队列：批量导入多本书时按顺序逐本提取并合并落盘，
+    /// 避免并发渲染封面与反复整库 encode 在主线程与排序/菜单交互竞争。
+    private var pendingImportCoverIDs: [UUID] = []
+    private var importCoverTask: Task<Void, Never>?
     /// 「服务器成功返回 0 本书」的连续次数（见 `RemoteShelfEmptyListingGuard`）。
     private var emptyListingGuard = RemoteShelfEmptyListingGuard()
     /// 上面那个计数属于哪台服务器：换服务器就重新计。
@@ -525,18 +529,35 @@ final class LibraryStore: ObservableObject {
         )
     }
 
+    /// 按 `Book.id` 去重（保留首次出现顺序），防止重复 ID 进入 `LazyVGrid` / `ForEach` 触发布局断言崩溃。
+    nonisolated static func deduplicatedByID(_ list: [Book]) -> [Book] {
+        guard list.count > 1 else { return list }
+        var seen = Set<UUID>()
+        seen.reserveCapacity(list.count)
+        return list.filter { seen.insert($0.id).inserted }
+    }
+
+    /// 将可能为 `nil` 或非有限（`NaN` / `±inf`）的 `Date` 归一化为有限时间戳，
+    /// 保证所有按日期排序的比较器严格满足 Strict Weak Ordering，不会因 `NaN` 违反排序前提而崩溃。
+    nonisolated static func finiteTimestamp(_ date: Date?) -> Double {
+        guard let date else { return -Double.greatestFiniteMagnitude }
+        let value = date.timeIntervalSinceReferenceDate
+        return value.isFinite ? value : -Double.greatestFiniteMagnitude
+    }
+
     func sorted(_ list: [Book]) -> [Book] {
+        let unique = Self.deduplicatedByID(list)
         switch sortOrder {
         case .recentlyRead:
-            return list.sorted(by: Self.mostRecentlyOpenedFirst)
+            return unique.sorted(by: Self.mostRecentlyOpenedFirst)
         case .title:
-            return list.sorted { lhs, rhs in
+            return unique.sorted { lhs, rhs in
                 let result = lhs.title.localizedStandardCompare(rhs.title)
                 if result == .orderedSame { return lhs.id.uuidString < rhs.id.uuidString }
                 return result == .orderedAscending
             }
         case .author:
-            return list.sorted { lhs, rhs in
+            return unique.sorted { lhs, rhs in
                 let result = lhs.author.localizedStandardCompare(rhs.author)
                 if result == .orderedSame {
                     let titleResult = lhs.title.localizedStandardCompare(rhs.title)
@@ -546,18 +567,20 @@ final class LibraryStore: ObservableObject {
                 return result == .orderedAscending
             }
         case .dateAdded:
-            return list.sorted { lhs, rhs in
-                if lhs.dateAdded != rhs.dateAdded { return lhs.dateAdded > rhs.dateAdded }
+            return unique.sorted { lhs, rhs in
+                let l = Self.finiteTimestamp(lhs.dateAdded)
+                let r = Self.finiteTimestamp(rhs.dateAdded)
+                if l != r { return l > r }
                 return lhs.id.uuidString < rhs.id.uuidString
             }
         }
     }
 
-    /// 严格弱序：时间戳相同的两条用 id 兜底，否则 Swift 的 sort 不保证稳定，
+    /// 严格弱序：时间戳归一化并去 `NaN`，相同时用 id 兜底，否则 Swift 的 sort 不保证稳定，
     /// 同一批书在两次刷新后顺序会跳变。
     private static func mostRecentlyOpenedFirst(_ lhs: Book, _ rhs: Book) -> Bool {
-        let l = lhs.lastOpened ?? .distantPast
-        let r = rhs.lastOpened ?? .distantPast
+        let l = Self.finiteTimestamp(lhs.lastOpened)
+        let r = Self.finiteTimestamp(rhs.lastOpened)
         if l != r { return l > r }
         return lhs.id.uuidString < rhs.id.uuidString
     }
@@ -792,6 +815,25 @@ final class LibraryStore: ObservableObject {
         if abs(books[idx].progress - clamped) > 0.0001 {
             books[idx].progress = clamped
             changed = true
+            // 侧车阅读记录是卡片进度的权威通道：若内存中的 homeIndex 仍保留着
+            // 同路径旧条目（例如 99%），同步改写其 progress，避免 publishLocalHomeIndexChange
+            // 在 base 含其他书时走 HomeIndex.combine 的「同时间取高进度」把 99% 复活。
+            if books[idx].originResolved == .server,
+               let path = books[idx].remotePath,
+               homeIndexIdentity == books[idx].remoteShelfIdentity,
+               var index = homeIndex {
+                let key = SidecarStore.bookKey(forRelativePath: path)
+                var indexChanged = false
+                for i in index.books.indices where index.books[i].relativePath == path || index.books[i].bookKey == key {
+                    if abs(index.books[i].progress - clamped) > 0.0001 {
+                        index.books[i].progress = clamped
+                        indexChanged = true
+                    }
+                }
+                if indexChanged {
+                    homeIndex = index
+                }
+            }
         }
         if let page, page > 0, books[idx].currentPage != page {
             books[idx].currentPage = page
@@ -1258,7 +1300,7 @@ final class LibraryStore: ObservableObject {
                 )
                 return
             }
-            books = retainedBooks + remote
+            books = Self.deduplicatedByID(retainedBooks + remote)
             remoteState = .loaded(remote.count)
             #if DEBUG
             let applyStart = CFAbsoluteTimeGetCurrent()
@@ -1942,16 +1984,36 @@ final class LibraryStore: ObservableObject {
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// 单本封面提取（导入后立刻做，不等 ensureCovers 的批量任务）。
+    /// 单本封面提取（导入后串行排队做，避免一次导入多本书并发渲染并反复整库落盘）。
     private func extractCover(for book: Book) {
         guard CoverStore.canExtract(for: book), CoverStore.existingCoverName(for: book) == nil else { return }
-        Task { [weak self] in
-            let name = await CoverStore.makeCover(for: book)
-            guard let name else { return }
-            guard let self else { return }
-            guard let index = self.books.firstIndex(where: { $0.id == book.id }) else { return }
-            self.books[index].coverName = name
-            self.save()
+        if !pendingImportCoverIDs.contains(book.id) {
+            pendingImportCoverIDs.append(book.id)
+        }
+        guard importCoverTask == nil else { return }
+        importCoverTask = Task { [weak self] in
+            var needsSave = false
+            defer {
+                if let self {
+                    self.importCoverTask = nil
+                    if needsSave { self.save() }
+                }
+            }
+            while let self, !self.pendingImportCoverIDs.isEmpty {
+                let id = self.pendingImportCoverIDs.removeFirst()
+                // 每次提取前重新读取当前书目：上传替换或删除后不再读已移除的本地文件。
+                guard let current = self.books.first(where: { $0.id == id }),
+                      CoverStore.canExtract(for: current),
+                      CoverStore.existingCoverName(for: current) == nil else {
+                    continue
+                }
+                guard let name = await CoverStore.makeCover(for: current) else { continue }
+                guard let index = self.books.firstIndex(where: { $0.id == id }) else { continue }
+                if self.books[index].coverName != name {
+                    self.books[index].coverName = name
+                    needsSave = true
+                }
+            }
         }
     }
 
@@ -2328,14 +2390,14 @@ final class LibraryStore: ObservableObject {
         isLoadingLibrary = false
         guard let decoded = payload.books else { return }   // 读不出来：保持空书架（与旧行为一致）
         if payload.skipped == 0 {
-            books = decoded
+            books = Self.deduplicatedByID(decoded)
             return
         }
         if !decoded.isEmpty {
             // 部分条目损坏：保留能解出来的书，原始文件另存一份便于事后找回，
             // 再把这批好条目写回主文件（否则每次启动都要重新跳一遍坏条目）。
             archiveBrokenLibrary()
-            books = decoded
+            books = Self.deduplicatedByID(decoded)
             NSLog("Bookself: 本地书库有 \(payload.skipped) 条无法解析，已跳过并归档原文件")
             save()
             return
@@ -2343,7 +2405,7 @@ final class LibraryStore: ObservableObject {
         // 整份都解不出来：先试上一份良好副本，再不行才归档成空书架。
         if let restored = payload.backupBooks {
             archiveBrokenLibrary()
-            books = restored
+            books = Self.deduplicatedByID(restored)
             NSLog("Bookself: 本地书库已从 library.json.bak 恢复 \(restored.count) 本")
             save()
             return

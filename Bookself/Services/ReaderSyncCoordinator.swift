@@ -2068,7 +2068,8 @@ final class ReaderSyncCoordinator: ObservableObject {
                 libraryProgress: book.progress,
                 libraryIsFinished: book.isFinished,
                 libraryPage: book.currentPage > 0 ? book.currentPage : nil,
-                libraryLocator: nil
+                libraryLocator: nil,
+                libraryLastOpened: book.lastOpened
             ) {
                 local = snapshot
             } else {
@@ -2115,7 +2116,8 @@ final class ReaderSyncCoordinator: ObservableObject {
                     libraryProgress: book.progress,
                     libraryIsFinished: book.isFinished,
                     libraryPage: book.currentPage > 0 ? book.currentPage : nil,
-                    libraryLocator: nil
+                    libraryLocator: nil,
+                    libraryLastOpened: book.lastOpened
                 )
             }
             if local.relativePath.isEmpty { local.relativePath = book.remotePath ?? "" }
@@ -2435,7 +2437,8 @@ enum RecordSyncUI {
             remote: record,
             baseline: baseline,
             localProgress: live.progress,
-            isFinished: live.isFinished
+            isFinished: live.isFinished,
+            localLastOpened: live.lastOpened
         ) {
             return .preservedLocal
         }

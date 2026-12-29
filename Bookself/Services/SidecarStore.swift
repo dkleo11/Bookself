@@ -599,18 +599,21 @@ enum RecordPullGate {
     /// 2. 另一台设备只翻页 / 迁移 locator（progress 没动但 page/locator 变了）；
     /// 3. 远端进度小幅前进但仍低于本机（baseline 66% → remote 70%，本机 71.49%）。
     ///
-    /// 口径统一为：只要本机未读完且 `0 < local < 1`、远端不是取消事实也不是 100% 完成、
-    /// 远端有限进度仍低于本机，就保留本机进度（集合仍随 baseline 推进）。
-    /// 远端取消（`cancelled == true`）与远端 100% 必须正常应用，不能被保护挡住；
-    /// 本机落后（local <= remote）同样返回 false 走纠正路径。`baseline` 保留在签名里
-    /// 兼容调用方，不再要求非空。
+    /// 口径：
+    /// - 本机未读完且 `0 < local < 1`、远端不是取消事实也不是 100% 完成、远端有限进度
+    ///   仍低于本机时，默认保留本机领先的未同步进度（集合仍随 baseline 推进）。
+    /// - **但若远端相对 `baseline` 明确回退（`remote.progress < baseline.progress`）**：
+    ///   说明另一台设备主动从高进度跳回/重读到低进度（例如 99% → 13%），绝不能被领先
+    ///   保护挡掉，否则拉取会静默保留旧 99% 并把 baseline / 指纹推进到 13%。
+    /// - **无 `baseline` 且调用方提供了本机 `lastOpened`**：若远端 `updatedAt` 严格晚于
+    ///   本机 `lastOpened`（整秒），说明本机进度更陈旧，应采纳远端进度。
     static func preservesLeadingLocalProgress(
         remote: BookRecord,
         baseline: BookRecord?,
         localProgress: Double,
-        isFinished: Bool = false
+        isFinished: Bool = false,
+        localLastOpened: Date? = nil
     ) -> Bool {
-        _ = baseline
         guard !isFinished, localProgress.isFinite else { return false }
         let local = min(max(localProgress, 0), 1)
         guard local > 0, local < 1 else { return false }
@@ -618,7 +621,17 @@ enum RecordPullGate {
         // 跨设备取消 / 读完是完成状态事件，必须照常应用。
         guard remote.cancelled != true, remote.progress < 1 else { return false }
         let remoteProgress = min(max(remote.progress, 0), 1)
-        return local > remoteProgress + 1e-9
+        guard local > remoteProgress + 1e-9 else { return false }
+        if let baseline {
+            let baseProgress = baseline.progress.isFinite ? min(max(baseline.progress, 0), 1) : 0
+            if remoteProgress < baseProgress - 1e-9 {
+                return false
+            }
+        } else if let localLastOpened,
+                  SidecarStore.stateEventOrder(remote.updatedAt, versus: localLastOpened) == .later {
+            return false
+        }
+        return true
     }
 }
 
@@ -2768,6 +2781,7 @@ enum BookRecordSyncPlanner {
         libraryIsFinished: Bool,
         libraryPage: Int? = nil,
         libraryLocator: String? = nil,
+        libraryLastOpened: Date? = nil,
         now: Date = Date()
     ) -> BookRecord? {
         guard let snapshot = manualSyncLocal(pending: pending, baseline: baseline) else {
@@ -2779,6 +2793,7 @@ enum BookRecordSyncPlanner {
             libraryIsFinished: libraryIsFinished,
             libraryPage: libraryPage,
             libraryLocator: libraryLocator,
+            libraryLastOpened: libraryLastOpened,
             now: now
         )
     }
@@ -2794,12 +2809,17 @@ enum BookRecordSyncPlanner {
     /// 的旧位置，不能一起留在记录里。调用方提供 `libraryPage` / `libraryLocator` 就
     /// 晋升；提供不了就清空（`locator = nil`、`page = nil`），让其它设备按进度兜底
     /// 恢复，而不是按旧锚点落回旧页。
+    ///
+    /// 若调用方提供了本机 `libraryLastOpened`，且记录本身的 `updatedAt` 严格晚于
+    /// `libraryLastOpened`（整秒），说明记录来自更晚的阅读事件（例如另一台设备从 99%
+    /// 回退/重读到 13%），绝不能把陈旧的本机 99% 当成“领先改动”写回服务器。
     static func adoptingLeadingLibraryProgress(
         _ record: BookRecord,
         libraryProgress: Double,
         libraryIsFinished: Bool,
         libraryPage: Int? = nil,
         libraryLocator: String? = nil,
+        libraryLastOpened: Date? = nil,
         now: Date = Date()
     ) -> BookRecord {
         guard !libraryIsFinished, record.cancelled != true, libraryProgress.isFinite else { return record }
@@ -2807,6 +2827,10 @@ enum BookRecordSyncPlanner {
         guard clamped > 0, clamped < 1 else { return record }
         let current = record.progress.isFinite ? min(max(record.progress, 0), 1) : 0
         guard clamped > current + 1e-9 else { return record }
+        if let libraryLastOpened,
+           SidecarStore.stateEventOrder(record.updatedAt, versus: libraryLastOpened) == .later {
+            return record
+        }
         var updated = record
         updated.progress = clamped
         // 必须严格晚于记录原时间，保证 base == nil 时 isBodyNewer 选本机标量。

@@ -109,13 +109,28 @@ enum CoverStore {
         return UIImage(contentsOfFile: url.path)
     }
 
+    /// 按 PDF `cropBox` 计算安全缩略图尺寸：拒绝非有限值与退化页框，基准宽 900pt 并限制
+    /// 长边不超过 `maxDimension`，防止狭长或异常页框触发超大位图分配导致内存峰值或 CoreGraphics 崩溃。
+    nonisolated static func thumbnailSize(forCropBox box: CGRect, maxDimension: CGFloat = 1400) -> CGSize? {
+        let width = box.width
+        let height = box.height
+        guard width.isFinite, height.isFinite, width > 1, height > 1,
+              maxDimension.isFinite, maxDimension >= 1 else { return nil }
+        let longest = max(width, height)
+        let scale = min(900 / width, maxDimension / longest)
+        let targetWidth = max(1, (width * scale).rounded())
+        let targetHeight = max(1, (height * scale).rounded())
+        guard targetWidth.isFinite, targetHeight.isFinite else { return nil }
+        return CGSize(width: targetWidth, height: targetHeight)
+    }
+
     private nonisolated static func firstPageImage(of url: URL) -> UIImage? {
         guard let document = PDFDocument(url: url), document.pageCount > 0,
               let page = document.page(at: 0) else { return nil }
         let box = page.bounds(for: .cropBox)
-        guard box.width > 1, box.height > 1 else { return nil }
+        guard let targetSize = Self.thumbnailSize(forCropBox: box) else { return nil }
         // 竖版封面比例：返回图足够大，之后统一压缩。
-        return page.thumbnail(of: CGSize(width: 900, height: 900 * box.height / box.width), for: .cropBox)
+        return page.thumbnail(of: targetSize, for: .cropBox)
     }
 }
 

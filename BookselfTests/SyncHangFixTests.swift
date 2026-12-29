@@ -682,4 +682,181 @@ final class SyncHangFixTests: XCTestCase {
             XCTFail("未超时的操作必须返回 finished")
         }
     }
+
+    // MARK: - 99% → 13% 回退同步回归（20261229-ios-sync99-fix）
+
+    /// 有基线 99%、本机 99%、远端明确回退到 13%（未读完且未取消）：
+    /// 拉取门控不得当成“本机领先”挡掉，必须应用 13% 到书库。
+    @MainActor
+    func testPullAppliesRemoteRegressionFromNinetyNineToThirteenWithBaseline() {
+        let now = Date(timeIntervalSince1970: 2_000)
+        var book = Book(title: "酒徒", author: "刘以鬯")
+        book.origin = .server
+        book.remotePath = "酒徒.epub"
+        book.progress = 0.99
+        book.isFinished = false
+        book.lastOpened = now
+
+        let library = LibraryStore()
+        library.books = [book]
+
+        let baseline = BookRecord(
+            bookKey: "jiutu",
+            relativePath: "酒徒.epub",
+            title: "酒徒",
+            progress: 0.99,
+            page: 99,
+            updatedAt: now.addingTimeInterval(-60)
+        )
+        let remote = BookRecord(
+            bookKey: "jiutu",
+            relativePath: "酒徒.epub",
+            title: "酒徒",
+            progress: 0.13,
+            page: 13,
+            updatedAt: now.addingTimeInterval(60)
+        )
+
+        XCTAssertFalse(
+            RecordPullGate.preservesLeadingLocalProgress(
+                remote: remote,
+                baseline: baseline,
+                localProgress: 0.99,
+                isFinished: false,
+                localLastOpened: book.lastOpened
+            ),
+            "远端相对 baseline 明确回退（0.99 → 0.13）时不能触发领先保护"
+        )
+
+        let result = RecordSyncUI.applyPulled(remote, baseline: baseline, book: book, library: library)
+        XCTAssertEqual(result, .changed)
+        XCTAssertEqual(library.books[0].progress, 0.13, accuracy: 0.0001)
+        XCTAssertEqual(library.books[0].currentPage, 13)
+        XCTAssertFalse(library.books[0].isFinished)
+    }
+
+    /// 无基线、本机 99%（lastOpened 较旧）、远端 13%（updatedAt 严格更晚）：
+    /// 拉取门控不得挡掉更晚的远端 13%。
+    @MainActor
+    func testPullAppliesRemoteRegressionFromNinetyNineToThirteenWithoutBaselineWhenRemoteIsNewer() {
+        let oldOpen = Date(timeIntervalSince1970: 1_000)
+        let newerRemote = Date(timeIntervalSince1970: 2_000)
+        var book = Book(title: "酒徒", author: "刘以鬯")
+        book.origin = .server
+        book.remotePath = "酒徒.epub"
+        book.progress = 0.99
+        book.isFinished = false
+        book.lastOpened = oldOpen
+
+        let library = LibraryStore()
+        library.books = [book]
+
+        let remote = BookRecord(
+            bookKey: "jiutu",
+            relativePath: "酒徒.epub",
+            title: "酒徒",
+            progress: 0.13,
+            page: 13,
+            updatedAt: newerRemote
+        )
+
+        XCTAssertFalse(
+            RecordPullGate.preservesLeadingLocalProgress(
+                remote: remote,
+                baseline: nil,
+                localProgress: 0.99,
+                isFinished: false,
+                localLastOpened: oldOpen
+            ),
+            "无基线但远端 updatedAt 严格晚于本机 lastOpened 时必须采纳远端 13%"
+        )
+
+        let result = RecordSyncUI.applyPulled(remote, baseline: nil, book: book, library: library)
+        XCTAssertEqual(result, .changed)
+        XCTAssertEqual(library.books[0].progress, 0.13, accuracy: 0.0001)
+        XCTAssertEqual(library.books[0].currentPage, 13)
+        XCTAssertFalse(library.books[0].isFinished)
+    }
+
+    /// 手动 syncNow seed 分支与 manualSyncLocal：当本机 lastOpened 早于远端/基线 updatedAt，
+    /// 陈旧的本机 99% 不得被当成“领先改动”覆盖回服务器 13%。
+    func testManualSyncDoesNotOverwriteNewerThirteenPercentWithStaleNinetyNinePercent() {
+        let oldOpen = Date(timeIntervalSince1970: 1_000)
+        let newerRemote = Date(timeIntervalSince1970: 2_000)
+        let anchor = BookRecord(
+            bookKey: "jiutu",
+            relativePath: "酒徒.epub",
+            title: "酒徒",
+            progress: 0.13,
+            locator: "cfi(/13)",
+            page: 13,
+            updatedAt: newerRemote
+        )
+
+        let seeded = BookRecordSyncPlanner.adoptingLeadingLibraryProgress(
+            anchor,
+            libraryProgress: 0.99,
+            libraryIsFinished: false,
+            libraryPage: 99,
+            libraryLocator: nil,
+            libraryLastOpened: oldOpen,
+            now: newerRemote.addingTimeInterval(30)
+        )
+        XCTAssertEqual(seeded.progress, 0.13, accuracy: 0.0001, "陈旧本机 99% 不得覆盖更新的远端 13%")
+        XCTAssertEqual(seeded.page, 13)
+        XCTAssertEqual(seeded.locator, "cfi(/13)")
+        XCTAssertEqual(seeded.updatedAt, newerRemote)
+
+        let manual = BookRecordSyncPlanner.manualSyncLocal(
+            pending: nil,
+            baseline: anchor,
+            libraryProgress: 0.99,
+            libraryIsFinished: false,
+            libraryPage: 99,
+            libraryLocator: nil,
+            libraryLastOpened: oldOpen,
+            now: newerRemote.addingTimeInterval(30)
+        )
+        XCTAssertEqual(manual?.progress ?? -1, 0.13, accuracy: 0.0001, "manualSyncLocal 也不得用陈旧 99% 覆盖新基线 13%")
+        XCTAssertEqual(manual?.page, 13)
+    }
+
+    /// manualSyncLocal 在有 baseline=0.99、本机 0.99、远端 0.13 时，plan 应返回 .pull(remote)。
+    func testManualSyncPlanPullsThirteenPercentWhenBaselineAndLocalAreNinetyNine() {
+        let baseTime = Date(timeIntervalSince1970: 1_000)
+        let remoteTime = Date(timeIntervalSince1970: 2_000)
+        let baseline = BookRecord(
+            bookKey: "jiutu",
+            relativePath: "酒徒.epub",
+            title: "酒徒",
+            progress: 0.99,
+            page: 99,
+            updatedAt: baseTime
+        )
+        let remote = BookRecord(
+            bookKey: "jiutu",
+            relativePath: "酒徒.epub",
+            title: "酒徒",
+            progress: 0.13,
+            page: 13,
+            updatedAt: remoteTime
+        )
+        let local = BookRecordSyncPlanner.manualSyncLocal(
+            pending: nil,
+            baseline: baseline,
+            libraryProgress: 0.99,
+            libraryIsFinished: false,
+            libraryPage: 99,
+            libraryLocator: nil,
+            libraryLastOpened: baseTime
+        )!
+
+        let plan = BookRecordSyncPlanner.plan(local: local, remote: remote, base: baseline)
+        if case .pull(let pulled) = plan {
+            XCTAssertEqual(pulled.progress, 0.13, accuracy: 0.0001)
+            XCTAssertEqual(pulled.page, 13)
+        } else {
+            XCTFail("期望 .pull(0.13)，实际为 \(plan)")
+        }
+    }
 }

@@ -322,46 +322,57 @@ final class ReadingPlan: ObservableObject {
         // `smb://` 前缀）就会写到 A 键、读 B 键，今日进度永远少算服务器那部分。
         defaults.set(peers, forKey: Self.peersKey(for: settings))
         cachedSettingsRaw = nil
+        cachedPeersKey = nil
+        cachedLegacyPeersKey = nil
         refreshForToday()
     }
 
     /// IOS-P1-12：`totalToday()` 在每次阅读计时回调（`addReading`）里都会跑。
     /// 旧实现每次都把 `bookself.serverSettings` 的 JSON 再解码一遍再拼键 ——
-    /// 阅读计时是高频路径，等于每几秒一次 JSON 解码。这里把「原始 Data → 服务器键」
-    /// 缓存起来，只在设置真的变了（Data 不等）时重算。
+    /// 阅读计时是高频路径，等于每几秒一次 JSON 解码。这里把「原始 Data → 新/旧服务器键」
+    /// 一起缓存起来，只在设置真的变了（Data 不等）时重算，既避免高频 JSON 解码，
+    /// 又修复冷启动或缓存清空后 `cachedSettingsRaw == nil` 导致旧键回退失效的问题。
     private var cachedSettingsRaw: Data?
     private var cachedPeersKey: String?
+    private var cachedLegacyPeersKey: String?
     private static let writtenSettingsKey = "bookself.serverSettings"
 
     /// 归一化后的服务器身份（与同步、锁观察共用一套口径）。
-    private static func peersKey(for settings: ServerSettings) -> String {
+    static func peersKey(for settings: ServerSettings) -> String {
         readingTimePeersKey + "." + ReaderSyncCoordinator.identity(for: settings)
     }
 
     /// 旧版本本线用过的键，仅用于兼容读取（写完新键后老数据仍能算进来）。
-    private static func legacyPeersKey(for settings: ServerSettings) -> String {
+    static func legacyPeersKey(for settings: ServerSettings) -> String {
         readingTimePeersKey + "." + settings.serverURLText + "|" + SMBClient.normalizedPath(settings.folderPath)
     }
 
-    private func peersStorageKey() -> String? {
+    private func peersStorageKeys() -> (primary: String?, legacy: String?) {
         let raw = defaults.data(forKey: Self.writtenSettingsKey)
         if raw != cachedSettingsRaw {
             cachedSettingsRaw = raw
-            cachedPeersKey = raw
-                .flatMap { try? JSONDecoder().decode(ServerSettings.self, from: $0) }
-                .flatMap { $0.isConfigured ? Self.peersKey(for: $0) : nil }
+            if let decoded = raw.flatMap({ try? JSONDecoder().decode(ServerSettings.self, from: $0) }),
+               decoded.isConfigured {
+                cachedPeersKey = Self.peersKey(for: decoded)
+                cachedLegacyPeersKey = Self.legacyPeersKey(for: decoded)
+            } else {
+                cachedPeersKey = nil
+                cachedLegacyPeersKey = nil
+            }
         }
-        return cachedPeersKey
+        return (cachedPeersKey, cachedLegacyPeersKey)
     }
 
     /// 今日服务器侧总秒数。新键优先，空时回落到旧键（升级当天不丢今日数据）。
-    private func peerTodaySeconds(_ day: String, settings: ServerSettings?) -> Double {
-        if let key = peersStorageKey(), let value = (defaults.dictionary(forKey: key) as? [String: Double])?[day] {
+    private func peerTodaySeconds(_ day: String) -> Double {
+        let keys = peersStorageKeys()
+        if let key = keys.primary, let value = (defaults.dictionary(forKey: key) as? [String: Double])?[day] {
             return value
         }
-        guard let settings else { return 0 }
-        let legacy = Self.legacyPeersKey(for: settings)
-        return (defaults.dictionary(forKey: legacy) as? [String: Double])?[day] ?? 0
+        if let legacy = keys.legacy, let value = (defaults.dictionary(forKey: legacy) as? [String: Double])?[day] {
+            return value
+        }
+        return 0
     }
 
     /// IOS-P2-03：原来用 `range(of:options:.regularExpression)` 判日期，
@@ -376,8 +387,7 @@ final class ReadingPlan: ObservableObject {
     private func totalToday() -> Double {
         let day = Self.dayKey()
         let local = defaults.double(forKey: StorageKey.day(day))
-        let settings = cachedSettingsRaw.flatMap { try? JSONDecoder().decode(ServerSettings.self, from: $0) }
-        let peers = peerTodaySeconds(day, settings: settings)
+        let peers = peerTodaySeconds(day)
         return ReadingTimeSync.sanitizedSeconds(ReadingTimeSync.sanitizedSeconds(local) + ReadingTimeSync.sanitizedSeconds(peers))
     }
     private var dayChangeObserver: NSObjectProtocol?
@@ -408,7 +418,7 @@ final class ReadingPlan: ObservableObject {
     /// 距离目标还差多少分钟。
     var remainingMinutes: Int { max(0, dailyGoalMinutes - todayMinutes) }
 
-    private init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let storedGoal = defaults.object(forKey: StorageKey.dailyGoalMinutes) as? Int
         dailyGoalMinutes = Self.clampedGoal(storedGoal ?? Self.defaultGoalMinutes)

@@ -83,10 +83,16 @@ struct SearchView: View {
             for book in books {
                 keyed.append((book, Self.cachedSearchKey(for: book)))
             }
-            let filtered = keyed
-                .filter { $0.key.contains(needle) }
-                .map { $0.book }
-                .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            let filtered = LibraryStore.deduplicatedByID(
+                keyed
+                    .filter { $0.key.contains(needle) }
+                    .map { $0.book }
+            )
+            .sorted { lhs, rhs in
+                let result = lhs.title.localizedStandardCompare(rhs.title)
+                if result == .orderedSame { return lhs.id.uuidString < rhs.id.uuidString }
+                return result == .orderedAscending
+            }
             guard !Task.isCancelled else { return }
             results = filtered
             resultsQuery = needleText

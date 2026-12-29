@@ -44,9 +44,14 @@ enum LibrarySortPreference {
     static let storageKey = "bookself.library.sortOrder"
 
     /// 上次落盘的排序方式；没有存过或值非法时返回 nil（保持 `LibraryStore` 的默认值）。
-    static func stored() -> LibraryStore.SortOrder? {
-        guard let raw = UserDefaults.standard.string(forKey: storageKey) else { return nil }
+    static func stored(from defaults: UserDefaults = .standard) -> LibraryStore.SortOrder? {
+        guard let raw = defaults.string(forKey: storageKey) else { return nil }
         return LibraryStore.SortOrder(rawValue: raw)
+    }
+
+    /// 写入排序方式：由选单动作直接落盘，避免在 Menu 选中事务内同时触发 `@AppStorage` 与 `@Published` 双重视图失效。
+    static func save(_ order: LibraryStore.SortOrder, to defaults: UserDefaults = .standard) {
+        defaults.set(order.rawValue, forKey: storageKey)
     }
 }
 
@@ -58,11 +63,6 @@ struct LibraryView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @AppStorage("bookself.library.listMode") private var isList = false
-    /// 排序方式原来只存在内存（`LibraryStore.sortOrder`），重启后静默回到「最近阅读」，
-    /// 而紧邻的「网格 / 列表」却能保留。这里与 listMode 一样落到 UserDefaults（存 rawValue）。
-    /// key 由 `LibrarySortPreference` 统一维护：冷启动（`BookselfApp.init`）要用同一个 key
-    /// 在首帧前把排序方式回读进 `LibraryStore`。
-    @AppStorage(LibrarySortPreference.storageKey) private var storedSortOrder = ""
     @ObservedObject private var server = ServerSettingsStore.shared
     /// 阅读记录同步（手动同步 / 待重试 / 冲突）状态源。
     @ObservedObject private var sync = ReaderSyncCoordinator.shared
@@ -162,20 +162,17 @@ struct LibraryView: View {
 
     // MARK: 排序方式持久化
 
-    /// Picker 的绑定：改排序时同步写 UserDefaults，重启后仍保留用户的选择。
-    private var sortOrderSelection: Binding<LibraryStore.SortOrder> {
-        Binding(
-            get: { library.sortOrder },
-            set: { order in
-                library.sortOrder = order
-                storedSortOrder = order.rawValue
-            }
-        )
+    /// 切换排序方式并落盘：只触发 `library.sortOrder` 单次发布，避免与 `@AppStorage` 双重失效。
+    private func selectSortOrder(_ order: LibraryStore.SortOrder) {
+        if library.sortOrder != order {
+            library.sortOrder = order
+        }
+        LibrarySortPreference.save(order)
     }
 
     /// 冷启动 / 首次进入书库时把上次的排序方式读回内存（`LibraryStore` 的默认值是最近阅读）。
     private func restoreSortOrderIfNeeded() {
-        guard let stored = LibraryStore.SortOrder(rawValue: storedSortOrder) else { return }
+        guard let stored = LibrarySortPreference.stored() else { return }
         if library.sortOrder != stored { library.sortOrder = stored }
     }
 
@@ -191,7 +188,8 @@ struct LibraryView: View {
                         .padding(.horizontal, contentPadding)
                     if filter != .all || selectedCollection != nil { filterChip }
 
-                    if visibleBooks.isEmpty {
+                    let books = visibleBooks
+                    if books.isEmpty {
                         // 先判「加载中」：服务器第一次列目录要几秒，这段时间 sourceBooks
                         // 还是空的，直接走空态会让人以为服务器书库没有书。大书库冷启动
                         // 把读盘 / 解码挪到后台（`isLoadingLibrary`）时同理：这时「空」
@@ -222,9 +220,9 @@ struct LibraryView: View {
                             serverFailureBanner(message)
                         }
                         if isList {
-                            bookList
+                            bookList(books)
                         } else {
-                            coverGrid
+                            coverGrid(books)
                         }
                     }
                 }
@@ -381,14 +379,33 @@ struct LibraryView: View {
 
             importMenu
 
+            // 不用 Menu 内嵌双 Picker + 自定义 Binding：在 iOS 17–26 的 UIMenu 桥接下，
+            // Picker 选中回调与批量导入后的后台封面更新、@AppStorage + @Published 双写叠加时
+            // 容易触发菜单重入或布局失效闪退；改为显式 Section + Button 语义完全一致且无重入。
             Menu {
-                Picker("显示方式", selection: $isList) {
-                    Label("网格", systemImage: "square.grid.2x2").tag(false)
-                    Label("列表", systemImage: "list.bullet").tag(true)
+                Section("显示方式") {
+                    Button {
+                        if isList { isList = false }
+                    } label: {
+                        Label("网格", systemImage: isList ? "square.grid.2x2" : "checkmark")
+                    }
+                    Button {
+                        if !isList { isList = true }
+                    } label: {
+                        Label("列表", systemImage: isList ? "checkmark" : "list.bullet")
+                    }
                 }
-                Picker("排序方式", selection: sortOrderSelection) {
+                Section("排序方式") {
                     ForEach(LibraryStore.SortOrder.allCases) { order in
-                        Text(order.label).tag(order)
+                        Button {
+                            selectSortOrder(order)
+                        } label: {
+                            if library.sortOrder == order {
+                                Label(order.label, systemImage: "checkmark")
+                            } else {
+                                Text(order.label)
+                            }
+                        }
                     }
                 }
             } label: {
@@ -717,9 +734,9 @@ struct LibraryView: View {
 
     // MARK: Grid
 
-    private var coverGrid: some View {
+    private func coverGrid(_ books: [Book]) -> some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: BooksTheme.Metric.gridSpacing) {
-            ForEach(visibleBooks) { book in
+            ForEach(books) { book in
                 LibraryGridCell(
                     book: book,
                     collections: collections,
@@ -765,11 +782,7 @@ struct LibraryView: View {
 
     // MARK: List
 
-    private var bookList: some View {
-        // 只算一次：`visibleBooks` 是 computed（filter + 收藏夹 filter + sorted），
-        // 原来在 `ForEach` 闭包里每行都取一次 `visibleBooks.last`，几百本书时
-        // 打开列表就等于做 N 次整库过滤+重排（O(n²)）。
-        let books = visibleBooks
+    private func bookList(_ books: [Book]) -> some View {
         let lastID = books.last?.id
         return LazyVStack(spacing: 0) {
             ForEach(books) { book in
